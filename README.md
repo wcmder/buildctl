@@ -1,0 +1,98 @@
+# buildctl
+
+`buildctl` runs a goal-driven IaC development workflow in your existing Git checkout by default. The Python CLI orchestrates individual Codex sessions for research, planning, building, and review. The verification stage runs the project's declared commands and records their results.
+
+## Install the local CLI
+
+From the `buildctl` workspace root on macOS or Linux, use Python 3.11 or newer to create a virtual environment and install the CLI in editable mode.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+buildctl --help
+```
+
+In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. You can also run `python3 -m buildctl.cli` from the workspace root without installing the package.
+
+## Run the Versa project
+
+You need Git and an authenticated Codex CLI. `buildctl` looks for `codex` on `PATH` first. On macOS, it can also use the CLI bundled with the Codex extension in the standard VS Code extensions directory. The example assumes that the Versa Git repository is at `../sdn/versa` and already has an executable `.venv/bin/python`. The manifest uses Versa's virtual environment for validation dependencies and imports Versa source from the run checkout.
+
+From this repository:
+
+```sh
+buildctl run --read-only-check \
+  --workspace ../sdn/versa \
+  --goal 'Describe the Versa change and the behavior it should preserve'
+```
+
+By default, `buildctl` looks for `projects/<workspace-name>.toml` relative to the directory where you run it. For `../sdn/versa`, that is `projects/versa.toml`. Use `--project PATH` to select a different manifest.
+
+The CLI prints a run ID during initialization. New runs use `gpt-6.2-sol` for agent stages by default. Use `--model` to override it and `--timeout` to set the per-agent limit in seconds (the default is 1200). Add draft documents to the manifest's `references` if the agents need to read them.
+
+```sh
+buildctl status RUN_ID
+buildctl resume RUN_ID
+buildctl diff RUN_ID > proposed.patch
+```
+
+With the default settings, run these commands from the same directory so they find `.buildctl/runs`. To store runs elsewhere, put `--state-dir PATH` before the subcommand and use the same path for follow-up commands. The CLI stores runs under `PATH/runs`.
+
+## Work directly in the Versa checkout
+
+The example edits and verifies directly in `../sdn/versa`. You can watch the changes from your existing Versa editor as the builder works. Start with a clean working tree and index at the current Versa `HEAD`. Run from the `buildctl` directory, or set `--state-dir` to a path outside Versa. You can spell out the default with `--in-place`.
+
+Builder edits remain in the Versa working tree after completion or interruption. Use `git -C ../sdn/versa status` to see the working tree and `buildctl diff RUN_ID` to export the captured patch after verification. Keep the checkout available to the run until it completes, including when resuming. The Versa manifest still runs the offline test suite in this mode.
+
+Add `--isolated` to build and verify in a separate checkout of a committed revision. It starts at `HEAD` by default, and `--ref` selects a different commit. The separate checkout contains the files tracked at that commit, and the run stores its proposed changes as a patch.
+
+Each new run requires one check mode. Use `--read-only-check` for local tests and simulations. The builder can still edit the project files. Use `--live-check` to enable builder network access and have it run a live test. Describe the operation to validate in the goal. A live Versa test requires a reachable Director, a configuration, and access to credentials from the builder's runtime. The reviewer checks the builder's live evidence, and automated verification runs the commands in `[[checks]]` in either mode. `resume` uses the mode saved with the run.
+
+Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
+
+```sh
+buildctl run --workspace ../sdn/versa
+```
+
+Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For live verification, describe the operation in the goal and enter the target when prompted. For Versa, the target can be a lab name such as `test` or `dev`. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. Include the target and the operation in the goal for a noninteractive live check.
+
+When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The run can return to Research, Plan, or Build depending on the previous outcome. Follow-up attempts are available even after the automatic revision budget is exhausted. Press Enter on a blank follow-up to exit.
+
+## Workflow and agent handoffs
+
+At initialization, `buildctl` records the starting Git commit, goal, project settings, model, and check mode in `run.json`. It copies the configured skill and reference files into the run directory and saves the stage and attempt number in `state.sqlite`.
+
+Research → Plan → Build → Verify → Review
+
+`buildctl` launches a fresh `codex exec` session for each agent stage. All agents receive the goal, project constraints, skill, and paths to required reading and staged references. The agents share context through the checkout, written reports, and verification evidence. Each session starts with its own prompt and receives the relevant files from earlier stages instead of the earlier sessions' conversations.
+
+Agent shells get a read-only `git` command. Inspection commands such as `git status`, `git diff`, and `git log` remain available. Staging, commits, checkout changes, and remote operations are outside that command's allowlist. The builder still edits project files directly, and `buildctl` uses Git separately to manage its checkouts and capture patches.
+
+| Stage | What it reads and does | What it hands off |
+| --- | --- | --- |
+| **Research** | A read-only agent inspects the checkout and references for relevant source files, API versions, and open questions. | `research.md` gives the later agents the source evidence and questions to resolve. |
+| **Plan** | A read-only agent reads `research.md` and defines the requirements, affected files, acceptance criteria, and verification steps. | `plan.md` begins with `READY` to start the build or `BLOCKED` to record a prerequisite the user needs to resolve. |
+| **Build** | A workspace-write agent reads `research.md` and the accepted `plan.md`, then edits the checkout without committing. On a later attempt it receives a pointer to the previous attempt's check logs or review findings. | The modified checkout and `attempts/<number>/build.md` record the implementation. In live mode the builder also records the live command, result, and any blocker there. |
+| **Verify** | The Python runner captures the proposed patch relative to the starting commit and executes the manifest's `[[checks]]` in the checkout. | `attempts/<number>/patch.diff`, `checks.json`, and individual check logs record what was tested. Passing checks advance to review. |
+| **Review** | A separate read-only agent reads the research, plan, captured patch, check results, and relevant logs. In live mode it also reads the builder's live evidence. | `attempts/<number>/review.md` begins with `PASS` to complete the run, `CHANGES_REQUESTED` to fix the implementation, or `RESEARCH_REQUIRED` to investigate a finding and revise the plan. |
+
+The terminal shows agent commands as they start and their exit status when they finish. Command output stays in the stage logs next to the corresponding reports. The verification stage captures the patch using a temporary Git index, so it leaves the checkout's staging area alone. If the patch changes before or during review, the runner sends it back through verification. `buildctl diff RUN_ID` exports the current attempt's captured patch once it exists.
+
+### How check mode affects the handoff
+
+With `--read-only-check`, agents use local tests and simulations. The builder can still edit files. With `--live-check`, research and planning use local evidence to prepare the live check. The builder gets network access and tests the target and credentials when it runs the requested operation against the proposed code. The reviewer evaluates the builder's recorded result. Automated verification runs the manifest's commands in both modes. For Versa, the configured command runs the synthetic unit suite, so the builder's live result appears in `build.md` and its log unless the manifest also declares a live check.
+
+### Revisions, follow-ups, and resuming
+
+- **Automatic revision.** A failed check or `CHANGES_REQUESTED` sends the run back to Build. When a review finding needs new evidence or invalidates an assumption, `RESEARCH_REQUIRED` starts another Research → Plan → Build cycle with the prior review, evidence, and checkout edits available. The runner archives the previous research and plan under their attempt number. Either route consumes one automatic revision. The default budget is eight after the initial build. Set `--max-revisions 0` to disable automatic revisions. If the budget runs out, the run reports `blocked`.
+- **Interactive follow-up.** After `complete` or `blocked`, the interactive prompt can append your feedback to `follow-up.md`. Later agents receive a pointer to that file. The run returns to Plan after a planner blocker, to Research after an exhausted research request, or to Build after other outcomes. The checkout and run ID stay the same, and earlier reports and patches remain available under their attempt numbers.
+- **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. An interrupted build starts from the edits already in the checkout. `resume` runs without the interactive follow-up prompt. A run already marked `complete` or `blocked` reports that state and exits on resume.
+
+## Add a project
+
+Copy `projects/versa.toml` and select a skill, required repository reading, local reference paths, project constraints, and validation commands. Skill and reference paths are relative to the manifest. Required reading is relative to the committed checkout. The engine copies the skill and references into the run at initialization. Stage Versa API references under `docs/versa/reference/`, or point the manifest to a specific draft or reference directory elsewhere.
+
+Declare at least one check with a unique `name` and a nonempty `argv` array. Each check runs from the worktree. Arguments and `env` overrides can use `{workspace}` for the worktree and `{source}` for the original checkout. Each check defaults to a 300-second timeout, configurable with `timeout`.
+
+Codex agents use read-only mode for research, planning, and review, and workspace-write mode for building. Project constraints guide agents. Validation commands run as local subprocesses with the invoking user's permissions, so use trusted manifests and run untrusted workspaces in a separate environment. The current Versa manifest configures one validation command, the synthetic unit suite. To verify live Director readback, configure an explicit live check or run one separately.

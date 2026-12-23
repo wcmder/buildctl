@@ -1,0 +1,16 @@
+name = "versa"
+skill = "../skills/versa-director/SKILL.md"
+required_reading = ["AGENTS.md", "structure.md", "docs/tool-flow-guide.md"]
+references = ["../docs/versa/reference"]
+
+constraints = [
+  "Respect the contributor rules in AGENTS.md and document changes to the API flow.",
+  "Use the applicable Director API schemas under schemas/director/ in the Versa checkout. Cite the schema version and file paths for the operations you rely on, and flag behavior that needs live confirmation.",
+  "Report simulated evidence separately from authoritative live readback.",
+]
+
+[[checks]]
+name = "unit-tests"
+argv = ["{source}/.venv/bin/python", "-m", "unittest", "discover", "-s", "tests", "-v"]
+env = { PYTHONPATH = "{workspace}/src" }
+timeout = 300

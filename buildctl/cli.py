@@ -1,0 +1,444 @@
+"""Run and resume a goal-driven development workflow."""
+
+import argparse
+from contextlib import closing
+import fcntl
+import json
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from uuid import uuid4
+
+from .runner import agent, git, snapshot, verify
+
+
+STAGES = {
+    "research": "Identify relevant sources, implementation entry points, and open questions. Cite paths and API versions.",
+    "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Put READY or BLOCKED alone on the first line. Explain any blocker.",
+    "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
+    "review": "Independently review the patch against the goal, plan, constraints, and check evidence. Put PASS, CHANGES_REQUESTED, or RESEARCH_REQUIRED alone on the first line. Use CHANGES_REQUESTED for implementation fixes supported by the existing plan. Use RESEARCH_REQUIRED when a finding needs new evidence or invalidates an assumption in the plan. Explain the finding and what research must resolve.",
+}
+
+STAGE_PROGRESS = {
+    "research": "Inspecting the project and relevant references.",
+    "plan": "Defining the changes and how to verify them.",
+    "build": "Implementing the plan in the checkout.",
+    "verify": "Capturing the patch and running project checks.",
+    "review": "Reviewing the patch and verification evidence.",
+}
+
+
+def load_project(path):
+    project = tomllib.loads(path.read_text())
+    checks = project.get("checks", [])
+    if not checks:
+        raise ValueError("project must declare at least one validation check")
+    names = set()
+    for check in checks:
+        name = check["name"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names:
+            raise ValueError(f"invalid or duplicate check name: {name}")
+        if not check["argv"] or not all(isinstance(arg, str) for arg in check["argv"]):
+            raise ValueError(f"check {name} must have a nonempty argv array")
+        names.add(name)
+    return project
+
+
+def initialize(args, run):
+    source = Path(args.workspace).resolve()
+    manifest = Path(args.project).resolve()
+    project = load_project(manifest)
+    revision = git(
+        source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"
+    ).decode().strip()
+    if args.in_place:
+        if Path(git(source, "rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
+            raise ValueError("--in-place requires the Git repository root")
+        if git(source, "rev-parse", "HEAD").decode().strip() != revision:
+            raise ValueError("--in-place requires --ref to resolve to the current HEAD")
+        if run.is_relative_to(source):
+            raise ValueError("--in-place requires a state directory outside the source checkout")
+        if git(source, "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError("--in-place requires a clean working tree and index")
+    run.mkdir(parents=True, mode=0o700)
+    print(f"Run {run.name}", flush=True)
+    workspace = source
+    if not args.in_place:
+        repository = run / "repository"
+        workspace = run / "workspace"
+        git(run, "clone", "--quiet", "--no-checkout", "--no-local", "--", str(source), str(repository))
+        git(repository, "worktree", "add", "--quiet", "--detach", str(workspace), revision)
+    for entry in project.get("required_reading", []):
+        if not (workspace / entry).resolve().is_relative_to(workspace) or not (workspace / entry).is_file():
+            raise ValueError(f"required reading missing from checkout: {entry}")
+    (run / "skill.md").write_text((manifest.parent / project["skill"]).read_text())
+    references = run / "references"
+    references.mkdir()
+    for entry in project.get("references", []):
+        original = manifest.parent / entry
+        if original.is_dir():
+            shutil.copytree(original, references / original.name)
+        else:
+            shutil.copyfile(original, references / original.name)
+    metadata = {
+        "goal": args.goal, "source": str(source), "revision": revision, "project": project,
+        "model": args.model, "timeout": args.timeout, "max_revisions": args.max_revisions,
+        "in_place": args.in_place, "check_mode": args.check_mode,
+    }
+    (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    with closing(sqlite3.connect(run / "state.sqlite")) as db, db:
+        db.execute("CREATE TABLE state (stage TEXT, attempt INTEGER, detail TEXT)")
+        db.execute("INSERT INTO state VALUES ('research', 1, '')")
+
+
+def checkpoint(db, stage, attempt, detail=""):
+    with db:
+        db.execute("UPDATE state SET stage = ?, attempt = ?, detail = ?", (stage, attempt, detail))
+
+
+def verdict(report, allowed):
+    first_line = report.splitlines()[0].strip()
+    if first_line not in allowed:
+        raise ValueError("agent report must begin with " + " or ".join(allowed))
+    return first_line
+
+
+def prompt_for(stage, run, meta, attempt, evidence):
+    project = meta["project"]
+    lines = [
+        f"Role: {stage}", STAGES[stage], f"User goal: {meta['goal']}",
+        "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
+        "Use Git only to inspect files and history. Do not use Git to change files, stage changes, commit, switch revisions, change configuration, or contact remotes. Use the provided git command and leave changes unstaged.",
+        "Project constraints:", *project.get("constraints", []),
+        f"Required reading in the checkout: {', '.join(project.get('required_reading', []))}",
+        f"Optional staged references: {run / 'references'}",
+        "Skill instructions:", (run / "skill.md").read_text(),
+    ]
+    if meta.get("check_mode") == "live":
+        lines.append("Validation mode: live. Use only the target and operations specified in the goal.")
+        if stage != "build":
+            lines.append("The builder executes live checks. Do not contact the target or attempt credential lookup in this stage.")
+        if stage == "plan":
+            lines.append("Report BLOCKED if the goal does not identify the target or what to validate live.")
+            lines.append("Use the checkout and staged evidence to plan the live check. Leave target reachability and credentials for the builder to verify.")
+        if stage == "build":
+            lines.append("Run the requested live check with the proposed code. Use configured credential lookups and keep secrets out of command arguments and output. Report the command, outcome, and any blocker without recording credentials.")
+        if stage == "review":
+            lines.append(f"Read {evidence / 'build.md'}. If live validation failed or lacks evidence, choose the revision verdict that matches the cause and explain what needs to be resolved.")
+    elif meta.get("check_mode") == "read-only":
+        lines.append("Validation mode: read-only simulation. Use local fixtures and simulated responses. Do not contact a Director or use live credentials.")
+    if stage != "research":
+        lines.append(f"Read the research report at {run / 'research.md'}.")
+    if stage in {"build", "review"}:
+        lines.append(f"Read the accepted plan at {run / 'plan.md'}.")
+    if stage == "build" and attempt > 1:
+        lines.append(f"Inspect the prior check logs or review findings in {run / 'attempts' / str(attempt - 1)}.")
+    if stage in {"research", "plan"} and attempt > 1:
+        prior = run / "attempts" / str(attempt - 1)
+        lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
+    if stage == "review":
+        lines.append(f"Read the patch and checks.json in {evidence} and inspect relevant logs.")
+    feedback = run / "follow-up.md"
+    if feedback.is_file():
+        lines.append(f"Read the user's follow-up feedback at {feedback}.")
+    return "\n".join(lines)
+
+
+def archive_research_and_plan(run, attempt):
+    evidence = run / "attempts" / str(attempt)
+    for name in ("research.md", "plan.md"):
+        shutil.copyfile(run / name, evidence / name)
+
+
+def state_detail(run, stage, attempt, detail):
+    evidence = run / "attempts" / str(attempt)
+    if stage == "complete":
+        return str((evidence / "patch.diff").resolve())
+    if stage != "blocked":
+        return detail
+    if detail == "planner reported a blocker in plan.md":
+        artifact = run / "plan.md"
+        detail = "planner reported a blocker"
+    elif detail.startswith("validation failed"):
+        artifact = evidence / "checks.json"
+    else:
+        artifact = evidence / "review.md"
+    return f"{detail}\n  {artifact.resolve()}"
+
+
+def execute(run, *, interactive=False):
+    meta = json.loads((run / "run.json").read_text())
+    workspace = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
+    lock_path = run / "lock"
+    if meta.get("in_place"):
+        lock_path = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "buildctl.lock").decode().strip())
+    index = run / "patch.index"
+    with lock_path.open("a") as lock, closing(sqlite3.connect(run / "state.sqlite")) as db:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"another process is already running in {workspace}") from error
+        while True:
+            stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
+            if stage in {"complete", "blocked"}:
+                print(f"{stage}: {state_detail(run, stage, attempt, detail)}")
+                feedback = ""
+                if interactive:
+                    try:
+                        feedback = prompt_multiline("Follow-up for this run: ", empty_exits=True)
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                if not feedback:
+                    return int(stage == "blocked")
+                with (run / "follow-up.md").open("a") as notes:
+                    notes.write(f"\n## Follow-up after attempt {attempt}\n\n{feedback}\n")
+                if detail == "planner reported a blocker in plan.md":
+                    checkpoint(db, "plan", attempt, "user follow-up")
+                elif detail.startswith("review requested more research."):
+                    archive_research_and_plan(run, attempt)
+                    checkpoint(db, "research", attempt + 1, "user follow-up")
+                else:
+                    checkpoint(db, "build", attempt + 1, "user follow-up")
+                continue
+            heading = f"{stage} (attempt {attempt})"
+            if sys.stdout.isatty():
+                heading = f"\033[34m{heading}\033[0m"
+            print(f"{heading}\n  {STAGE_PROGRESS[stage]}", flush=True)
+            evidence = run / "attempts" / str(attempt)
+            evidence.mkdir(parents=True, exist_ok=True)
+            try:
+                if git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
+                    raise ValueError("workspace HEAD changed from the recorded base revision")
+                if meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
+                    if git(workspace, "status", "--porcelain", "--untracked-files=all"):
+                        raise ValueError("in-place workspace changed before build")
+                if stage == "verify":
+                    tree = snapshot(workspace, index)
+                    (evidence / "patch.diff").write_bytes(
+                        git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
+                    )
+                    passed = verify(
+                        workspace, Path(meta["source"]), evidence, meta["project"]["checks"], attempt=attempt
+                    )
+                    if snapshot(workspace, index) != tree:
+                        raise ValueError("validation changed the proposed patch")
+                    (evidence / "verified-tree").write_text(tree)
+                    if passed:
+                        checkpoint(db, "review", attempt)
+                    else:
+                        revise(db, meta, attempt, "validation failed")
+                    continue
+                if stage == "review" and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                    checkpoint(db, "verify", attempt, "patch changed since validation")
+                    continue
+                report_dir = run if stage in {"research", "plan"} else evidence
+                report = agent(
+                    workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
+                    meta["model"], meta["timeout"], attempt=attempt,
+                    build_network=meta.get("check_mode") == "live" or meta.get("build_network", False),
+                )
+                if stage == "research":
+                    checkpoint(db, "plan", attempt)
+                elif stage == "plan":
+                    if verdict(report, ("READY", "BLOCKED")) == "READY":
+                        checkpoint(db, "build", attempt)
+                    else:
+                        checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
+                elif stage == "build":
+                    checkpoint(db, "verify", attempt)
+                elif snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                    checkpoint(db, "verify", attempt, "patch changed during review")
+                else:
+                    result = verdict(report, ("PASS", "CHANGES_REQUESTED", "RESEARCH_REQUIRED"))
+                    if result == "PASS":
+                        checkpoint(db, "complete", attempt, str(evidence / "patch.diff"))
+                    elif result == "RESEARCH_REQUIRED":
+                        if attempt <= meta["max_revisions"]:
+                            archive_research_and_plan(run, attempt)
+                        revise(db, meta, attempt, "review requested more research", next_stage="research")
+                    else:
+                        revise(db, meta, attempt, "review requested changes")
+            except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+                checkpoint(db, stage, attempt, str(error) or "interrupted")
+                raise
+
+
+def revise(db, meta, attempt, reason, *, next_stage="build"):
+    if attempt <= meta["max_revisions"]:
+        checkpoint(db, next_stage, attempt + 1, reason)
+    else:
+        checkpoint(db, "blocked", attempt, f"{reason}. Revision budget exhausted")
+
+
+def prompt_multiline(label, *, empty_exits=False):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return input(label).strip()
+
+    from prompt_toolkit import prompt
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+
+    bindings = KeyBindings()
+
+    @bindings.add("c-d")
+    @bindings.add("c-m")
+    def submit(event):
+        event.current_buffer.validate_and_handle()
+
+    @bindings.add("c-j")
+    @bindings.add("escape", "c-m")
+    def newline(event):
+        event.current_buffer.insert_text("\n")
+
+    # Preserve prompt-toolkit's bindings when the terminal reports Ctrl keys as CSI-u.
+    extended_keys = {
+        f"\x1b[{ord(letter)};5u": ANSI_SEQUENCES[chr(ord(letter) - 96)]
+        for letter in "abcdefghijklmnopqrstuvwxyz"
+    }
+    extended_keys.update({
+        "\x1b[13;2u": Keys.ControlJ,
+        "\x1b[27;2;13~": Keys.ControlJ,
+        "\x1b[27u": Keys.Escape,
+    })
+    original_keys = {sequence: ANSI_SEQUENCES.get(sequence) for sequence in extended_keys}
+    ANSI_SEQUENCES.update(extended_keys)
+    print("Enter submits. Shift+Enter or Ctrl+J adds a line."
+          + (" Submit a blank follow-up to exit." if empty_exits else ""))
+    try:
+        # Request distinct modified keys and restore the terminal's prior mode on exit.
+        sys.stdout.write("\x1b[>1u")
+        sys.stdout.flush()
+        return prompt(label, multiline=True, key_bindings=bindings).strip()
+    finally:
+        sys.stdout.write("\x1b[<u")
+        sys.stdout.flush()
+        for sequence, original in original_keys.items():
+            if original is None:
+                del ANSI_SEQUENCES[sequence]
+            else:
+                ANSI_SEQUENCES[sequence] = original
+
+
+def prompt_run(args):
+    if args.goal is None:
+        args.goal = prompt_multiline("Goal: ")
+    if not args.goal.strip():
+        raise ValueError("provide a goal")
+    if args.check_mode is None:
+        while args.check_mode is None:
+            choice = input("Check mode [1=read-only simulation, 2=live] (1): ").strip()
+            if choice in {"", "1"}:
+                args.check_mode = "read-only"
+            elif choice == "2":
+                args.check_mode = "live"
+            else:
+                print("Enter 1 or 2.", file=sys.stderr)
+    if args.check_mode == "live":
+        target = input("Live target: ").strip()
+        if not target:
+            raise ValueError("provide a target for live verification")
+        args.goal = f"{args.goal}\nLive target: {target}"
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="buildctl")
+    parser.add_argument("--state-dir", type=Path, default=Path(".buildctl"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("run")
+    start.add_argument("--workspace", required=True)
+    start.add_argument("--project", help="manifest path (default: projects/<workspace-name>.toml)")
+    start.add_argument("--goal")
+    interaction = start.add_mutually_exclusive_group()
+    interaction.add_argument("--interactive", dest="interactive", action="store_true",
+                             help="prompt for the goal and validation details (default)")
+    interaction.add_argument("--non-interactive", dest="interactive", action="store_false",
+                             help="require the goal and check mode as command-line arguments")
+    start.set_defaults(interactive=True)
+    start.add_argument("--ref", default="HEAD")
+    checkout = start.add_mutually_exclusive_group()
+    checkout.add_argument("--in-place", dest="in_place", action="store_true",
+                          help="edit and verify in the source checkout (default)")
+    checkout.add_argument("--isolated", dest="in_place", action="store_false",
+                          help="edit and verify in a separate checkout")
+    start.set_defaults(in_place=True)
+    check_mode = start.add_mutually_exclusive_group()
+    check_mode.add_argument("--live-check", dest="check_mode", action="store_const", const="live",
+                            help="ask the network-enabled builder to run the live check specified in the goal")
+    check_mode.add_argument("--read-only-check", dest="check_mode", action="store_const", const="read-only",
+                            help="validate with local tests and simulations")
+    start.add_argument("--model", default="gpt-6.2-sol",
+                       help="Codex agent model (default: %(default)s)")
+    start.add_argument("--timeout", type=int, default=1200, help="seconds per agent")
+    start.add_argument("--max-revisions", type=int, default=8,
+                       help="automatic revisions after the initial build (default: %(default)s)")
+    for command in ("status", "resume", "diff"):
+        commands.add_parser(command).add_argument("run_id")
+    args = parser.parse_args()
+    if args.command == "run":
+        if args.project is None:
+            workspace_name = Path(args.workspace).resolve().name
+            args.project = Path("projects") / f"{workspace_name}.toml"
+            if not args.project.is_file():
+                start.error(f"could not find inferred manifest {args.project}; specify --project PATH")
+        if args.interactive:
+            print(f"Workspace: {Path(args.workspace).resolve()}")
+            print(f"Project:   {args.project}")
+            print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
+            print(f"Model:     {args.model}", flush=True)
+            try:
+                prompt_run(args)
+            except (EOFError, KeyboardInterrupt):
+                print("buildctl: cancelled before creating a run", file=sys.stderr)
+                return 130
+            except ValueError as error:
+                start.error(str(error))
+        if args.goal is None or not args.goal.strip():
+            start.error("provide a goal")
+        if args.check_mode is None:
+            start.error("choose --live-check or --read-only-check")
+    run_id = uuid4().hex[:12] if args.command == "run" else args.run_id
+    if not re.fullmatch(r"[0-9a-f]{12}", run_id):
+        parser.error("invalid run ID")
+    run = args.state_dir.resolve() / "runs" / run_id
+    try:
+        if args.command == "run":
+            if args.timeout < 1 or args.max_revisions < 0:
+                start.error("provide a positive timeout and a nonnegative revision limit")
+            initialize(args, run)
+            return execute(run, interactive=args.interactive)
+        if not (run / "state.sqlite").is_file():
+            raise ValueError(f"run {run_id} has no workflow state")
+        if args.command == "resume":
+            return execute(run)
+        with closing(sqlite3.connect(run / "state.sqlite")) as db:
+            stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
+        if args.command == "status":
+            print(f"{run_id}  {stage}  attempt {attempt}")
+            print(run)
+            if detail or stage in {"complete", "blocked"}:
+                print(state_detail(run, stage, attempt, detail))
+        else:
+            patch = run / "attempts" / str(attempt) / "patch.diff"
+            if not patch.is_file():
+                raise ValueError("current attempt has no captured patch")
+            sys.stdout.buffer.write(patch.read_bytes())
+        return 0
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            print(error.stderr.decode(errors="replace").strip(), file=sys.stderr)
+        print(f"buildctl: command failed with exit {error.returncode}. See {run} for evidence.", file=sys.stderr)
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        print(f"buildctl: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print(f"buildctl: interrupted. Run {run_id} can be resumed after initialization.", file=sys.stderr)
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
