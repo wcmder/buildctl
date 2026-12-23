@@ -48,6 +48,10 @@ def load_project(path):
     return project
 
 
+def workspace_has_changes(workspace):
+    return bool(git(workspace, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
+
+
 def initialize(args, run):
     source = Path(args.workspace).resolve()
     manifest = Path(args.project).resolve()
@@ -62,8 +66,8 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if run.is_relative_to(source):
             raise ValueError("--in-place requires a state directory outside the source checkout")
-        if git(source, "status", "--porcelain", "--untracked-files=all"):
-            raise ValueError("--in-place requires a clean working tree and index")
+        if workspace_has_changes(source):
+            raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
     run.mkdir(parents=True, mode=0o700)
     print(f"Run {run.name}", flush=True)
     workspace = source
@@ -130,7 +134,7 @@ def prompt_for(stage, run, meta, attempt, evidence):
         if stage == "review":
             lines.append(f"Read {evidence / 'build.md'}. If live validation failed or lacks evidence, choose the revision verdict that matches the cause and explain what needs to be resolved.")
     elif meta.get("check_mode") == "read-only":
-        lines.append("Validation mode: read-only simulation. Use local fixtures and simulated responses. Do not contact a Director or use live credentials.")
+        lines.append("Validation mode: read-only simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not contact a Director or use live credentials.")
     if stage != "research":
         lines.append(f"Read the research report at {run / 'research.md'}.")
     if stage in {"build", "review"}:
@@ -214,7 +218,7 @@ def execute(run, *, interactive=False):
                 if git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
                     raise ValueError("workspace HEAD changed from the recorded base revision")
                 if meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
-                    if git(workspace, "status", "--porcelain", "--untracked-files=all"):
+                    if workspace_has_changes(workspace):
                         raise ValueError("in-place workspace changed before build")
                 if stage == "verify":
                     tree = snapshot(workspace, index)
@@ -257,7 +261,7 @@ def execute(run, *, interactive=False):
                     if result == "PASS":
                         checkpoint(db, "complete", attempt, str(evidence / "patch.diff"))
                     elif result == "RESEARCH_REQUIRED":
-                        if attempt <= meta["max_revisions"]:
+                        if can_revise(meta, attempt):
                             archive_research_and_plan(run, attempt)
                         revise(db, meta, attempt, "review requested more research", next_stage="research")
                     else:
@@ -267,8 +271,13 @@ def execute(run, *, interactive=False):
                 raise
 
 
+def can_revise(meta, attempt):
+    limit = meta["max_revisions"]
+    return limit is None or attempt <= limit
+
+
 def revise(db, meta, attempt, reason, *, next_stage="build"):
-    if attempt <= meta["max_revisions"]:
+    if can_revise(meta, attempt):
         checkpoint(db, next_stage, attempt + 1, reason)
     else:
         checkpoint(db, "blocked", attempt, f"{reason}. Revision budget exhausted")
@@ -343,6 +352,10 @@ def prompt_run(args):
         if not target:
             raise ValueError("provide a target for live verification")
         args.goal = f"{args.goal}\nLive target: {target}"
+    else:
+        target = input("Target context for offline checks (Enter to skip): ").strip()
+        if target:
+            args.goal = f"{args.goal}\nOffline target context: {target}"
 
 
 def main():
@@ -374,8 +387,12 @@ def main():
     start.add_argument("--model", default="gpt-6.2-sol",
                        help="Codex agent model (default: %(default)s)")
     start.add_argument("--timeout", type=int, default=1200, help="seconds per agent")
-    start.add_argument("--max-revisions", type=int, default=8,
-                       help="automatic revisions after the initial build (default: %(default)s)")
+    revisions = start.add_mutually_exclusive_group()
+    revisions.add_argument("--max-revisions", type=int,
+                           help="automatic revisions after the initial build (default: %(default)s)")
+    revisions.add_argument("--loop-till-cancel", dest="max_revisions", action="store_const", const=None,
+                           help="allow unlimited automatic revisions")
+    start.set_defaults(max_revisions=8)
     for command in ("status", "resume", "diff"):
         commands.add_parser(command).add_argument("run_id")
     args = parser.parse_args()
@@ -386,17 +403,27 @@ def main():
             if not args.project.is_file():
                 start.error(f"could not find inferred manifest {args.project}; specify --project PATH")
         if args.interactive:
-            print(f"Workspace: {Path(args.workspace).resolve()}")
-            print(f"Project:   {args.project}")
-            print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
-            print(f"Model:     {args.model}", flush=True)
             try:
+                workspace = Path(args.workspace).resolve()
+                if args.in_place and workspace_has_changes(workspace):
+                    print("In-place mode requires a clean working tree and index.")
+                    choice = input("Use an isolated checkout of the committed revision instead? [y/N]: ")
+                    if choice.strip().lower() not in {"y", "yes"}:
+                        print("buildctl: cancelled before creating a run", file=sys.stderr)
+                        return 1
+                    args.in_place = False
+                print(f"Workspace: {workspace}")
+                print(f"Project:   {args.project}")
+                print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
+                print(f"Model:     {args.model}", flush=True)
                 prompt_run(args)
             except (EOFError, KeyboardInterrupt):
                 print("buildctl: cancelled before creating a run", file=sys.stderr)
                 return 130
             except ValueError as error:
                 start.error(str(error))
+            except subprocess.CalledProcessError as error:
+                start.error(error.stderr.decode(errors="replace").strip() or "could not check workspace status")
         if args.goal is None or not args.goal.strip():
             start.error("provide a goal")
         if args.check_mode is None:
@@ -407,7 +434,7 @@ def main():
     run = args.state_dir.resolve() / "runs" / run_id
     try:
         if args.command == "run":
-            if args.timeout < 1 or args.max_revisions < 0:
+            if args.timeout < 1 or (args.max_revisions is not None and args.max_revisions < 0):
                 start.error("provide a positive timeout and a nonnegative revision limit")
             initialize(args, run)
             return execute(run, interactive=args.interactive)

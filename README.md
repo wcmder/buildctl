@@ -15,6 +15,39 @@ buildctl --help
 
 In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. You can also run `python3 -m buildctl.cli` from the workspace root without installing the package.
 
+## CLI reference
+
+| Command | What it does |
+| --- | --- |
+| `buildctl run --workspace PATH` | Start a new run. Interactive setup asks for the goal and check mode when omitted. |
+| `buildctl status RUN_ID` | Show the saved stage, attempt number, run directory, and outcome details. For a blocked or completed run it also shows the full path to the relevant artifact. |
+| `buildctl resume RUN_ID` | Continue an interrupted run from its saved stage with its existing goal, checkout, model, check mode, and revision limit. |
+| `buildctl diff RUN_ID` | Write the current attempt's captured patch to standard output. The patch becomes available after verification captures it. Use `> proposed.patch` to save a copy. |
+| `buildctl --help` | List commands and global options. Use `buildctl COMMAND --help` for options on a specific command. |
+
+`--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`.
+
+### `run` options
+
+| Option | Behavior |
+| --- | --- |
+| `--workspace PATH` | Required. Select the source Git repository. In-place runs require its repository root. |
+| `--project PATH` | Select a manifest. The default is `projects/<workspace-name>.toml` relative to the current directory. |
+| `--goal TEXT` | Provide the work to do. Interactive setup prompts when this is omitted. |
+| `--interactive` | Use terminal prompts. This is the default. |
+| `--non-interactive` | Require `--goal` and a check mode on the command line. For a live check, include the target and operation in the goal. |
+| `--in-place` | Edit and verify in the source checkout at its current `HEAD`. This is the default and requires a clean working tree and index. |
+| `--isolated` | Edit and verify in a separate checkout. |
+| `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
+| `--read-only-check` | Use local tests and simulated responses. The builder can still edit project files. |
+| `--live-check` | Enable builder network access and run the live operation described in the goal. Interactive setup prompts for the target. |
+| `--model MODEL` | Select the Codex model for all agent stages. Defaults to `gpt-6.2-sol`. |
+| `--timeout SECONDS` | Set the timeout for each agent session. Defaults to 1200 seconds. Manifest checks have their own timeouts. |
+| `--max-revisions COUNT` | Cap automatic revisions after the initial build. Defaults to 8. Use `0` to disable automatic revisions. |
+| `--loop-till-cancel` | Remove the automatic revision cap. A successful run, a planner blocker, a runner error, or Ctrl+C can still end the loop. |
+
+Choose one option from each pair if you specify it explicitly: `--interactive` or `--non-interactive`, `--in-place` or `--isolated`, `--read-only-check` or `--live-check`, and `--max-revisions` or `--loop-till-cancel`.
+
 ## Run the Versa project
 
 You need Git and an authenticated Codex CLI. `buildctl` looks for `codex` on `PATH` first. On macOS, it can also use the CLI bundled with the Codex extension in the standard VS Code extensions directory. The example assumes that the Versa Git repository is at `../sdn/versa` and already has an executable `.venv/bin/python`. The manifest uses Versa's virtual environment for validation dependencies and imports Versa source from the run checkout.
@@ -47,6 +80,8 @@ Builder edits remain in the Versa working tree after completion or interruption.
 
 Add `--isolated` to build and verify in a separate checkout of a committed revision. It starts at `HEAD` by default, and `--ref` selects a different commit. The separate checkout contains the files tracked at that commit, and the run stores its proposed changes as a patch.
 
+If the source checkout has uncommitted changes, interactive setup offers an isolated checkout before asking for the goal or check mode. Choose it to continue from the committed revision, or decline to exit without creating a run. For a noninteractive run with local changes, specify `--isolated` explicitly.
+
 Each new run requires one check mode. Use `--read-only-check` for local tests and simulations. The builder can still edit the project files. Use `--live-check` to enable builder network access and have it run a live test. Describe the operation to validate in the goal. A live Versa test requires a reachable Director, a configuration, and access to credentials from the builder's runtime. The reviewer checks the builder's live evidence, and automated verification runs the commands in `[[checks]]` in either mode. `resume` uses the mode saved with the run.
 
 Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
@@ -55,7 +90,7 @@ Interactive setup is the default. The CLI shows the workspace, project manifest,
 buildctl run --workspace ../sdn/versa
 ```
 
-Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For live verification, describe the operation in the goal and enter the target when prompted. For Versa, the target can be a lab name such as `test` or `dev`. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. Include the target and the operation in the goal for a noninteractive live check.
+Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For an offline check, you can enter an optional target such as `test` or `dev` to identify the local configuration the agents should consult. In an isolated checkout, that configuration needs to be present at the selected commit or available as a staged reference. For live verification, describe the operation in the goal and enter the required target when prompted. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. Include the target and the operation in the goal for a noninteractive live check.
 
 When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The run can return to Research, Plan, or Build depending on the previous outcome. Follow-up attempts are available even after the automatic revision budget is exhausted. Press Enter on a blank follow-up to exit.
 
@@ -85,7 +120,7 @@ With `--read-only-check`, agents use local tests and simulations. The builder ca
 
 ### Revisions, follow-ups, and resuming
 
-- **Automatic revision.** A failed check or `CHANGES_REQUESTED` sends the run back to Build. When a review finding needs new evidence or invalidates an assumption, `RESEARCH_REQUIRED` starts another Research → Plan → Build cycle with the prior review, evidence, and checkout edits available. The runner archives the previous research and plan under their attempt number. Either route consumes one automatic revision. The default budget is eight after the initial build. Set `--max-revisions 0` to disable automatic revisions. If the budget runs out, the run reports `blocked`.
+- **Automatic revision.** A failed check or `CHANGES_REQUESTED` sends the run back to Build. When a review finding needs new evidence or invalidates an assumption, `RESEARCH_REQUIRED` starts another Research → Plan → Build cycle with the prior review, evidence, and checkout edits available. The runner archives the previous research and plan under their attempt number. Either route consumes one automatic revision. The default budget is eight after the initial build. Set `--max-revisions 0` to disable automatic revisions or use `--loop-till-cancel` to remove the revision cap. Without a cap, the run can still finish successfully, stop on a planner blocker or runner error, or be interrupted with Ctrl+C. `resume` keeps the saved revision setting.
 - **Interactive follow-up.** After `complete` or `blocked`, the interactive prompt can append your feedback to `follow-up.md`. Later agents receive a pointer to that file. The run returns to Plan after a planner blocker, to Research after an exhausted research request, or to Build after other outcomes. The checkout and run ID stay the same, and earlier reports and patches remain available under their attempt numbers.
 - **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. An interrupted build starts from the edits already in the checkout. `resume` runs without the interactive follow-up prompt. A run already marked `complete` or `blocked` reports that state and exits on resume.
 
