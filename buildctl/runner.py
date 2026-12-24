@@ -1,16 +1,76 @@
 """Subprocess boundaries for Git and the Codex agent runner."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Thread
+from uuid import uuid4
+
+
+def sensitive_name(name):
+    return bool(re.search(r"(?:^|_)(?:password|passwd|token|secret|api_key|private_key|access_key|authorization)$", name, re.I))
+
+
+def redact(text):
+    """Best-effort filtering for text logs. Collectors must still sanitize at source."""
+    for key, value in os.environ.items():
+        if value and sensitive_name(key):
+            text = text.replace(value, "[REDACTED]")
+    text = re.sub(r"(?i)(https?://[^\s/@:]+:)[^@\s]+@", r"\1[REDACTED]@", text)
+    key = r"(?:password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|authorization)"
+    prefix = rf"""(?:\bbearer\s+|--{key}\s+|\b{key}["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?)"""
+    value = r"""("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}"']+)"""
+    return re.sub(
+        f"({prefix}){value}",
+        lambda match: match[1] + ('"[REDACTED]"' if match[2].startswith('"') else '[REDACTED]'),
+        text, flags=re.I,
+    )
+
+
+def redact_event(line):
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return redact(line)
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {k: "[REDACTED]" if sensitive_name(k) else clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return redact(value) if isinstance(value, str) else value
+
+    return json.dumps(clean(event)) + "\n"
+
+
+def archive_existing(directory, paths):
+    existing = [path for path in paths if path.exists()]
+    if existing:
+        archive = directory / "history" / uuid4().hex
+        archive.mkdir(parents=True)
+        for path in existing:
+            path.rename(archive / path.name)
+
+
+@contextmanager
+def filtered_log(path):
+    with TemporaryFile() as raw:
+        try:
+            yield raw
+        finally:
+            raw.seek(0)
+            with path.open("w") as output:
+                for line in raw:
+                    output.write(redact(line.decode(errors="replace")))
 
 
 def git(cwd, *args, env=None):
@@ -79,7 +139,7 @@ def show_command_events(events, stage, attempt):
             continue
         if event.get("type") == "item.started" and isinstance(item.get("command"), str):
             label = stage_label(stage, attempt, bracketed=True)
-            print(f"  {label} Running: {json.dumps(item['command'], ensure_ascii=False)}", flush=True)
+            print(f"  {label} Running: {json.dumps(redact(item['command']), ensure_ascii=False)}", flush=True)
         elif event.get("type") == "item.completed":
             exit_code = item.get("exit_code")
             status = f"exit {exit_code}" if exit_code is not None else item.get("status", "finished")
@@ -88,7 +148,8 @@ def show_command_events(events, stage, attempt):
 
 def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_network=False, offline=False):
     answer = evidence / f"{stage}.md"
-    answer.unlink(missing_ok=True)
+    log_path = evidence / f"{stage}.log"
+    archive_existing(evidence, [answer, log_path])
     sandbox = "workspace-write" if stage in {"build", "validate"} else "read-only"
     network_access = "true" if stage in {"build", "validate"} and build_network and not offline else "false"
     command = [
@@ -112,8 +173,10 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
     git_executable = shutil.which("git")
     if not git_executable:
         raise FileNotFoundError("Git executable not found on PATH")
-    log_path = evidence / f"{stage}.log"
-    with TemporaryDirectory(prefix="buildctl-agent-") as bin_dir, log_path.open("wb") as log:
+    with TemporaryDirectory(prefix="buildctl-agent-") as bin_dir:
+        raw_path = Path(bin_dir) / "events"
+        raw_answer = Path(bin_dir) / "answer"
+        command[command.index("--output-last-message") + 1] = str(raw_answer)
         git_wrapper = Path(bin_dir) / "git"
         policy = Path(__file__).with_name("git_read_only.py").resolve()
         invocation = shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
@@ -124,22 +187,28 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
         finished = Event()
 
         def report_progress():
-            with log_path.open("rb") as events:
+            with raw_path.open("rb") as events:
                 while not finished.wait(0.25):
                     show_command_events(events, stage, attempt)
                 show_command_events(events, stage, attempt)
 
         progress = Thread(target=report_progress, daemon=True)
+        raw_path.touch()
         progress.start()
         try:
-            subprocess.run(
-                command, input=prompt.encode(), stdout=log, stderr=subprocess.STDOUT,
-                cwd=workspace, check=True, timeout=timeout,
-            )
+            with raw_path.open("wb") as log:
+                subprocess.run(
+                    command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
+                    cwd=workspace, check=True, timeout=timeout,
+                )
         finally:
-            log.flush()
             finished.set()
             progress.join()
+            with raw_path.open(errors="replace") as raw, log_path.open("w") as output:
+                for line in raw:
+                    output.write(redact_event(line))
+            if raw_answer.exists():
+                answer.write_text(redact(raw_answer.read_text()))
     result = answer.read_text().strip()
     if not result:
         raise ValueError(f"{stage} agent returned an empty report")
@@ -148,6 +217,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
 
 def verify(workspace, source, evidence, checks, *, attempt, offline=False):
     logs = evidence / "checks"
+    archive_existing(evidence, [logs, evidence / "checks.json"])
     logs.mkdir(exist_ok=True)
     sandbox = []
     if offline:
@@ -168,10 +238,12 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
             return value
 
         argv = [expand(arg) for arg in check["argv"]]
+        if redact(shlex.join(argv)) != shlex.join(argv):
+            raise ValueError("remove credentials from command arguments")
         env = {**os.environ, **{key: expand(value) for key, value in check.get("env", {}).items()}}
         log_path = logs / (check["name"] + ".log")
         result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
-        with log_path.open("wb") as log:
+        with filtered_log(log_path) as log:
             try:
                 label = stage_label("verify", attempt, bracketed=True)
                 print(f"  {label} Running: {shlex.join(argv)}", flush=True)
@@ -181,18 +253,19 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
                 )
                 result["exit_code"] = process.returncode
             except (OSError, subprocess.TimeoutExpired) as error:
-                result["error"] = str(error)
+                result["error"] = redact(str(error))
         results.append(result)
     (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n")
     return all(result.get("exit_code") == 0 for result in results)
 
 
-def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, target=None):
+def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, target=None, phase="before"):
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
         return
-    destination = evidence / "evidence"
-    destination.mkdir(exist_ok=True)
+    destination = evidence / "evidence" / phase
+    archive_existing(destination.parent, [destination])
+    destination.mkdir(parents=True, exist_ok=True)
     results = []
     sandbox = [
         codex_executable(), "sandbox", "-P", "buildctl-evidence",
@@ -223,16 +296,18 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, 
             return value
 
         argv = [expand(arg) for arg in collector["argv"]]
+        if redact(shlex.join(argv)) != shlex.join(argv):
+            raise ValueError("remove credentials from command arguments")
         env = {**os.environ, **{key: expand(value) for key, value in collector.get("env", {}).items()}}
         result.update(argv=argv, log=f"{collector['name']}.log")
         print(f"  [evidence (attempt {attempt})] Running: {shlex.join(argv)}", flush=True)
-        with (destination / result["log"]).open("wb") as log:
+        with filtered_log(destination / result["log"]) as log:
             try:
                 process = subprocess.run([*sandbox, *argv], cwd=workspace, env=env,
                                          stdout=log, stderr=subprocess.STDOUT,
                                          timeout=collector.get("timeout", 60))
                 result.update(exit_code=process.returncode, status="complete" if process.returncode == 0 else "failed")
             except (OSError, subprocess.TimeoutExpired) as error:
-                result.update(status="failed", error=str(error))
+                result.update(status="failed", error=redact(str(error)))
         results.append(result)
     (destination / "index.json").write_text(json.dumps(results, indent=2) + "\n")

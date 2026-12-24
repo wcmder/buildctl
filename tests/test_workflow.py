@@ -1,0 +1,137 @@
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from buildctl import cli, runner
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.source = self.root / "source"
+        self.source.mkdir()
+        for args in (["init", "-q"], ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                      "commit", "-qm", "base", "--allow-empty"]):
+            subprocess.run(["git", *args], cwd=self.source, check=True)
+        self.run_dir = self.root / "run"
+        manifest = self.root / "project.toml"
+        manifest.write_text('skill="skill.md"\nlive_targets=["lab"]\n[[checks]]\nname="unit"\nargv=["false"]\n')
+        (self.root / "skill.md").write_text("test")
+        self.args = cli.argparse.Namespace(workspace=self.source, project=manifest, ref="HEAD",
+            goal="inspect", check_mode="live", target="lab", model=None, timeout=10,
+            in_place=True, solution_only=False, max_revisions=1)
+        self.roles = []
+
+    def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
+        self.roles.append(stage)
+        answer = next(self.answers)
+        (directory / f"{stage}.md").write_text(answer)
+        (directory / f"{stage}.log").write_text(answer)
+        return answer
+
+    def execute(self, *answers, **kwargs):
+        self.answers = iter(answers)
+        with patch.object(cli, "agent", self.fake_agent):
+            return cli.execute(self.run_dir, **kwargs)
+
+    def test_collect_interruption(self):
+        cli.initialize(self.args, self.run_dir)
+        def interrupt_after(*args, **kwargs):
+            if kwargs.get("phase") == "after":
+                raise KeyboardInterrupt
+
+        with patch.object(cli, "collect_evidence", side_effect=interrupt_after):
+            with self.assertRaises(KeyboardInterrupt):
+                self.execute("research", "READY", "built")
+        with sqlite3.connect(self.run_dir / "state.sqlite") as db:
+            self.assertEqual(db.execute("SELECT stage FROM state").fetchone(), ("collect",))
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(self.roles, ["research", "plan", "build", "review"])
+
+    def test_failed_checks_cannot_pass(self):
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("research", "READY", "built", "PASS")
+
+    def test_failure_routes(self):
+        cli.initialize(self.args, self.run_dir)
+        self.execute("research", "READY", "built", "RESEARCH_REQUIRED", "new", "READY",
+                     "rebuilt", "CHANGES_REQUESTED")
+        self.assertEqual(self.roles, ["research", "plan", "build", "review"] * 2)
+        self.assertTrue((self.run_dir / "attempts/1/plan.md").exists())
+
+    def test_plan_follow_up(self):
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "prompt_multiline", side_effect=["retry", ""]):
+            self.execute("research", "BLOCKED\nold", "BLOCKED\nnew", interactive=True)
+        for ext in ("log", "md"):
+            self.assertIn("old", (self.run_dir / f"attempts/1/plan.{ext}").read_text())
+
+    def test_target_and_validator(self):
+        self.args.solution_only = True
+        for target in (None, "  ", "unknown"):
+            self.args.target = target
+            with self.assertRaises(ValueError):
+                cli.initialize(self.args, self.run_dir)
+        self.args.target = "lab"
+        cli.initialize(self.args, self.run_dir)
+        meta = json.loads((self.run_dir / "run.json").read_text())
+        prompt = cli.prompt_for("validate", self.run_dir, meta, 1, self.run_dir)
+        self.assertIn("lab -- COMMAND", prompt)
+        self.assertNotIn("unless the goal", prompt)
+        self.assertEqual(self.execute("research", "READY", "validated", "PASS\nsolution"), 0)
+
+    def test_snapshots_and_redaction(self):
+        sandbox = self.root / "mock-codex"
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o700)
+        with patch.object(runner, "codex_executable", return_value=str(sandbox)), patch.dict(
+                os.environ, LAB_PASSWORD="example-secret"):
+            for phase in ("before", "after"):
+                argv = [sys.executable, "-c", "import os; print(os.environ['LAB_PASSWORD'])", phase]
+                runner.collect_evidence(self.source, self.source, self.root,
+                    [dict(name="probe", argv=argv)], attempt=1, offline=True, phase=phase)
+        for phase in ("before", "after"):
+            folder = self.root / "evidence" / phase
+            self.assertEqual((folder / "probe.log").read_text().strip(), "[REDACTED]")
+            self.assertEqual(json.loads((folder / "index.json").read_text())[0]["argv"][-1], phase)
+        self.assertNotIn("abc", runner.redact_event('{"output":"Authorization: Bearer abc"}'))
+        self.assertEqual(runner.redact("check token lifetime"), "check token lifetime")
+
+    def test_known_fix_then_success(self):
+        cli.initialize(self.args, self.run_dir)
+        real_verify = cli.verify
+
+        def verify(workspace, source, evidence, checks, **kwargs):
+            if kwargs["attempt"] == 2:
+                checks = [dict(name="unit", argv=["true"])]
+            return real_verify(workspace, source, evidence, checks, **kwargs)
+
+        with patch.object(cli, "verify", verify):
+            self.assertEqual(self.execute("research", "READY", "built", "CHANGES_REQUESTED",
+                                          "fixed", "PASS"), 0)
+        self.assertEqual(self.roles[-2:], ["build", "review"])
+
+    def test_agent_log_and_report(self):
+        codex = self.root / "fake-codex"
+        codex.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text('PASS\\npassword=hidden')
+print(json.dumps(dict(type='item.started', item=dict(type='command_execution', command='tool --token hidden'))))
+""")
+        codex.chmod(0o700)
+        with patch.object(runner, "codex_executable", return_value=str(codex)):
+            for _ in range(2):
+                report = runner.agent(self.source, self.root, "review", "inspect", None, 10, attempt=1)
+                self.assertNotIn("hidden", report)
+                self.assertNotIn("hidden", (self.root / "review.log").read_text())
+        self.assertEqual(len(list(self.root.glob("history/*/review.md"))), 1)

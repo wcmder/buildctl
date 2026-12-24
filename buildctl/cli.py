@@ -14,7 +14,7 @@ import sys
 import tomllib
 from uuid import uuid4
 
-from .runner import agent, collect_evidence, git, snapshot, stage_label, verify
+from .runner import redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
 
 STAGES = {
@@ -30,6 +30,7 @@ STAGE_PROGRESS = {
     "plan": "Defining the changes and how to verify them.",
     "build": "Implementing the plan in the checkout.",
     "validate": "Checking the proposed solution against available evidence.",
+    "collect": "Collecting evidence after the agent finished.",
     "verify": "Capturing the patch and running project checks.",
     "review": "Reviewing the patch and verification evidence.",
 }
@@ -47,6 +48,10 @@ def load_project(path, *, solution_only=False):
             raise ValueError(f"invalid or duplicate check name: {name}")
         if not check["argv"] or not all(isinstance(arg, str) for arg in check["argv"]):
             raise ValueError(f"check {name} must have a nonempty argv array")
+        if any(sensitive_name(key) for key in check.get("env", {})):
+            raise ValueError(f"{name}: inherit credentials from the environment instead of storing them in the manifest")
+        if redact(shlex.join(check["argv"])) != shlex.join(check["argv"]):
+            raise ValueError(f"{name}: remove credentials from command arguments")
         names.add(name)
         if "timeout" in check and (not isinstance(check["timeout"], (int, float)) or check["timeout"] <= 0):
             raise ValueError(f"invalid timeout for {name}")
@@ -60,20 +65,34 @@ def workspace_has_changes(workspace):
     return bool(git(workspace, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
 
 
+def validate_target(project, target):
+    if not target or not target.strip() or redact(target) != target:
+        raise ValueError("live checks require --target")
+    targets = project.get("live_targets")
+    if targets is not None and target not in targets:
+        raise ValueError("choose a live target from " + ", ".join(targets))
+    if "ssh" in project and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", target):
+        raise ValueError("provide a single SSH target identifier")
+
+
 def initialize(args, run):
     source = Path(args.workspace).resolve()
     manifest = Path(args.project).resolve()
     project = load_project(manifest, solution_only=args.solution_only)
+    if args.check_mode == "live":
+        validate_target(project, args.target)
+    if redact(args.goal) != args.goal or (args.target and redact(args.target) != args.target):
+        raise ValueError("remove credentials from the goal")
     revision = git(
         source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"
     ).decode().strip()
+    if run.is_relative_to(source):
+        raise ValueError("use a state directory outside the source checkout")
     if args.in_place:
         if Path(git(source, "rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
             raise ValueError("--in-place requires the Git repository root")
         if git(source, "rev-parse", "HEAD").decode().strip() != revision:
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
-        if run.is_relative_to(source):
-            raise ValueError("--in-place requires a state directory outside the source checkout")
         if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
     run.mkdir(parents=True, mode=0o700)
@@ -126,6 +145,10 @@ def prompt_for(stage, run, meta, attempt, evidence):
     role = STAGES[stage]
     if solution_only and stage == "review":
         role = "Independently assess the recommendation and validation evidence. Start with PASS, PLAN_REQUIRED, or RESEARCH_REQUIRED alone on the first line. On PASS, write the complete user-facing recommendation below the verdict, with evidence, limitations, and next steps. Use PLAN_REQUIRED to correct the proposed solution and RESEARCH_REQUIRED to gather new evidence. Explain the unresolved findings. Clearly distinguish verified prerequisites from future implementation steps."
+    if stage == "review" and not solution_only and checks_failed(evidence):
+        role = ("Automated checks failed. PASS is forbidden. Begin with CHANGES_REQUESTED for a known "
+                "implementation fix, RESEARCH_REQUIRED for unexplained failures or invalid assumptions, "
+                "or BLOCKED for a confirmed external prerequisite. Explain the evidence and next action.")
     lines = [
         f"Role: {stage}", role, f"User goal: {meta['goal']}",
         "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
@@ -149,8 +172,13 @@ def prompt_for(stage, run, meta, attempt, evidence):
             if ssh.get("config"):
                 config = ssh["config"].replace("{source}", meta["source"]).replace("{workspace}", str(Path(meta["source"]) if meta.get("in_place") else run / "workspace"))
                 invocation.extend(["--config", config, "--section", ssh.get("section", "")])
-            lines.append(f"For authorized remote investigation, use {shlex.join(invocation)} TARGET -- COMMAND ARGUMENTS. Replace TARGET and any {{target}} config placeholder with the selected target. The helper reads the project-configured JSON connection or resolves BUILDCTL_SSH_<TARGET> when no config is set. Choose diagnostic commands based on observed failures, inspect relevant source and logs, and save sanitized evidence under {evidence}. Use read-only remote operations unless the goal explicitly authorizes modifications. Remote account permissions enforce access.")
-        lines.append("Validation mode: live. Use only the target and operations specified in the goal.")
+            target_name = meta["target"]
+            invocation = [part.replace("{target}", target_name) for part in invocation]
+            invocation.append(target_name)
+            access = ("Only read-only remote operations are allowed, regardless of the goal." if solution_only
+                      else "Use read-only remote operations unless the goal explicitly authorizes modifications.")
+            lines.append(f"For authorized remote investigation, use {shlex.join(invocation)} -- COMMAND ARGUMENTS. The helper reads the project-configured JSON connection or resolves BUILDCTL_SSH_<TARGET> when no config is set. Choose diagnostic commands based on observed failures, inspect relevant source and logs, and save sanitized evidence under {evidence}. {access} Remote account permissions enforce access.")
+        lines.append(f"Live target: {meta['target']}. Use only this target. Identify it in your report. Stop on conflicting target instructions.")
         if stage != live_stage:
             lines.append(f"The {live_stage} stage executes live checks. Do not contact the target or attempt credential lookup in this stage.")
         if stage == "plan":
@@ -185,9 +213,16 @@ def prompt_for(stage, run, meta, attempt, evidence):
     return "\n".join(lines)
 
 
+def checks_failed(evidence):
+    checks = json.loads((evidence / "checks.json").read_text())
+    return not checks or any(check.get("exit_code") != 0 for check in checks)
+
+
 def archive_research_and_plan(run, attempt):
     evidence = run / "attempts" / str(attempt)
-    for name in ("research.md", "plan.md"):
+    for name in ("research.md", "plan.md", "research.log", "plan.log"):
+        if not (run / name).exists():
+            continue
         shutil.copyfile(run / name, evidence / name)
 
 
@@ -207,7 +242,7 @@ def state_detail(run, stage, attempt, detail):
     return f"{detail}\n  {artifact.resolve()}"
 
 
-def execute(run, *, interactive=False):
+def execute(run, *, interactive=False, resume_target=None):
     meta = json.loads((run / "run.json").read_text())
     solution_only = meta.get("solution_only", False)
     offline = meta.get("check_mode") == "read-only"
@@ -221,6 +256,16 @@ def execute(run, *, interactive=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError(f"another process is already running in {workspace}") from error
+        if meta.get("check_mode") == "live":
+            if resume_target and meta.get("target") and resume_target != meta["target"]:
+                raise ValueError("cannot change the recorded live target")
+            target = meta.get("target") or resume_target
+            validate_target(meta["project"], target)
+            if not meta.get("target"):
+                meta["target"] = target
+                temporary = run / "run.json.tmp"
+                temporary.write_text(json.dumps(meta, indent=2) + "\n")
+                temporary.replace(run / "run.json")
         while True:
             stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
             if stage in {"complete", "blocked"}:
@@ -234,9 +279,10 @@ def execute(run, *, interactive=False):
                 if not feedback:
                     return int(stage == "blocked")
                 with (run / "follow-up.md").open("a") as notes:
-                    notes.write(f"\n## Follow-up after attempt {attempt}\n\n{feedback}\n")
+                    notes.write(f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n")
                 if detail == "planner reported a blocker in plan.md":
-                    checkpoint(db, "plan", attempt, "user follow-up")
+                    archive_research_and_plan(run, attempt)
+                    checkpoint(db, "plan", attempt + 1, "user follow-up")
                 elif detail.startswith("review requested more research."):
                     archive_research_and_plan(run, attempt)
                     checkpoint(db, "research", attempt + 1, "user follow-up")
@@ -260,28 +306,31 @@ def execute(run, *, interactive=False):
                 if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
                     if workspace_has_changes(workspace):
                         raise ValueError("in-place workspace changed before build")
+                if stage == "collect":
+                    collect_evidence(workspace, Path(meta["source"]), evidence,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt,
+                                     offline=offline, target=meta.get("target"), phase="after")
+                    checkpoint(db, "review" if solution_only else "verify", attempt)
+                    continue
                 if stage == "verify":
                     tree = snapshot(workspace, index)
                     (evidence / "patch.diff").write_bytes(
                         git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
                     )
-                    passed = verify(
+                    verify(
                         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
                         attempt=attempt, offline=offline,
                     )
                     if snapshot(workspace, index) != tree:
                         raise ValueError("validation changed the proposed patch")
                     (evidence / "verified-tree").write_text(tree)
-                    if passed:
-                        checkpoint(db, "review", attempt)
-                    else:
-                        revise(db, meta, attempt, "validation failed")
+                    checkpoint(db, "review", attempt)
                     continue
                 if stage == "review" and not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
-                if stage == "research" and not (evidence / "evidence/index.json").is_file():
+                if stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
                                      meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
                 agent_workspace = workspace
@@ -301,19 +350,17 @@ def execute(run, *, interactive=False):
                         checkpoint(db, "validate" if solution_only else "build", attempt)
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
-                elif stage == "build":
-                    collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
-                    checkpoint(db, "verify", attempt)
-                elif stage == "validate":
-                    collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
-                    checkpoint(db, "review", attempt)
+                elif stage in {"build", "validate"}:
+                    checkpoint(db, "collect", attempt)
                 elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed during review")
                 else:
                     correction = "PLAN_REQUIRED" if solution_only else "CHANGES_REQUESTED"
-                    result = verdict(report, ("PASS", correction, "RESEARCH_REQUIRED"))
+                    failed = not solution_only and checks_failed(evidence)
+                    result = verdict(report, ("BLOCKED" if failed else "PASS", correction, "RESEARCH_REQUIRED"))
+                    if result == "BLOCKED":
+                        checkpoint(db, "blocked", attempt, "review identified an external prerequisite")
+                        continue
                     if result == "PASS":
                         result_path = evidence / "patch.diff"
                         if solution_only:
@@ -334,7 +381,10 @@ def execute(run, *, interactive=False):
                     else:
                         revise(db, meta, attempt, "review requested changes")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-                checkpoint(db, stage, attempt, str(error) or "interrupted")
+                # An interrupt after a committed transition must not rewind the stage.
+                with db:
+                    db.execute("UPDATE state SET detail = ? WHERE stage = ? AND attempt = ?",
+                               (redact(str(error)) or "interrupted", stage, attempt))
                 raise
 
 
@@ -466,7 +516,10 @@ def main():
                            help="allow unlimited automatic revisions")
     start.set_defaults(max_revisions=8)
     for command in ("status", "resume", "diff"):
-        commands.add_parser(command).add_argument("run_id")
+        subcommand = commands.add_parser(command)
+        subcommand.add_argument("run_id")
+        if command == "resume":
+            subcommand.add_argument("--target", help="supply a missing target for an older live run")
     args = parser.parse_args()
     if args.command == "run":
         if not args.interactive and args.target:
@@ -517,7 +570,7 @@ def main():
         if not (run / "state.sqlite").is_file():
             raise ValueError(f"run {run_id} has no workflow state")
         if args.command == "resume":
-            return execute(run)
+            return execute(run, resume_target=args.target)
         with closing(sqlite3.connect(run / "state.sqlite")) as db:
             stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
         if args.command == "status":

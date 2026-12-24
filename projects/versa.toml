@@ -1,4 +1,5 @@
 name = "versa"
+live_targets = ["test", "dev"]
 skill = "../skills/versa-director/SKILL.md"
 required_reading = ["AGENTS.md", "structure.md", "docs/tool-flow-guide.md"]
 references = ["../docs/versa/reference"]
@@ -7,7 +8,7 @@ constraints = [
   "Respect the contributor rules in AGENTS.md and document changes to the API flow.",
   "Use the applicable Director API schemas under schemas/director/ in the Versa checkout. Cite the schema version and file paths for the operations you rely on, and flag behavior that needs live confirmation.",
   "Report simulated evidence separately from authoritative live readback.",
-  "When live diagnosis needs Director-side evidence, use the configured SSH investigation helper described in the run prompt. Inspect relevant logs, generated output, source, and system status with read-only commands. Respect the selected target, avoid credentials in output, and retain sanitized diagnostic evidence. Remote modifications require explicit authorization in the goal.",
+  "When live diagnosis needs Director-side evidence, use the configured SSH investigation helper described in the run prompt. Inspect relevant logs, generated output, source, and system status with read-only commands. Respect the selected target, avoid credentials in output, and retain sanitized diagnostic evidence. Only the implementation Builder may modify remote state with explicit authorization in the goal.",
 ]
 
 [[checks]]
@@ -23,7 +24,7 @@ timeout = 60
 
 [[evidence_sources]]
 name = "director-health"
-argv = ["{source}/.venv/bin/python", "-B", "-c", "import json,sys; from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; assert lab in ('test','dev'), 'Use an exact test or dev target'; config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
+argv = ["{source}/.venv/bin/python", "-B", "-c", "import json,sys; from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; lab in ('test','dev') or sys.exit('Use an exact test or dev target'); config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
 env = { PYTHONPATH = "{workspace}/src" }
 live = true
 timeout = 60
