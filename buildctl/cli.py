@@ -91,20 +91,25 @@ def validate_target(project, target):
 
 
 def initialize(args, run):
-    source = Path(args.workspace).resolve()
-    manifest = Path(args.project).resolve()
-    project = load_project(manifest, solution_only=args.solution_only)
+    standalone = args.workspace is None
+    source = run / "workspace" if standalone else Path(args.workspace).resolve()
+    manifest = Path(args.project).resolve() if args.project else None
+    if standalone:
+        context = tomllib.loads(manifest.read_text()) if manifest else {}
+        project = {k: context[k] for k in ("name", "skill", "references", "constraints") if k in context}
+    else:
+        project = load_project(manifest, solution_only=args.solution_only)
     args.target = normalize_target(project, args.target)
     if args.check_mode == "live":
         validate_target(project, args.target)
     if redact(args.goal) != args.goal or (args.target and redact(args.target) != args.target):
         raise ValueError("remove credentials from the goal")
-    revision = git(
+    revision = None if standalone else git(
         source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"
     ).decode().strip()
     if run.is_relative_to(source):
         raise ValueError("use a state directory outside the source checkout")
-    if args.in_place:
+    if not standalone and args.in_place:
         if Path(git(source, "rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
             raise ValueError("--in-place requires the Git repository root")
         if git(source, "rev-parse", "HEAD").decode().strip() != revision:
@@ -114,7 +119,9 @@ def initialize(args, run):
     run.mkdir(parents=True, mode=0o700)
     print(f"Run {run.name}", flush=True)
     workspace = source
-    if not args.in_place:
+    if standalone:
+        workspace.mkdir()
+    elif not args.in_place:
         repository = run / "repository"
         workspace = run / "workspace"
         git(run, "clone", "--quiet", "--no-checkout", "--no-local", "--", str(source), str(repository))
@@ -122,7 +129,11 @@ def initialize(args, run):
     for entry in project.get("required_reading", []):
         if not (workspace / entry).resolve().is_relative_to(workspace) or not (workspace / entry).is_file():
             raise ValueError(f"required reading missing from checkout: {entry}")
-    (run / "skill.md").write_text((manifest.parent / project["skill"]).read_text())
+    skill = getattr(args, "skill", None)
+    if not skill and project.get("skill"):
+        skill = manifest.parent / project["skill"]
+    if skill:
+        (run / "skill.md").write_text(Path(skill).read_text())
     references = run / "references"
     references.mkdir()
     for entry in project.get("references", []):
@@ -138,7 +149,7 @@ def initialize(args, run):
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
-        "target": args.target, "workflow_version": 2,
+        "target": args.target, "workflow_version": 2, "standalone": standalone,
     }
     (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     with closing(sqlite3.connect(run / "state.sqlite")) as db, db:
@@ -178,8 +189,12 @@ def prompt_for(stage, run, meta, attempt, evidence):
         "Project constraints:", *project.get("constraints", []),
         f"Required reading in the checkout: {', '.join(project.get('required_reading', []))}",
         f"Optional staged references: {run / 'references'}",
-        "Skill instructions:", (run / "skill.md").read_text(),
+        *(("Skill instructions:", (run / "skill.md").read_text()) if (run / "skill.md").is_file() else ()),
     ]
+    if meta.get("standalone"):
+        lines.append("Standalone advisory research. The workspace is empty. Ignore any project instructions requiring a checkout, lab, SSH or credentials. Do not contact private systems. Cite sources and distinguish supported findings from assumptions.")
+        if meta["check_mode"] == "research" and stage in {"research", "validate"}:
+            lines.append("Use public web search. Cite primary source URLs and independently check key claims. Disclose unavailable sources.")
     if solution_only:
         target = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
         lines.append(f"Solution-only workflow. Read project files in {target}. Do not implement the recommendation or modify project files or external services.")
@@ -346,7 +361,7 @@ def execute(run, *, interactive=False, resume_target=None):
             evidence = run / "attempts" / str(attempt)
             evidence.mkdir(parents=True, exist_ok=True)
             try:
-                if git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
+                if not meta.get("standalone") and git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
                     raise ValueError("workspace HEAD changed from the recorded base revision")
                 if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
                     if workspace_has_changes(workspace):
@@ -378,7 +393,7 @@ def execute(run, *, interactive=False, resume_target=None):
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
-                if stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
+                if not meta.get("standalone") and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
                                      meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name, offline=offline, target=meta.get("target"))
                 agent_workspace = workspace
@@ -389,7 +404,8 @@ def execute(run, *, interactive=False, resume_target=None):
                 report = agent(
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
                     meta["model"], meta["timeout"], attempt=attempt, run_id=run.name,
-                    build_network=network,
+                    standalone=meta.get("standalone", False),
+                    build_network=network and not meta.get("standalone"),
                     offline=offline or (modern and not network),
                 )
                 if modern and stage != "review":
@@ -413,7 +429,7 @@ def execute(run, *, interactive=False, resume_target=None):
                 elif stage == "build" and live:
                     checkpoint(db, "verify", attempt)
                 elif stage in {"build", "validate"}:
-                    checkpoint(db, "collect", attempt)
+                    checkpoint(db, "review" if meta.get("standalone") else "collect", attempt)
                 elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     if live:
                         raise ValueError("checkout changed during review. Restore verified files before resuming")
@@ -538,6 +554,8 @@ def prompt_run(args):
         args.goal = prompt_multiline("Goal: ")
     if not args.goal.strip():
         raise ValueError("provide a goal")
+    if args.workspace is None:
+        return
     if args.check_mode is None:
         while args.check_mode is None:
             choice = input("Check mode [1=read-only simulation, 2=live] (1): ").strip()
@@ -565,7 +583,9 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path(".buildctl"))
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("run")
-    start.add_argument("--workspace", required=True)
+    start.add_argument("--workspace", help="Git checkout, optional for solution-only research")
+    start.add_argument("--research-only", action="store_true", help="standalone solution with public web search")
+    start.add_argument("--skill", type=Path, help="optional standalone skill Markdown file")
     start.add_argument("--project", help="manifest path (default: projects/<workspace-name>.toml)")
     start.add_argument("--goal")
     start.add_argument("--target", help="explicit target for evidence collectors and agent context")
@@ -577,13 +597,13 @@ def main():
     interaction.add_argument("--non-interactive", dest="interactive", action="store_false",
                              help="require the goal and check mode as command-line arguments")
     start.set_defaults(interactive=True)
-    start.add_argument("--ref", default="HEAD")
+    start.add_argument("--ref")
     checkout = start.add_mutually_exclusive_group()
     checkout.add_argument("--in-place", dest="in_place", action="store_true",
                           help="edit and verify in the source checkout (default)")
     checkout.add_argument("--isolated", dest="in_place", action="store_false",
                           help="edit and verify in a separate checkout")
-    start.set_defaults(in_place=True)
+    start.set_defaults(in_place=None)
     check_mode = start.add_mutually_exclusive_group()
     check_mode.add_argument("--live-check", dest="check_mode", action="store_const", const="live",
                             help="enable live investigation and validation, plus authorized execution for implementation runs")
@@ -605,16 +625,32 @@ def main():
             subcommand.add_argument("--target", help="supply a missing target for an older live run")
     args = parser.parse_args()
     if args.command == "run":
+        if args.research_only:
+            if args.workspace or args.check_mode:
+                start.error("--research-only uses public web search without a workspace or check flags")
+            args.solution_only = True
+        if args.workspace is None:
+            if not args.solution_only:
+                start.error("provide --workspace or use --solution-only or --research-only")
+            if args.in_place is not None or args.ref or args.target is not None or args.check_mode == "live":
+                start.error("checkout options, --target and --live-check require --workspace")
+            args.check_mode = args.check_mode or "research"
+            args.in_place = False
+        elif args.skill:
+            start.error("--skill is for standalone research. Configure workspace skills in the manifest")
+        if args.in_place is None:
+            args.in_place = True
+        args.ref = args.ref or "HEAD"
         if not args.interactive and args.target:
             args.goal = f"{args.goal or ''}\nTarget: {args.target}" if args.goal else None
-        if args.project is None:
+        if args.workspace and args.project is None:
             workspace_name = Path(args.workspace).resolve().name
             args.project = Path("projects") / f"{workspace_name}.toml"
             if not args.project.is_file():
                 start.error(f"could not find inferred manifest {args.project}; specify --project PATH")
         if args.interactive:
             try:
-                workspace = Path(args.workspace).resolve()
+                workspace = Path(args.workspace).resolve() if args.workspace else None
                 if args.in_place and not args.solution_only and workspace_has_changes(workspace):
                     print("In-place mode requires a clean working tree and index.")
                     choice = input("Use an isolated checkout of the committed revision instead? [y/N]: ")
@@ -622,9 +658,15 @@ def main():
                         print("buildctl: cancelled before creating a run", file=sys.stderr)
                         return 1
                     args.in_place = False
-                print(f"Workspace: {workspace}")
-                print(f"Project:   {args.project}")
-                print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
+                if workspace:
+                    print(f"Workspace: {workspace}")
+                    print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
+                else:
+                    print("Standalone research · " + ("offline" if args.check_mode == "read-only" else "public web search"))
+                if args.project:
+                    print(f"Project:   {args.project}")
+                if args.skill:
+                    print(f"Skill:     {args.skill}")
                 if args.solution_only:
                     print("Workflow:  solution only")
                 print(f"Model:     {args.model}", flush=True)

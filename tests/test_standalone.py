@@ -1,0 +1,44 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Standalone(unittest.TestCase):
+    def test_without_git(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            codex = root / "codex"
+            codex.write_text(f"#!{sys.executable}\n" + r'''
+import sys
+from pathlib import Path
+prompt = sys.stdin.read()
+stage = prompt.splitlines()[0].split()[-1]
+assert "--skip-git-repo-check" in sys.argv
+assert "sandbox_workspace_write.network_access=false" in sys.argv
+web = "offline case" not in prompt and stage in ("research", "validate")
+assert ('web_search="live"' if web else 'web_search="disabled"') in sys.argv
+if "offline case" in prompt:
+    assert "sample guidance" in prompt
+result = 'PASS\n{"options":{"status":"PASS","evidence":"fixture"}}\nRecommendation'
+Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
+    {"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
+''')
+            codex.chmod(0o700)
+            (root / "skill.md").write_text("sample guidance")
+            (root / "context.toml").write_text('required_reading=["missing"]\n[[evidence_sources]]\nname="never"\nargv=["false"]')
+            for flags in (["--solution-only"], ["--research-only"],
+                          ["--solution-only", "--read-only-check", "--skill", str(root / "skill.md"),
+                           "--project", str(root / "context.toml")]):
+                goal = "offline case" if "--read-only-check" in flags else "compare options"
+                result = subprocess.run([sys.executable, "-m", "buildctl.cli", "--state-dir", temp,
+                                         "run", *flags, "--non-interactive", "--goal", goal],
+                                        env={**os.environ, "PATH": temp}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                run = Path(result.stdout.split("complete: ")[-1].strip()).parent
+                self.assertEqual((run / "solution.md").read_text().strip(), "Recommendation")
+                self.assertTrue(json.loads((run / "run.json").read_text())["standalone"])
+                self.assertFalse((run / "workspace/.git").exists())

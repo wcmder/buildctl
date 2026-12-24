@@ -15,6 +15,18 @@ buildctl --help
 
 In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. You can also run `python3 -m buildctl.cli` from the workspace root without installing the package.
 
+## Standalone research
+
+Run `buildctl run --solution-only` or `buildctl run --research-only` and enter a goal. You need an authenticated Codex CLI. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
+
+```sh
+buildctl run --research-only --non-interactive --goal "Compare branch enrollment options"
+buildctl run --solution-only --project projects/versa.toml
+buildctl run --solution-only --read-only-check --skill path/to/SKILL.md
+```
+
+Standalone runs use an empty directory inside the run folder. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
+
 ## CLI reference
 
 | Command | What it does |
@@ -31,10 +43,12 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 
 | Option | Behavior |
 | --- | --- |
-| `--workspace PATH` | Required. Select the source Git repository. In-place runs require its repository root. |
+| `--workspace PATH` | Optional for solution-only runs. Select the source Git repository. In-place runs require its repository root. |
 | `--project PATH` | Select a manifest. The default is `projects/<workspace-name>.toml` relative to the current directory. |
 | `--goal TEXT` | Provide the work to do. Interactive setup prompts when this is omitted. |
 | `--target TEXT` | Set the target context and `{target}` placeholder for evidence collectors. Skips the interactive target prompt. |
+| `--research-only` | Standalone solution with public web search. |
+| `--skill PATH` | Optional standalone Markdown instructions. |
 | `--solution-only` | Research, plan, validate, and review a recommendation without editing the target checkout. |
 | `--interactive` | Use terminal prompts. This is the default. |
 | `--non-interactive` | Require `--goal` and a check mode on the command line. For a live check, pass `--target` and describe the operation in the goal. |
@@ -84,7 +98,7 @@ Add `--isolated` to build and verify in a separate checkout of a committed revis
 
 If the source checkout has uncommitted changes, interactive setup offers an isolated checkout before asking for the goal or check mode. Choose it to continue from the committed revision, or decline to exit without creating a run. For a noninteractive run with local changes, specify `--isolated` explicitly.
 
-Each new run requires a check mode. Offline mode disables agent shell networking, web search and external integrations. Codex still connects to its service. Live mode enables targeted investigation and validation. Only Executor may make live changes explicitly authorized in the goal. Automated checks always run offline for new runs.
+Each workspace run requires a check mode. Offline mode disables agent shell networking, web search and external integrations. Codex still connects to its service. Live mode enables targeted investigation and validation. Only Executor may make live changes explicitly authorized in the goal. Automated checks always run offline for new runs.
 
 Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
 

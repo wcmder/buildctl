@@ -166,7 +166,7 @@ def show_command_events(events, stage, attempt, run_id=None):
             print(f"    Command finished ({status}).", flush=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, build_network=False, offline=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False):
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
     archive_existing(evidence, [answer, log_path])
@@ -182,7 +182,9 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
                         "skill_mcp_dependency_install"):
             command.extend(["-c", f"features.{feature}=false"])
-    if stage in {"validate", "execute", "research"}:
+    if standalone and not offline:
+        command.extend(["-c", 'web_search="live"', "-c", "mcp_servers={}"])
+    if standalone or stage in {"validate", "execute", "research"}:
         command.extend([
             "--skip-git-repo-check",
             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
@@ -191,7 +193,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
     if model:
         command.extend(["--model", model])
     git_executable = shutil.which("git")
-    if not git_executable:
+    if not git_executable and not standalone:
         raise FileNotFoundError("Git executable not found on PATH")
     with TemporaryDirectory(prefix="buildctl-agent-") as bin_dir:
         raw_path = Path(bin_dir) / "events"
@@ -199,7 +201,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         command[command.index("--output-last-message") + 1] = str(raw_answer)
         git_wrapper = Path(bin_dir) / "git"
         policy = Path(__file__).with_name("git_read_only.py").resolve()
-        invocation = shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
+        invocation = "false" if standalone else shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
         git_wrapper.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
         git_wrapper.chmod(0o500)
         agent_path = os.pathsep.join([bin_dir, os.environ.get("PATH", os.defpath)])
