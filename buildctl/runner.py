@@ -46,6 +46,22 @@ def codex_executable():
     raise FileNotFoundError("Codex CLI not found. Install it and make 'codex' available on PATH.")
 
 
+AGENT_ROLES = {
+    "research": "researcher",
+    "plan": "planner",
+    "build": "builder",
+    "validate": "validator",
+    "review": "reviewer",
+}
+
+
+def stage_label(stage, attempt, *, bracketed=False):
+    label = f"{AGENT_ROLES.get(stage, stage)} (attempt {attempt})"
+    if bracketed:
+        label = f"[{label}]"
+    return f"\033[34m{label}\033[0m" if sys.stdout.isatty() else label
+
+
 def show_command_events(events, stage, attempt):
     while True:
         offset = events.tell()
@@ -61,23 +77,35 @@ def show_command_events(events, stage, attempt):
         if not isinstance(item, dict) or item.get("type") != "command_execution":
             continue
         if event.get("type") == "item.started" and isinstance(item.get("command"), str):
-            print(f"  [{stage} (attempt {attempt})] Running: {json.dumps(item['command'], ensure_ascii=False)}", flush=True)
+            label = stage_label(stage, attempt, bracketed=True)
+            print(f"  {label} Running: {json.dumps(item['command'], ensure_ascii=False)}", flush=True)
         elif event.get("type") == "item.completed":
             exit_code = item.get("exit_code")
             status = f"exit {exit_code}" if exit_code is not None else item.get("status", "finished")
             print(f"  Command finished ({status}).", flush=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_network=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_network=False, offline=False):
     answer = evidence / f"{stage}.md"
     answer.unlink(missing_ok=True)
-    sandbox = "workspace-write" if stage == "build" else "read-only"
-    network_access = "true" if stage == "build" and build_network else "false"
+    sandbox = "workspace-write" if stage in {"build", "validate"} else "read-only"
+    network_access = "true" if stage in {"build", "validate"} and build_network and not offline else "false"
     command = [
         codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
         "--ephemeral", "--sandbox", sandbox, "--output-last-message", str(answer),
         "-c", f"sandbox_workspace_write.network_access={network_access}", "-C", str(workspace),
     ]
+    if offline:
+        command.extend(["-c", 'web_search="disabled"', "-c", "mcp_servers={}"])
+        for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
+                        "skill_mcp_dependency_install"):
+            command.extend(["-c", f"features.{feature}=false"])
+    if stage == "validate":
+        command.extend([
+            "--skip-git-repo-check",
+            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+        ])
     if model:
         command.extend(["--model", model])
     git_executable = shutil.which("git")
@@ -117,9 +145,18 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
     return result
 
 
-def verify(workspace, source, evidence, checks, *, attempt):
+def verify(workspace, source, evidence, checks, *, attempt, offline=False):
     logs = evidence / "checks"
     logs.mkdir(exist_ok=True)
+    sandbox = []
+    if offline:
+        sandbox = [
+            codex_executable(), "sandbox", "-P", "buildctl-offline",
+            "-c", 'permissions.buildctl-offline.extends=":workspace"',
+            "-c", "permissions.buildctl-offline.network.enabled=false", "--",
+        ]
+        subprocess.run([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
+                       capture_output=True, check=True, timeout=30)
     results = []
     for check in checks:
         replacements = {"source": str(source), "workspace": str(workspace)}
@@ -135,9 +172,10 @@ def verify(workspace, source, evidence, checks, *, attempt):
         result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
         with log_path.open("wb") as log:
             try:
-                print(f"  [verify (attempt {attempt})] Running: {shlex.join(argv)}", flush=True)
+                label = stage_label("verify", attempt, bracketed=True)
+                print(f"  {label} Running: {shlex.join(argv)}", flush=True)
                 process = subprocess.run(
-                    argv, cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    [*sandbox, *argv], cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                     timeout=check.get("timeout", 300),
                 )
                 result["exit_code"] = process.returncode

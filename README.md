@@ -34,12 +34,13 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 | `--workspace PATH` | Required. Select the source Git repository. In-place runs require its repository root. |
 | `--project PATH` | Select a manifest. The default is `projects/<workspace-name>.toml` relative to the current directory. |
 | `--goal TEXT` | Provide the work to do. Interactive setup prompts when this is omitted. |
+| `--solution-only` | Research, plan, validate, and review a recommendation without editing the target checkout. |
 | `--interactive` | Use terminal prompts. This is the default. |
 | `--non-interactive` | Require `--goal` and a check mode on the command line. For a live check, include the target and operation in the goal. |
 | `--in-place` | Edit and verify in the source checkout at its current `HEAD`. This is the default and requires a clean working tree and index. |
 | `--isolated` | Edit and verify in a separate checkout. |
 | `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
-| `--read-only-check` | Use local tests and simulated responses. The builder can still edit project files. |
+| `--read-only-check` | Use local tests and simulated responses with agent web tools and command network access disabled. The builder can still edit project files. |
 | `--live-check` | Enable builder network access and run the live operation described in the goal. Interactive setup prompts for the target. |
 | `--model MODEL` | Select the Codex model for all agent stages. Defaults to `gpt-6.2-sol`. |
 | `--timeout SECONDS` | Set the timeout for each agent session. Defaults to 1200 seconds. Manifest checks have their own timeouts. |
@@ -82,7 +83,7 @@ Add `--isolated` to build and verify in a separate checkout of a committed revis
 
 If the source checkout has uncommitted changes, interactive setup offers an isolated checkout before asking for the goal or check mode. Choose it to continue from the committed revision, or decline to exit without creating a run. For a noninteractive run with local changes, specify `--isolated` explicitly.
 
-Each new run requires one check mode. Use `--read-only-check` for local tests and simulations. The builder can still edit the project files. Use `--live-check` to enable builder network access and have it run a live test. Describe the operation to validate in the goal. A live Versa test requires a reachable Director, a configuration, and access to credentials from the builder's runtime. The reviewer checks the builder's live evidence, and automated verification runs the commands in `[[checks]]` in either mode. `resume` uses the mode saved with the run.
+Each new run requires one check mode. Use `--read-only-check` for local tests and simulations. This disables shell networking, web search, browser tools, and external integrations for agents. The verification commands also run in a no-network sandbox. Codex still connects to its service to run the agents. The builder can still edit project files. Use `--live-check` to enable builder network access and have it run a live test. Describe the operation to validate in the goal. A live Versa test requires a reachable Director, a configuration, and access to credentials from the builder's runtime. The reviewer checks the builder's live evidence, and automated verification runs the commands in `[[checks]]` in either mode. `resume` uses the mode saved with the run.
 
 Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
 
@@ -112,11 +113,21 @@ Agent shells get a read-only `git` command. Inspection commands such as `git sta
 | **Verify** | The Python runner captures the proposed patch relative to the starting commit and executes the manifest's `[[checks]]` in the checkout. | `attempts/<number>/patch.diff`, `checks.json`, and individual check logs record what was tested. Passing checks advance to review. |
 | **Review** | A separate read-only agent reads the research, plan, captured patch, check results, and relevant logs. In live mode it also reads the builder's live evidence. | `attempts/<number>/review.md` begins with `PASS` to complete the run, `CHANGES_REQUESTED` to fix the implementation, or `RESEARCH_REQUIRED` to investigate a finding and revise the plan. |
 
-The terminal shows agent commands as they start and their exit status when they finish. Command output stays in the stage logs next to the corresponding reports. The verification stage captures the patch using a temporary Git index, so it leaves the checkout's staging area alone. If the patch changes before or during review, the runner sends it back through verification. `buildctl diff RUN_ID` exports the current attempt's captured patch once it exists.
+Terminal headings and command prefixes show agent roles such as `planner`, `builder`, and `validator`. `verify` identifies the automated check stage. The terminal shows commands as they start and their exit status when they finish. Command output stays in the stage logs next to the corresponding reports. The verification stage captures the patch using a temporary Git index, so it leaves the checkout's staging area alone. If the patch changes before or during review, the runner sends it back through verification. `buildctl diff RUN_ID` exports the current attempt's captured patch once it exists.
 
 ### How check mode affects the handoff
 
 With `--read-only-check`, agents use local tests and simulations. The builder can still edit files. With `--live-check`, research and planning use local evidence to prepare the live check. The builder gets network access and tests the target and credentials when it runs the requested operation against the proposed code. The reviewer evaluates the builder's recorded result. Automated verification runs the manifest's commands in both modes. For Versa, the configured command runs the synthetic unit suite, so the builder's live result appears in `build.md` and its log unless the manifest also declares a live check.
+
+### Research a solution without implementing it
+
+```sh
+buildctl run --workspace ../sdn/versa --solution-only --read-only-check
+```
+
+This mode runs Research → Plan → Validate → Review. It can read an in-place checkout with uncommitted changes. Use `--isolated` to base the recommendation on a committed revision instead. Research, Plan, and Review have read-only access, and Validate uses a separate scratch directory for experiments. It checks the proposed solution against local evidence and any targeted tests it can run from scratch. This mode skips Build, patch capture, and automatic `[[checks]]` execution.
+
+With `--live-check`, Validate gets network access for the read-only operation specified in the goal. Its commands and findings go into `attempts/<number>/validate.log` and `validate.md`. Review can request more research or a revised plan. When review passes, `buildctl status` prints the absolute path to the final `solution.md` in the run folder.
 
 ### Revisions, follow-ups, and resuming
 
@@ -130,4 +141,4 @@ Copy `projects/versa.toml` and select a skill, required repository reading, loca
 
 Declare at least one check with a unique `name` and a nonempty `argv` array. Each check runs from the worktree. Arguments and `env` overrides can use `{workspace}` for the worktree and `{source}` for the original checkout. Each check defaults to a 300-second timeout, configurable with `timeout`.
 
-Codex agents use read-only mode for research, planning, and review, and workspace-write mode for building. Project constraints guide agents. Validation commands run as local subprocesses with the invoking user's permissions, so use trusted manifests and run untrusted workspaces in a separate environment. The current Versa manifest configures one validation command, the synthetic unit suite. To verify live Director readback, configure an explicit live check or run one separately.
+Codex agents use read-only mode for research, planning, and review, and workspace-write mode for building. Project constraints guide agents. During `--read-only-check`, validation commands run in the no-network sandbox. During `--live-check`, manifest checks run as local subprocesses with the invoking user's permissions. The current Versa manifest configures one validation command, the synthetic unit suite. To verify live Director readback, configure an explicit live check or run one separately.

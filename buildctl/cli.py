@@ -13,13 +13,14 @@ import sys
 import tomllib
 from uuid import uuid4
 
-from .runner import agent, git, snapshot, verify
+from .runner import agent, git, snapshot, stage_label, verify
 
 
 STAGES = {
     "research": "Identify relevant sources, implementation entry points, and open questions. Cite paths and API versions.",
     "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Put READY or BLOCKED alone on the first line. Explain any blocker.",
     "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
+    "validate": "Independently test the proposed solution using available evidence. Record commands, outcomes, and what remains unverified. Save any experiment files in your scratch directory.",
     "review": "Independently review the patch against the goal, plan, constraints, and check evidence. Put PASS, CHANGES_REQUESTED, or RESEARCH_REQUIRED alone on the first line. Use CHANGES_REQUESTED for implementation fixes supported by the existing plan. Use RESEARCH_REQUIRED when a finding needs new evidence or invalidates an assumption in the plan. Explain the finding and what research must resolve.",
 }
 
@@ -27,15 +28,16 @@ STAGE_PROGRESS = {
     "research": "Inspecting the project and relevant references.",
     "plan": "Defining the changes and how to verify them.",
     "build": "Implementing the plan in the checkout.",
+    "validate": "Checking the proposed solution against available evidence.",
     "verify": "Capturing the patch and running project checks.",
     "review": "Reviewing the patch and verification evidence.",
 }
 
 
-def load_project(path):
+def load_project(path, *, solution_only=False):
     project = tomllib.loads(path.read_text())
     checks = project.get("checks", [])
-    if not checks:
+    if not checks and not solution_only:
         raise ValueError("project must declare at least one validation check")
     names = set()
     for check in checks:
@@ -55,7 +57,7 @@ def workspace_has_changes(workspace):
 def initialize(args, run):
     source = Path(args.workspace).resolve()
     manifest = Path(args.project).resolve()
-    project = load_project(manifest)
+    project = load_project(manifest, solution_only=args.solution_only)
     revision = git(
         source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"
     ).decode().strip()
@@ -66,7 +68,7 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if run.is_relative_to(source):
             raise ValueError("--in-place requires a state directory outside the source checkout")
-        if workspace_has_changes(source):
+        if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
     run.mkdir(parents=True, mode=0o700)
     print(f"Run {run.name}", flush=True)
@@ -91,7 +93,7 @@ def initialize(args, run):
     metadata = {
         "goal": args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model, "timeout": args.timeout, "max_revisions": args.max_revisions,
-        "in_place": args.in_place, "check_mode": args.check_mode,
+        "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
     }
     (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     with closing(sqlite3.connect(run / "state.sqlite")) as db, db:
@@ -113,8 +115,12 @@ def verdict(report, allowed):
 
 def prompt_for(stage, run, meta, attempt, evidence):
     project = meta["project"]
+    solution_only = meta.get("solution_only", False)
+    role = STAGES[stage]
+    if solution_only and stage == "review":
+        role = "Independently assess the recommendation and validation evidence. Start with PASS, PLAN_REQUIRED, or RESEARCH_REQUIRED alone on the first line. On PASS, write the complete user-facing recommendation below the verdict, with evidence, limitations, and next steps. Use PLAN_REQUIRED to correct the proposed solution and RESEARCH_REQUIRED to gather new evidence. Explain the unresolved findings. Clearly distinguish verified prerequisites from future implementation steps."
     lines = [
-        f"Role: {stage}", STAGES[stage], f"User goal: {meta['goal']}",
+        f"Role: {stage}", role, f"User goal: {meta['goal']}",
         "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
         "Use Git only to inspect files and history. Do not use Git to change files, stage changes, commit, switch revisions, change configuration, or contact remotes. Use the provided git command and leave changes unstaged.",
         "Project constraints:", *project.get("constraints", []),
@@ -122,29 +128,37 @@ def prompt_for(stage, run, meta, attempt, evidence):
         f"Optional staged references: {run / 'references'}",
         "Skill instructions:", (run / "skill.md").read_text(),
     ]
+    if solution_only:
+        target = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
+        lines.append(f"Solution-only workflow. Read project files in {target}. Do not implement the recommendation or modify project files or external services.")
+        if stage == "review":
+            lines.append(f"Read the independent validation report at {evidence / 'validate.md'} and inspect its evidence.")
     if meta.get("check_mode") == "live":
+        live_stage = "validate" if solution_only else "build"
         lines.append("Validation mode: live. Use only the target and operations specified in the goal.")
-        if stage != "build":
-            lines.append("The builder executes live checks. Do not contact the target or attempt credential lookup in this stage.")
+        if stage != live_stage:
+            lines.append(f"The {live_stage} stage executes live checks. Do not contact the target or attempt credential lookup in this stage.")
         if stage == "plan":
             lines.append("Report BLOCKED if the goal does not identify the target or what to validate live.")
-            lines.append("Use the checkout and staged evidence to plan the live check. Leave target reachability and credentials for the builder to verify.")
-        if stage == "build":
+            lines.append(f"Use the checkout and staged evidence to plan the live check. Leave target reachability and credentials for the {live_stage} stage to verify.")
+        if stage == "validate":
+            lines.append("Perform only read-only live operations. Record the command, result, and any blocker without recording credentials.")
+        elif stage == "build":
             lines.append("Run the requested live check with the proposed code. Use configured credential lookups and keep secrets out of command arguments and output. Report the command, outcome, and any blocker without recording credentials.")
-        if stage == "review":
+        if stage == "review" and not solution_only:
             lines.append(f"Read {evidence / 'build.md'}. If live validation failed or lacks evidence, choose the revision verdict that matches the cause and explain what needs to be resolved.")
     elif meta.get("check_mode") == "read-only":
-        lines.append("Validation mode: read-only simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not contact a Director or use live credentials.")
+        lines.append("Validation mode: offline simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not search the web, contact external services, or use live credentials.")
     if stage != "research":
         lines.append(f"Read the research report at {run / 'research.md'}.")
-    if stage in {"build", "review"}:
+    if stage in {"build", "validate", "review"}:
         lines.append(f"Read the accepted plan at {run / 'plan.md'}.")
     if stage == "build" and attempt > 1:
         lines.append(f"Inspect the prior check logs or review findings in {run / 'attempts' / str(attempt - 1)}.")
     if stage in {"research", "plan"} and attempt > 1:
         prior = run / "attempts" / str(attempt - 1)
         lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
-    if stage == "review":
+    if stage == "review" and not solution_only:
         lines.append(f"Read the patch and checks.json in {evidence} and inspect relevant logs.")
     feedback = run / "follow-up.md"
     if feedback.is_file():
@@ -161,7 +175,7 @@ def archive_research_and_plan(run, attempt):
 def state_detail(run, stage, attempt, detail):
     evidence = run / "attempts" / str(attempt)
     if stage == "complete":
-        return str((evidence / "patch.diff").resolve())
+        return str(Path(detail).resolve())
     if stage != "blocked":
         return detail
     if detail == "planner reported a blocker in plan.md":
@@ -176,9 +190,11 @@ def state_detail(run, stage, attempt, detail):
 
 def execute(run, *, interactive=False):
     meta = json.loads((run / "run.json").read_text())
+    solution_only = meta.get("solution_only", False)
+    offline = meta.get("check_mode") == "read-only"
     workspace = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
     lock_path = run / "lock"
-    if meta.get("in_place"):
+    if meta.get("in_place") and not solution_only:
         lock_path = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "buildctl.lock").decode().strip())
     index = run / "patch.index"
     with lock_path.open("a") as lock, closing(sqlite3.connect(run / "state.sqlite")) as db:
@@ -205,19 +221,24 @@ def execute(run, *, interactive=False):
                 elif detail.startswith("review requested more research."):
                     archive_research_and_plan(run, attempt)
                     checkpoint(db, "research", attempt + 1, "user follow-up")
+                elif solution_only:
+                    archive_research_and_plan(run, attempt)
+                    (run / "solution.md").unlink(missing_ok=True)
+                    checkpoint(db, "plan", attempt + 1, "user follow-up")
                 else:
                     checkpoint(db, "build", attempt + 1, "user follow-up")
                 continue
-            heading = f"{stage} (attempt {attempt})"
-            if sys.stdout.isatty():
-                heading = f"\033[34m{heading}\033[0m"
-            print(f"{heading}\n  {STAGE_PROGRESS[stage]}", flush=True)
+            heading = stage_label(stage, attempt)
+            progress = STAGE_PROGRESS[stage]
+            if solution_only and stage == "review":
+                progress = "Reviewing the recommendation and validation evidence."
+            print(f"{heading}\n  {progress}", flush=True)
             evidence = run / "attempts" / str(attempt)
             evidence.mkdir(parents=True, exist_ok=True)
             try:
                 if git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
                     raise ValueError("workspace HEAD changed from the recorded base revision")
-                if meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
+                if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
                     if workspace_has_changes(workspace):
                         raise ValueError("in-place workspace changed before build")
                 if stage == "verify":
@@ -226,7 +247,8 @@ def execute(run, *, interactive=False):
                         git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
                     )
                     passed = verify(
-                        workspace, Path(meta["source"]), evidence, meta["project"]["checks"], attempt=attempt
+                        workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
+                        attempt=attempt, offline=offline,
                     )
                     if snapshot(workspace, index) != tree:
                         raise ValueError("validation changed the proposed patch")
@@ -236,34 +258,53 @@ def execute(run, *, interactive=False):
                     else:
                         revise(db, meta, attempt, "validation failed")
                     continue
-                if stage == "review" and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                if stage == "review" and not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
+                agent_workspace = workspace
+                if stage == "validate":
+                    agent_workspace = evidence / "scratch"
+                    agent_workspace.mkdir(exist_ok=True)
                 report = agent(
-                    workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
+                    agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
                     meta["model"], meta["timeout"], attempt=attempt,
                     build_network=meta.get("check_mode") == "live" or meta.get("build_network", False),
+                    offline=offline,
                 )
                 if stage == "research":
                     checkpoint(db, "plan", attempt)
                 elif stage == "plan":
                     if verdict(report, ("READY", "BLOCKED")) == "READY":
-                        checkpoint(db, "build", attempt)
+                        checkpoint(db, "validate" if solution_only else "build", attempt)
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "build":
                     checkpoint(db, "verify", attempt)
-                elif snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                elif stage == "validate":
+                    checkpoint(db, "review", attempt)
+                elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed during review")
                 else:
-                    result = verdict(report, ("PASS", "CHANGES_REQUESTED", "RESEARCH_REQUIRED"))
+                    correction = "PLAN_REQUIRED" if solution_only else "CHANGES_REQUESTED"
+                    result = verdict(report, ("PASS", correction, "RESEARCH_REQUIRED"))
                     if result == "PASS":
-                        checkpoint(db, "complete", attempt, str(evidence / "patch.diff"))
+                        result_path = evidence / "patch.diff"
+                        if solution_only:
+                            result_path = run / "solution.md"
+                            recommendation = report.partition("\n")[2].strip()
+                            if not recommendation:
+                                raise ValueError("passing solution review must include the final recommendation")
+                            result_path.write_text(recommendation + "\n")
+                        checkpoint(db, "complete", attempt, str(result_path))
                     elif result == "RESEARCH_REQUIRED":
                         if can_revise(meta, attempt):
                             archive_research_and_plan(run, attempt)
                         revise(db, meta, attempt, "review requested more research", next_stage="research")
+                    elif solution_only:
+                        if can_revise(meta, attempt):
+                            archive_research_and_plan(run, attempt)
+                        revise(db, meta, attempt, "review requested a revised plan", next_stage="plan")
                     else:
                         revise(db, meta, attempt, "review requested changes")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
@@ -366,6 +407,8 @@ def main():
     start.add_argument("--workspace", required=True)
     start.add_argument("--project", help="manifest path (default: projects/<workspace-name>.toml)")
     start.add_argument("--goal")
+    start.add_argument("--solution-only", action="store_true",
+                       help="research, plan, validate, and review without editing the target checkout")
     interaction = start.add_mutually_exclusive_group()
     interaction.add_argument("--interactive", dest="interactive", action="store_true",
                              help="prompt for the goal and validation details (default)")
@@ -383,7 +426,7 @@ def main():
     check_mode.add_argument("--live-check", dest="check_mode", action="store_const", const="live",
                             help="ask the network-enabled builder to run the live check specified in the goal")
     check_mode.add_argument("--read-only-check", dest="check_mode", action="store_const", const="read-only",
-                            help="validate with local tests and simulations")
+                            help="validate offline with network access disabled for agents and checks")
     start.add_argument("--model", default="gpt-6.2-sol",
                        help="Codex agent model (default: %(default)s)")
     start.add_argument("--timeout", type=int, default=1200, help="seconds per agent")
@@ -405,7 +448,7 @@ def main():
         if args.interactive:
             try:
                 workspace = Path(args.workspace).resolve()
-                if args.in_place and workspace_has_changes(workspace):
+                if args.in_place and not args.solution_only and workspace_has_changes(workspace):
                     print("In-place mode requires a clean working tree and index.")
                     choice = input("Use an isolated checkout of the committed revision instead? [y/N]: ")
                     if choice.strip().lower() not in {"y", "yes"}:
@@ -415,6 +458,8 @@ def main():
                 print(f"Workspace: {workspace}")
                 print(f"Project:   {args.project}")
                 print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")
+                if args.solution_only:
+                    print("Workflow:  solution only")
                 print(f"Model:     {args.model}", flush=True)
                 prompt_run(args)
             except (EOFError, KeyboardInterrupt):
@@ -450,6 +495,8 @@ def main():
             if detail or stage in {"complete", "blocked"}:
                 print(state_detail(run, stage, attempt, detail))
         else:
+            if json.loads((run / "run.json").read_text()).get("solution_only"):
+                raise ValueError(f"solution-only runs produce a recommendation at {run / 'solution.md'} after review passes")
             patch = run / "attempts" / str(attempt) / "patch.diff"
             if not patch.is_file():
                 raise ValueError("current attempt has no captured patch")
