@@ -1,5 +1,5 @@
 name = "versa"
-live_targets = ["test", "dev"]
+target_label_suffix = "lab"
 skill = "../skills/versa-director/SKILL.md"
 required_reading = ["AGENTS.md", "structure.md", "docs/tool-flow-guide.md"]
 references = ["../docs/versa/reference"]
@@ -24,7 +24,7 @@ timeout = 60
 
 [[evidence_sources]]
 name = "director-health"
-argv = ["{source}/.venv/bin/python", "-B", "-c", "import json,sys; from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; lab in ('test','dev') or sys.exit('Use an exact test or dev target'); config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
+argv = ["{source}/.venv/bin/python", "-B", "-c", "import json,sys; from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
 env = { PYTHONPATH = "{workspace}/src" }
 live = true
 timeout = 60

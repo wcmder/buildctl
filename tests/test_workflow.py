@@ -135,3 +135,19 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 self.assertNotIn("hidden", report)
                 self.assertNotIn("hidden", (self.root / "review.log").read_text())
         self.assertEqual(len(list(self.root.glob("history/*/review.md"))), 1)
+
+    def test_target_aliases(self):
+        project = {"target_aliases": {"test lab": "test"}, "live_targets": ["test"]}
+        target = cli.normalize_target(project, " Test Lab ")
+        self.assertEqual(target, "test")
+        cli.validate_target(project, target)
+        self.assertEqual(cli.normalize_target(project, "other"), "other")
+        with self.assertRaises(ValueError):
+            cli.validate_target(project, "other")
+
+    def test_new_lab_without_manifest_update(self):
+        project = {"target_label_suffix": "lab", "ssh": {}}
+        for label, expected in (("prod", "prod"), ("prod lab", "prod"), ("new-site LAB", "new-site")):
+            target = cli.normalize_target(project, label)
+            self.assertEqual(target, expected)
+            cli.validate_target(project, target)

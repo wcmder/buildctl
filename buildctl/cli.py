@@ -65,6 +65,18 @@ def workspace_has_changes(workspace):
     return bool(git(workspace, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
 
 
+def normalize_target(project, target):
+    if target is None:
+        return None
+    target = target.strip()
+    aliases = project.get("target_aliases", {})
+    if target.casefold() in aliases:
+        return aliases[target.casefold()]
+    if project.get("target_label_suffix") and target.casefold().endswith(" " + project["target_label_suffix"].casefold()):
+        return target[:-(len(project["target_label_suffix"]) + 1)].strip()
+    return target
+
+
 def validate_target(project, target):
     if not target or not target.strip() or redact(target) != target:
         raise ValueError("live checks require --target")
@@ -79,6 +91,7 @@ def initialize(args, run):
     source = Path(args.workspace).resolve()
     manifest = Path(args.project).resolve()
     project = load_project(manifest, solution_only=args.solution_only)
+    args.target = normalize_target(project, args.target)
     if args.check_mode == "live":
         validate_target(project, args.target)
     if redact(args.goal) != args.goal or (args.target and redact(args.target) != args.target):
@@ -257,6 +270,7 @@ def execute(run, *, interactive=False, resume_target=None):
         except BlockingIOError as error:
             raise ValueError(f"another process is already running in {workspace}") from error
         if meta.get("check_mode") == "live":
+            resume_target = normalize_target(meta["project"], resume_target)
             if resume_target and meta.get("target") and resume_target != meta["target"]:
                 raise ValueError("cannot change the recorded live target")
             target = meta.get("target") or resume_target
