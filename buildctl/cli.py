@@ -13,7 +13,7 @@ import sys
 import tomllib
 from uuid import uuid4
 
-from .runner import agent, git, snapshot, stage_label, verify
+from .runner import agent, collect_evidence, git, snapshot, stage_label, verify
 
 
 STAGES = {
@@ -40,13 +40,18 @@ def load_project(path, *, solution_only=False):
     if not checks and not solution_only:
         raise ValueError("project must declare at least one validation check")
     names = set()
-    for check in checks:
+    for check in [*checks, *project.get("evidence_sources", [])]:
         name = check["name"]
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names:
             raise ValueError(f"invalid or duplicate check name: {name}")
         if not check["argv"] or not all(isinstance(arg, str) for arg in check["argv"]):
             raise ValueError(f"check {name} must have a nonempty argv array")
         names.add(name)
+        if "timeout" in check and (not isinstance(check["timeout"], (int, float)) or check["timeout"] <= 0):
+            raise ValueError(f"invalid timeout for {name}")
+    for collector in project.get("evidence_sources", []):
+        if not isinstance(collector.get("live", False), bool):
+            raise ValueError("evidence source live must be a boolean")
     return project
 
 
@@ -160,6 +165,10 @@ def prompt_for(stage, run, meta, attempt, evidence):
         lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
     if stage == "review" and not solution_only:
         lines.append(f"Read the patch and checks.json in {evidence} and inspect relevant logs.")
+    lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
+    lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with affected optional-field cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
+    if stage == "review":
+        lines.append("Use RESEARCH_REQUIRED for unexplained failures or missing diagnostic evidence. Require a reproduction supporting any claimed root cause and evidence that the proposed correction resolves the failing cases.")
     feedback = run / "follow-up.md"
     if feedback.is_file():
         lines.append(f"Read the user's follow-up feedback at {feedback}.")
@@ -262,6 +271,9 @@ def execute(run, *, interactive=False):
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
+                if stage == "research" and not (evidence / "evidence/index.json").is_file():
+                    collect_evidence(workspace, Path(meta["source"]), evidence,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
                 agent_workspace = workspace
                 if stage == "validate":
                     agent_workspace = evidence / "scratch"
@@ -280,8 +292,12 @@ def execute(run, *, interactive=False):
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "build":
+                    collect_evidence(workspace, Path(meta["source"]), evidence,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
                     checkpoint(db, "verify", attempt)
                 elif stage == "validate":
+                    collect_evidence(workspace, Path(meta["source"]), evidence,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
                     checkpoint(db, "review", attempt)
                 elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed during review")

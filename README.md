@@ -135,7 +135,80 @@ With `--live-check`, Validate gets network access for the read-only operation sp
 - **Interactive follow-up.** After `complete` or `blocked`, the interactive prompt can append your feedback to `follow-up.md`. Later agents receive a pointer to that file. The run returns to Plan after a planner blocker, to Research after an exhausted research request, or to Build after other outcomes. The checkout and run ID stay the same, and earlier reports and patches remain available under their attempt numbers.
 - **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. An interrupted build starts from the edits already in the checkout. `resume` runs without the interactive follow-up prompt. A run already marked `complete` or `blocked` reports that state and exits on resume.
 
+## Run files and attempt evidence
+
+Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest attempt's `review.md` to understand its outcome, then read `build.md` or `validate.md` for the supporting evidence. Execution logs contain the commands and responses behind those reports. Available files depend on the workflow and how far the run progressed.
+
+### Shared files in the run folder
+
+| File or folder | Purpose |
+| --- | --- |
+| `run.json` | Saved goal, source path, starting commit, model, project settings, check mode, workflow, and revision budget. |
+| `state.sqlite` | Current stage, attempt number, and status detail used by `status` and `resume`. |
+| `research.md` | Latest research findings, sources, and open questions. |
+| `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
+| `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
+| `solution.md` | Final recommendation written when review passes in `--solution-only` mode. |
+| `follow-up.md` | Accumulated user feedback from the interactive follow-up prompt. |
+| `skill.md` | Copy of the configured project skill taken during initialization. |
+| `references/` | Copies of the manifest's configured references taken during initialization. |
+| `attempts/` | Reports and evidence grouped by attempt number. |
+| `repository/`, `workspace/` | The clone and detached worktree created by an isolated run. In-place runs use the source checkout. |
+| `patch.index` | Temporary Git index the runner uses to capture proposed changes. |
+| `lock` | Run execution lock for isolated and solution-only runs. In-place implementation runs use a lock in the source repository's Git directory. |
+
+### Files under `attempts/<number>/`
+
+| File or folder | Purpose |
+| --- | --- |
+| `build.md` | Builder's implementation report, including live check results when requested. |
+| `build.log` | Builder's execution transcript and command output. |
+| `validate.md` | Solution-only validator's findings, checks, outcomes, and remaining uncertainties. |
+| `validate.log` | Validator's execution transcript and command output. |
+| `review.md` | Independent review findings and the verdict that determines completion or revision. |
+| `review.log` | Reviewer's execution transcript. |
+| `patch.diff` | Proposed changes relative to the run's starting commit, captured during implementation verification. |
+| `checks.json` | Automated check arguments, exit codes or execution errors, and log paths. |
+| `checks/<name>.log` | Output from a manifest check. |
+| `verified-tree` | Git tree identifier used to detect changes to the patch after verification. |
+| `research.md`, `plan.md` | Archived shared reports when a revision returns to Research or Plan. |
+| `scratch/` | Validator experiments and supporting artifacts, such as scripts, sanitized responses, or local reproduction results. Filenames inside this directory are chosen by the agent. |
+| `evidence/index.json` | Collector names, commands, UTC timestamps, outcomes, and output log paths. |
+| `evidence/<name>.log` | Output captured from a configured evidence collector. |
+
+For example, `attempts/9/scratch/validate_local.py` might reproduce a suspected rendering defect, while `attempts/9/validate.md` explains its result. Inspect the report to determine what a scratch artifact establishes.
+
+Implementation runs finish with a path to the successful attempt's `patch.diff`. Solution-only runs finish with a path to the run folder's `solution.md`. A blocked run prints the relevant planner report, check results, or review report. Existing files in a blocked attempt remain available for investigation.
+
+### Where to find the final files
+
+| Run mode | Location of the complete final files |
+| --- | --- |
+| `--in-place` (default) | In the original target workspace. For example, an edited Versa guide is at `../sdn/versa/docs/tool-flow-guide.md`. |
+| `--isolated` | In `.buildctl/runs/RUN_ID/workspace/`. For example, the edited guide is at `.buildctl/runs/RUN_ID/workspace/docs/tool-flow-guide.md`. |
+| `--solution-only` | The final recommendation is `.buildctl/runs/RUN_ID/solution.md` after review passes. |
+
+`patch.diff` records the implementation changes relative to the starting commit. The complete edited files remain in the applicable checkout. These example run paths use the default state directory. `--state-dir PATH` places run artifacts under `PATH/runs/RUN_ID/`.
+
 ## Add a project
+
+### Collect diagnostic evidence
+
+Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research and again after Build or Validate. Each attempt stores the latest outputs under `attempts/<number>/evidence/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
+
+```toml
+[[evidence_sources]]
+name = "deployment-error"
+argv = ["{source}/.venv/bin/python", "{source}/scripts/collect_deployment_error.py"]
+live = true
+timeout = 60
+```
+
+This example requires a project-specific collection script. Configure collectors to emit sanitized task errors, generated output, or selected renderer excerpts through read-only operations. Credentials should come from existing credential lookups. Collector output is saved verbatim, so the collector must remove secrets before printing. Arguments support `{source}` and `{workspace}`, and `env` works as it does for checks. Collector names must be unique across checks and evidence sources.
+
+Collectors have read-only local filesystem access. During offline runs, sources marked `live = true` are skipped and other collectors run without network access. During live runs, collectors can use the network and must perform only the authorized read operations. A local read-only sandbox cannot restrict what a remote API account may change, so use read-only remote credentials where available.
+
+Research receives the collected evidence and prior review findings. It traces failures through generated output to source and compares working equivalents. Builder or Validator reproduces suspected corrections in scratch space and records relevant input cases. Review can return unexplained failures to Research. These handoffs support investigating vendor defects in both workflows. Configure the actual Director collection commands for your environment before relying on this evidence path.
 
 Copy `projects/versa.toml` and select a skill, required repository reading, local reference paths, project constraints, and validation commands. Skill and reference paths are relative to the manifest. Required reading is relative to the committed checkout. The engine copies the skill and references into the run at initialization. Stage Versa API references under `docs/versa/reference/`, or point the manifest to a specific draft or reference directory elsewhere.
 

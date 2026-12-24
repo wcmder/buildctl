@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
@@ -184,3 +185,47 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
         results.append(result)
     (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n")
     return all(result.get("exit_code") == 0 for result in results)
+
+
+def collect_evidence(workspace, source, evidence, sources, *, attempt, offline):
+    """Run declared collectors with read-only local access and retain their outcomes."""
+    if not sources:
+        return
+    destination = evidence / "evidence"
+    destination.mkdir(exist_ok=True)
+    results = []
+    sandbox = [
+        codex_executable(), "sandbox", "-P", "buildctl-evidence",
+        "-c", 'permissions.buildctl-evidence.filesystem= { ":root" = "read" }',
+        "-c", f"permissions.buildctl-evidence.network.enabled={str(not offline).lower()}", "--",
+    ]
+    subprocess.run([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
+                   capture_output=True, check=True, timeout=30)
+    for collector in sources:
+        result = {"name": collector["name"], "collected_at": datetime.now(timezone.utc).isoformat()}
+        if offline and collector.get("live", False):
+            result["status"] = "skipped"
+            result["reason"] = "live evidence unavailable in offline mode"
+            results.append(result)
+            continue
+        replacements = {"{workspace}": str(workspace), "{source}": str(source)}
+
+        def expand(value):
+            for key, replacement in replacements.items():
+                value = value.replace(key, replacement)
+            return value
+
+        argv = [expand(arg) for arg in collector["argv"]]
+        env = {**os.environ, **{key: expand(value) for key, value in collector.get("env", {}).items()}}
+        result.update(argv=argv, log=f"{collector['name']}.log")
+        print(f"  [evidence (attempt {attempt})] Running: {shlex.join(argv)}", flush=True)
+        with (destination / result["log"]).open("wb") as log:
+            try:
+                process = subprocess.run([*sandbox, *argv], cwd=workspace, env=env,
+                                         stdout=log, stderr=subprocess.STDOUT,
+                                         timeout=collector.get("timeout", 60))
+                result.update(exit_code=process.returncode, status="complete" if process.returncode == 0 else "failed")
+            except (OSError, subprocess.TimeoutExpired) as error:
+                result.update(status="failed", error=str(error))
+        results.append(result)
+    (destination / "index.json").write_text(json.dumps(results, indent=2) + "\n")
