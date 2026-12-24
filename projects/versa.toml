@@ -8,7 +8,7 @@ constraints = [
   "Respect the contributor rules in AGENTS.md and document changes to the API flow.",
   "Use the applicable Director API schemas under schemas/director/ in the Versa checkout. Cite the schema version and file paths for the operations you rely on, and flag behavior that needs live confirmation.",
   "Report simulated evidence separately from authoritative live readback.",
-  "When live diagnosis needs Director-side evidence, use the configured SSH investigation helper described in the run prompt. Inspect relevant logs, generated output, source, and system status with read-only commands. Respect the selected target, avoid credentials in output, and retain sanitized diagnostic evidence. Only the implementation Builder may modify remote state with explicit authorization in the goal.",
+  "When live diagnosis needs Director-side evidence, use the configured SSH investigation helper described in the run prompt. Inspect relevant logs, generated output, source, and system status with read-only commands. Respect the selected target, avoid credentials in output, and retain sanitized diagnostic evidence. Only the implementation Executor may modify remote state with explicit authorization in the goal.",
 ]
 
 [[checks]]

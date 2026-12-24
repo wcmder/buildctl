@@ -111,25 +111,37 @@ AGENT_ROLES = {
     "research": "researcher",
     "plan": "planner",
     "build": "builder",
+    "execute": "executor",
     "validate": "validator",
     "review": "reviewer",
 }
 
 
-def stage_label(stage, attempt, *, bracketed=False):
+def stage_label(stage, attempt, *, bracketed=False, run_id=None):
     label = f"{AGENT_ROLES.get(stage, stage)} (attempt {attempt})"
     if bracketed:
-        label = f"[{label}]"
-    return f"\033[34m{label}\033[0m" if sys.stdout.isatty() else label
+        suffix = f" - {run_id}" if run_id else ""
+        label = f"[{label}{suffix}]"
+    color = 34 if bracketed else 32
+    return f"\033[{color}m{label}\033[0m" if sys.stdout.isatty() else label
 
 
-def command_preview(command, limit=180):
-    """Keep terminal commands on one line while logs retain the complete text."""
+def command_preview(command, limit):
     text = " ".join(redact(command).split())
-    return text if len(text) <= limit else text[:limit - 3] + "..."
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 3)] + "." * min(3, limit)
 
 
-def show_command_events(events, stage, attempt):
+def print_command(command, label):
+    prefix = f"  {label} Running: "
+    visible_prefix = re.sub(r"\x1b\[[0-9;]*m", "", prefix)
+    columns = shutil.get_terminal_size(fallback=(120, 24)).columns
+    budget = max(0, columns - len(visible_prefix) - 1)
+    print(prefix + command_preview(command, budget), flush=True)
+
+
+def show_command_events(events, stage, attempt, run_id=None):
     while True:
         offset = events.tell()
         line = events.readline()
@@ -144,20 +156,22 @@ def show_command_events(events, stage, attempt):
         if not isinstance(item, dict) or item.get("type") != "command_execution":
             continue
         if event.get("type") == "item.started" and isinstance(item.get("command"), str):
-            label = stage_label(stage, attempt, bracketed=True)
-            print(f"  {label} Running: {command_preview(item['command'])}", flush=True)
+            label = stage_label(stage, attempt, bracketed=True, run_id=run_id)
+            print_command(item["command"], label)
         elif event.get("type") == "item.completed":
             exit_code = item.get("exit_code")
+            if isinstance(exit_code, int) and exit_code != 0 and sys.stdout.isatty():
+                exit_code = f"\033[31m{exit_code}\033[0m"
             status = f"exit {exit_code}" if exit_code is not None else item.get("status", "finished")
-            print(f"  Command finished ({status}).", flush=True)
+            print(f"    Command finished ({status}).", flush=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_network=False, offline=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, build_network=False, offline=False):
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
     archive_existing(evidence, [answer, log_path])
-    sandbox = "workspace-write" if stage in {"build", "validate"} else "read-only"
-    network_access = "true" if stage in {"build", "validate"} and build_network and not offline else "false"
+    sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and build_network and not offline) else "read-only"
+    network_access = "true" if stage in {"build", "validate", "execute", "research"} and build_network and not offline else "false"
     command = [
         codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
         "--ephemeral", "--sandbox", sandbox, "--output-last-message", str(answer),
@@ -168,7 +182,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
         for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
                         "skill_mcp_dependency_install"):
             command.extend(["-c", f"features.{feature}=false"])
-    if stage == "validate":
+    if stage in {"validate", "execute", "research"}:
         command.extend([
             "--skip-git-repo-check",
             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
@@ -195,8 +209,8 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
         def report_progress():
             with raw_path.open("rb") as events:
                 while not finished.wait(0.25):
-                    show_command_events(events, stage, attempt)
-                show_command_events(events, stage, attempt)
+                    show_command_events(events, stage, attempt, run_id)
+                show_command_events(events, stage, attempt, run_id)
 
         progress = Thread(target=report_progress, daemon=True)
         raw_path.touch()
@@ -221,7 +235,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, build_
     return result
 
 
-def verify(workspace, source, evidence, checks, *, attempt, offline=False):
+def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False):
     logs = evidence / "checks"
     archive_existing(evidence, [logs, evidence / "checks.json"])
     logs.mkdir(exist_ok=True)
@@ -251,8 +265,8 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
         result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
         with filtered_log(log_path) as log:
             try:
-                label = stage_label("verify", attempt, bracketed=True)
-                print(f"  {label} Running: {command_preview(shlex.join(argv))}", flush=True)
+                label = stage_label("verify", attempt, bracketed=True, run_id=run_id)
+                print_command(shlex.join(argv), label)
                 process = subprocess.run(
                     [*sandbox, *argv], cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                     timeout=check.get("timeout", 300),
@@ -265,7 +279,7 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
     return all(result.get("exit_code") == 0 for result in results)
 
 
-def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, target=None, phase="before"):
+def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=None, offline, target=None, phase="before"):
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
         return
@@ -306,7 +320,7 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, 
             raise ValueError("remove credentials from command arguments")
         env = {**os.environ, **{key: expand(value) for key, value in collector.get("env", {}).items()}}
         result.update(argv=argv, log=f"{collector['name']}.log")
-        print(f"  [evidence (attempt {attempt})] Running: {command_preview(shlex.join(argv))}", flush=True)
+        print_command(shlex.join(argv), stage_label("evidence", attempt, bracketed=True, run_id=run_id))
         with filtered_log(destination / result["log"]) as log:
             try:
                 process = subprocess.run([*sandbox, *argv], cwd=workspace, env=env,

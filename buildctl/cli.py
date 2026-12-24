@@ -14,10 +14,12 @@ import sys
 import tomllib
 from uuid import uuid4
 
+from .handoffs import handoff, instructions, retry_route, save
 from .runner import redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
 
 STAGES = {
+    "execute": "Run the verified checkout code on the selected target. First inspect current state, pending tasks and prior execution reports, including interrupted attempts. Never repeat completed writes. If state or authorization is uncertain, stop and report FAILED. Limit writes to the goal. Record sanitized requests, responses and task results. Start with SUCCEEDED or FAILED alone on line 1.",
     "research": "Identify relevant sources, implementation entry points, and open questions. Cite paths and API versions.",
     "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Put READY or BLOCKED alone on the first line. Explain any blocker.",
     "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
@@ -26,6 +28,7 @@ STAGES = {
 }
 
 STAGE_PROGRESS = {
+    "execute": "Executing the verified code against the selected target.",
     "research": "Inspecting the project and relevant references.",
     "plan": "Defining the changes and how to verify them.",
     "build": "Implementing the plan in the checkout.",
@@ -128,11 +131,14 @@ def initialize(args, run):
             shutil.copytree(original, references / original.name)
         else:
             shutil.copyfile(original, references / original.name)
+    display_goal = " ".join(args.goal.split())
+    if display_goal != args.goal:
+        (run / "goal.md").write_text(args.goal)
     metadata = {
-        "goal": args.goal, "source": str(source), "revision": revision, "project": project,
+        "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
-        "target": args.target,
+        "target": args.target, "workflow_version": 2,
     }
     (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     with closing(sqlite3.connect(run / "state.sqlite")) as db, db:
@@ -155,15 +161,18 @@ def verdict(report, allowed):
 def prompt_for(stage, run, meta, attempt, evidence):
     project = meta["project"]
     solution_only = meta.get("solution_only", False)
+    modern = meta.get("workflow_version") == 2
     role = STAGES[stage]
     if solution_only and stage == "review":
-        role = "Independently assess the recommendation and validation evidence. Start with PASS, PLAN_REQUIRED, or RESEARCH_REQUIRED alone on the first line. On PASS, write the complete user-facing recommendation below the verdict, with evidence, limitations, and next steps. Use PLAN_REQUIRED to correct the proposed solution and RESEARCH_REQUIRED to gather new evidence. Explain the unresolved findings. Clearly distinguish verified prerequisites from future implementation steps."
+        role = "Independently assess the recommendation and validation evidence. Start with PASS, VALIDATION_INCOMPLETE, BLOCKED, PLAN_REQUIRED, or RESEARCH_REQUIRED alone on the first line. On PASS or VALIDATION_INCOMPLETE, write the complete user-facing recommendation below the verdict, with evidence, limitations, and next steps. Use PLAN_REQUIRED to correct the proposed solution and RESEARCH_REQUIRED to gather new evidence. Explain the unresolved findings. Clearly distinguish verified prerequisites from future implementation steps."
     if stage == "review" and not solution_only and checks_failed(evidence):
         role = ("Automated checks failed. PASS is forbidden. Begin with CHANGES_REQUESTED for a known "
                 "implementation fix, RESEARCH_REQUIRED for unexplained failures or invalid assumptions, "
                 "or BLOCKED for a confirmed external prerequisite. Explain the evidence and next action.")
+    goal_file = run / "goal.md"
+    goal = goal_file.read_text() if meta.get("formatted_goal") else meta["goal"]
     lines = [
-        f"Role: {stage}", role, f"User goal: {meta['goal']}",
+        f"Role: {stage}", role, f"User goal: {goal}",
         "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
         "Use Git only to inspect files and history. Do not use Git to change files, stage changes, commit, switch revisions, change configuration, or contact remotes. Use the provided git command and leave changes unstaged.",
         "Project constraints:", *project.get("constraints", []),
@@ -174,11 +183,16 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if solution_only:
         target = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
         lines.append(f"Solution-only workflow. Read project files in {target}. Do not implement the recommendation or modify project files or external services.")
+        lines.append("For advisory goals, evaluate whether the options or recommendation are supported. Separate research criteria from live assumptions. Do not require a deployment pilot to answer a request for options. Preserve explicit proof requirements. Missing access alone should not block planning.")
+        if stage == "validate":
+            lines.append("Use UNVERIFIED for unavailable evidence and FAIL for contradictory observations. Explain each gap and the check needed to resolve it.")
         if stage == "review":
+            lines.append("Use VALIDATION_INCOMPLETE when research answers the advisory goal but live confirmation remains incomplete, even if all research criteria passed. Explain the outstanding checks. Include supported options, evidence, assumptions, missing checks and next steps. Never claim deployment success. If missing proof prevents answering the actual goal, use BLOCKED. Request research only for a specific obtainable new source. Do not repeat unavailable checks.")
             lines.append(f"Read the independent validation report at {evidence / 'validate.md'} and inspect its evidence.")
     if meta.get("check_mode") == "live":
-        live_stage = "validate" if solution_only else "build"
-        if stage == live_stage:
+        live_stage = "validate" if solution_only else ("execute" if modern else "build")
+        allowed = stage == live_stage or (modern and stage in {"research", "validate"})
+        if allowed:
             helper = Path(__file__).with_name("ssh_investigate.py").resolve()
             ssh = project.get("ssh", {})
             invocation = ["python3", str(helper)]
@@ -188,26 +202,26 @@ def prompt_for(stage, run, meta, attempt, evidence):
             target_name = meta["target"]
             invocation = [part.replace("{target}", target_name) for part in invocation]
             invocation.append(target_name)
-            access = ("Only read-only remote operations are allowed, regardless of the goal." if solution_only
+            access = ("Only read-only remote operations are allowed, regardless of the goal." if solution_only or stage in {"research", "validate"}
                       else "Use read-only remote operations unless the goal explicitly authorizes modifications.")
             lines.append(f"For authorized remote investigation, use {shlex.join(invocation)} -- COMMAND ARGUMENTS. The helper reads the project-configured JSON connection or resolves BUILDCTL_SSH_<TARGET> when no config is set. Choose diagnostic commands based on observed failures, inspect relevant source and logs, and save sanitized evidence under {evidence}. {access} Remote account permissions enforce access.")
         lines.append(f"Live target: {meta['target']}. Use only this target. Identify it in your report. Stop on conflicting target instructions.")
-        if stage != live_stage:
+        if not allowed:
             lines.append(f"The {live_stage} stage executes live checks. Do not contact the target or attempt credential lookup in this stage.")
-        if stage == "plan":
-            lines.append("Report BLOCKED if the goal does not identify the target or what to validate live.")
+        if stage == "plan" and not solution_only:
+            lines.append("Report BLOCKED if the requested live operation is unclear. The selected target is provided above.")
             lines.append(f"Use the checkout and staged evidence to plan the live check. Leave target reachability and credentials for the {live_stage} stage to verify.")
         if stage == "validate":
             lines.append("Perform only read-only live operations. Record the command, result, and any blocker without recording credentials.")
-        elif stage == "build":
+        elif stage == live_stage:
             lines.append("Run the requested live check with the proposed code. Use configured credential lookups and keep secrets out of command arguments and output. Report the command, outcome, and any blocker without recording credentials.")
-        if stage == "review" and not solution_only:
+        if stage == "review" and not solution_only and not modern:
             lines.append(f"Read {evidence / 'build.md'}. If live validation failed or lacks evidence, choose the revision verdict that matches the cause and explain what needs to be resolved.")
     elif meta.get("check_mode") == "read-only":
         lines.append("Validation mode: offline simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not search the web, contact external services, or use live credentials.")
     if stage != "research":
         lines.append(f"Read the research report at {run / 'research.md'}.")
-    if stage in {"build", "validate", "review"}:
+    if stage in {"build", "execute", "validate", "review"}:
         lines.append(f"Read the accepted plan at {run / 'plan.md'}.")
     if stage == "build" and attempt > 1:
         lines.append(f"Inspect the prior check logs or review findings in {run / 'attempts' / str(attempt - 1)}.")
@@ -220,6 +234,18 @@ def prompt_for(stage, run, meta, attempt, evidence):
     lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with affected optional-field cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
     if stage == "review":
         lines.append("Use RESEARCH_REQUIRED for unexplained failures or missing diagnostic evidence. Require a reproduction supporting any claimed root cause and evidence that the proposed correction resolves the failing cases.")
+    if modern:
+        lines.extend(instructions(stage, run))
+        checkout = Path(meta["source"]) if meta["in_place"] else run / "workspace"
+        lines.append(f"Checkout: {checkout}. Source configuration root: {meta['source']}. Attempt: {evidence}. Read existing stage reports and JSON outcomes there. Inspect earlier attempts in {run / 'attempts'} for recurring failures.")
+        if stage == "build":
+            lines.append("Implement and test locally only. Leave all remote operations to Executor.")
+        if stage == "validate" and not solution_only:
+            lines.append("Independently read back actual target state using read-only operations. Require fresh target evidence for PASS. Executor output alone is insufficient.")
+        if stage == "review":
+            if solution_only or meta.get("check_mode") == "live":
+                lines.append("PASS requires a passing validate.json and, for implementation, a successful execute.json. Missing reports after an earlier failure mean PASS is forbidden.")
+            lines.append("Additional allowed verdicts are BLOCKED and PLAN_REQUIRED. Reject PASS for missing required live readback or failed execution or validation. Read execute.md and validate.md when present.")
     feedback = run / "follow-up.md"
     if feedback.is_file():
         lines.append(f"Read the user's follow-up feedback at {feedback}.")
@@ -233,7 +259,7 @@ def checks_failed(evidence):
 
 def archive_research_and_plan(run, attempt):
     evidence = run / "attempts" / str(attempt)
-    for name in ("research.md", "plan.md", "research.log", "plan.log"):
+    for name in ("research.md", "plan.md", "research.log", "plan.log", "research.json", "plan.json"):
         if not (run / name).exists():
             continue
         shutil.copyfile(run / name, evidence / name)
@@ -242,6 +268,9 @@ def archive_research_and_plan(run, attempt):
 def state_detail(run, stage, attempt, detail):
     evidence = run / "attempts" / str(attempt)
     if stage == "complete":
+        review = evidence / "review.md"
+        if review.exists() and review.read_text().splitlines()[:1] == ["VALIDATION_INCOMPLETE"]:
+            return f"research complete, validation incomplete\n  {Path(detail).resolve()}"
         return str(Path(detail).resolve())
     if stage != "blocked":
         return detail
@@ -259,6 +288,8 @@ def execute(run, *, interactive=False, resume_target=None):
     meta = json.loads((run / "run.json").read_text())
     solution_only = meta.get("solution_only", False)
     offline = meta.get("check_mode") == "read-only"
+    modern = meta.get("workflow_version") == 2
+    live = modern and not offline and not solution_only
     workspace = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
     lock_path = run / "lock"
     if meta.get("in_place") and not solution_only:
@@ -300,7 +331,7 @@ def execute(run, *, interactive=False, resume_target=None):
                 elif detail.startswith("review requested more research."):
                     archive_research_and_plan(run, attempt)
                     checkpoint(db, "research", attempt + 1, "user follow-up")
-                elif solution_only:
+                elif solution_only or detail.startswith("review requested a revised plan"):
                     archive_research_and_plan(run, attempt)
                     (run / "solution.md").unlink(missing_ok=True)
                     checkpoint(db, "plan", attempt + 1, "user follow-up")
@@ -322,41 +353,54 @@ def execute(run, *, interactive=False, resume_target=None):
                         raise ValueError("in-place workspace changed before build")
                 if stage == "collect":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name,
                                      offline=offline, target=meta.get("target"), phase="after")
-                    checkpoint(db, "review" if solution_only else "verify", attempt)
+                    checkpoint(db, "review" if solution_only or live else "verify", attempt)
                     continue
                 if stage == "verify":
                     tree = snapshot(workspace, index)
                     (evidence / "patch.diff").write_bytes(
                         git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
                     )
-                    verify(
+                    passed = verify(
                         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
-                        attempt=attempt, offline=offline,
+                        attempt=attempt, run_id=run.name, offline=modern or offline,
                     )
                     if snapshot(workspace, index) != tree:
                         raise ValueError("validation changed the proposed patch")
                     (evidence / "verified-tree").write_text(tree)
-                    checkpoint(db, "review", attempt)
+                    save(evidence, "verify", "PASS" if passed else "FAIL")
+                    checkpoint(db, "execute" if live and passed else "review", attempt)
                     continue
-                if stage == "review" and not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                if stage in {"review", "execute", "validate"} and not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                    if live and (evidence / "execute.md").exists():
+                        raise ValueError("checkout changed after execution. Restore the verified files before resuming")
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name, offline=offline, target=meta.get("target"))
                 agent_workspace = workspace
-                if stage == "validate":
-                    agent_workspace = evidence / "scratch"
+                network = not offline and stage in {"execute", "research", "validate"} if modern else stage in {"build", "validate"} and (meta.get("check_mode") == "live" or meta.get("build_network", False))
+                if stage in {"validate", "execute"} or (modern and network and stage == "research"):
+                    agent_workspace = evidence / ("scratch" if stage == "validate" else stage + "-scratch")
                     agent_workspace.mkdir(exist_ok=True)
                 report = agent(
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
-                    meta["model"], meta["timeout"], attempt=attempt,
-                    build_network=meta.get("check_mode") == "live" or meta.get("build_network", False),
-                    offline=offline,
+                    meta["model"], meta["timeout"], attempt=attempt, run_id=run.name,
+                    build_network=network,
+                    offline=offline or (modern and not network),
                 )
+                if modern and stage != "review":
+                    outcomes = {"execute": ("SUCCEEDED", "FAILED"), "plan": ("READY", "BLOCKED"),
+                                "validate": ("PASS", "FAIL", "UNVERIFIED")}
+                    if stage == "execute" and report.splitlines()[0].strip() != "SUCCEEDED":
+                        # Unclear execution results must go to review, never to an automatic replay.
+                        outcome = "FAILED"
+                    else:
+                        outcome = verdict(report, outcomes[stage]) if stage in outcomes else "DONE"
+                    handoff(stage, report, run, evidence, outcome)
                 if stage == "research":
                     checkpoint(db, "plan", attempt)
                 elif stage == "plan":
@@ -364,31 +408,56 @@ def execute(run, *, interactive=False, resume_target=None):
                         checkpoint(db, "validate" if solution_only else "build", attempt)
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
+                elif stage == "execute":
+                    checkpoint(db, "validate" if outcome == "SUCCEEDED" else "collect", attempt)
+                elif stage == "build" and live:
+                    checkpoint(db, "verify", attempt)
                 elif stage in {"build", "validate"}:
                     checkpoint(db, "collect", attempt)
                 elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
+                    if live:
+                        raise ValueError("checkout changed during review. Restore verified files before resuming")
                     checkpoint(db, "verify", attempt, "patch changed during review")
                 else:
-                    correction = "PLAN_REQUIRED" if solution_only else "CHANGES_REQUESTED"
                     failed = not solution_only and checks_failed(evidence)
-                    result = verdict(report, ("BLOCKED" if failed else "PASS", correction, "RESEARCH_REQUIRED"))
+                    if modern:
+                        for required, expected in ([("execute", "SUCCEEDED"), ("validate", "PASS")] if live else
+                                                   [("validate", "PASS")] if solution_only else []):
+                            path = evidence / f"{required}.json"
+                            failed |= not path.exists() or json.loads(path.read_text())["outcome"] != expected
+                    allowed = ["BLOCKED", "PLAN_REQUIRED", "RESEARCH_REQUIRED"]
+                    if not solution_only:
+                        allowed.append("CHANGES_REQUESTED")
+                    validation = evidence / "validate.json"
+                    if solution_only and (not modern or (validation.exists() and json.loads(validation.read_text())["outcome"] in {"PASS", "UNVERIFIED"})):
+                        allowed.append("VALIDATION_INCOMPLETE")
+                    if not failed:
+                        allowed.append("PASS")
+                    result = verdict(report, allowed)
+                    if modern:
+                        data = handoff(stage, report, run, evidence, result)
+                        if result not in {"PASS", "BLOCKED", "VALIDATION_INCOMPLETE"}:
+                            result = retry_route(data, evidence, attempt)
+                            save(evidence, "routing", result, failure=data["failure"])
                     if result == "BLOCKED":
                         checkpoint(db, "blocked", attempt, "review identified an external prerequisite")
                         continue
-                    if result == "PASS":
+                    if result in {"PASS", "VALIDATION_INCOMPLETE"}:
                         result_path = evidence / "patch.diff"
                         if solution_only:
                             result_path = run / "solution.md"
-                            recommendation = report.partition("\n")[2].strip()
+                            recommendation = "\n".join(report.splitlines()[2 if modern else 1:]).strip()
                             if not recommendation:
                                 raise ValueError("passing solution review must include the final recommendation")
+                            if result == "VALIDATION_INCOMPLETE":
+                                recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
                             result_path.write_text(recommendation + "\n")
                         checkpoint(db, "complete", attempt, str(result_path))
                     elif result == "RESEARCH_REQUIRED":
                         if can_revise(meta, attempt):
                             archive_research_and_plan(run, attempt)
                         revise(db, meta, attempt, "review requested more research", next_stage="research")
-                    elif solution_only:
+                    elif result == "PLAN_REQUIRED":
                         if can_revise(meta, attempt):
                             archive_research_and_plan(run, attempt)
                         revise(db, meta, attempt, "review requested a revised plan", next_stage="plan")
@@ -517,7 +586,7 @@ def main():
     start.set_defaults(in_place=True)
     check_mode = start.add_mutually_exclusive_group()
     check_mode.add_argument("--live-check", dest="check_mode", action="store_const", const="live",
-                            help="ask the network-enabled builder to run the live check specified in the goal")
+                            help="enable live investigation and validation, plus authorized execution for implementation runs")
     check_mode.add_argument("--read-only-check", dest="check_mode", action="store_const", const="read-only",
                             help="validate offline with network access disabled for agents and checks")
     start.add_argument("--model", default="gpt-6.2-sol",

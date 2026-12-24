@@ -29,10 +29,28 @@ class Workflow(unittest.TestCase):
             goal="inspect", check_mode="live", target="lab", model=None, timeout=10,
             in_place=True, solution_only=False, max_revisions=1)
         self.roles = []
+        sandbox = self.root / "sandbox"
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o700)
+        self.enterContext(patch.object(runner, "codex_executable", return_value=str(sandbox)))
 
     def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
         self.roles.append(stage)
         answer = next(self.answers)
+        if stage == "plan" and answer == "READY":
+            answer += '\n["resource"]'
+        if stage in {"review", "validate"}:
+            if answer == "validated":
+                answer = "PASS"
+            outcome, _, body = answer.partition("\n")
+            status = {"PASS": "PASS", "UNVERIFIED": "UNVERIFIED",
+                      "VALIDATION_INCOMPLETE": "PASS" if outcome == "VALIDATION_INCOMPLETE" and
+                      json.loads((directory / "validate.json").read_text())["outcome"] == "PASS"
+                      else "UNVERIFIED"}.get(outcome, "FAIL")
+            answer = outcome + "\n" + json.dumps({"resource": {"status": status, "evidence": "test fixture"}})
+            if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
+                answer += "\nimplementation"
+            answer += "\n" + body
         (directory / f"{stage}.md").write_text(answer)
         (directory / f"{stage}.log").write_text(answer)
         return answer
@@ -43,6 +61,7 @@ class Workflow(unittest.TestCase):
             return cli.execute(self.run_dir, **kwargs)
 
     def test_collect_interruption(self):
+        self.args.check_mode = "read-only"
         cli.initialize(self.args, self.run_dir)
         def interrupt_after(*args, **kwargs):
             if kwargs.get("phase") == "after":
@@ -117,8 +136,8 @@ class Workflow(unittest.TestCase):
 
         with patch.object(cli, "verify", verify):
             self.assertEqual(self.execute("research", "READY", "built", "CHANGES_REQUESTED",
-                                          "fixed", "PASS"), 0)
-        self.assertEqual(self.roles[-2:], ["build", "review"])
+                                          "fixed", "SUCCEEDED", "validated", "PASS"), 0)
+        self.assertEqual(self.roles[-4:], ["build", "execute", "validate", "review"])
 
     def test_agent_log_and_report(self):
         codex = self.root / "fake-codex"
@@ -151,3 +170,46 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             target = cli.normalize_target(project, label)
             self.assertEqual(target, expected)
             cli.validate_target(project, target)
+
+    def test_live_failure_cannot_pass(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("research", "READY", "built", "FAILED", "PASS")
+        self.assertEqual(self.roles[-2:], ["execute", "review"])
+
+    def test_missing_readback(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("research", "READY", "built", "SUCCEEDED", "UNVERIFIED", "PASS")
+
+    def test_recurring_failure(self):
+        self.args.max_revisions = 2
+        cli.initialize(self.args, self.run_dir)
+        self.execute("research", "READY", "built", "CHANGES_REQUESTED", "retry",
+                     "CHANGES_REQUESTED", "investigate", "BLOCKED")
+        self.assertEqual(self.roles[-2:], ["research", "plan"])
+
+    def test_advisory_solution_with_missing_access(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "UNVERIFIED",
+                                     "VALIDATION_INCOMPLETE\nOption A requires a pilot."), 0)
+        solution = (self.run_dir / "solution.md").read_text()
+        self.assertIn("Validation incomplete", solution)
+        self.assertIn("Option A", solution)
+        self.assertEqual(self.roles, ["research", "plan", "validate", "review"])
+
+    def test_failed_solution_cannot_use_incomplete(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("research", "READY", "FAIL", "VALIDATION_INCOMPLETE\nOption A")
+
+    def test_reviewer_flags_live_gap_after_research_passes(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "validated",
+                                      "VALIDATION_INCOMPLETE\nResearch passed. Pilot pending."), 0)
+        self.assertIn("Pilot pending", (self.run_dir / "solution.md").read_text())

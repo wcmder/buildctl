@@ -24,6 +24,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | Path | Responsibility |
 | --- | --- |
 | `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions, revision routing, and result locations. |
+| `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and repeated failure routing. |
 | `buildctl/runner.py` | Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
 | `buildctl/git_read_only.py` | Inspection-command policy for the Git executable exposed to agent shells. |
 | `buildctl/ssh_investigate.py` | Generic SSH investigation transport using configured JSON connections or SSH aliases. |
@@ -39,9 +40,9 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 ### Implementation
 
-Researcher → Planner → Builder → automated Verify → Reviewer.
+Offline runs follow Researcher → Planner → Builder → automated Verify → Reviewer. Live runs insert Executor and independent Validator after passing Verify. Failed checks or execution go to Review.
 
-The builder edits the selected checkout and performs authorized live checks when requested. Automated Verify captures the patch and runs the manifest's checks. Review assesses the implementation and its evidence. Review classifies failed automated checks. A failed check prevents PASS. A confirmed external prerequisite can block the run. Implementation findings return to Build. Findings requiring new evidence return through Research and Plan before another build.
+Builder edits the checkout offline. Verify always runs offline. Only Executor may make explicitly authorized live changes after checking existing state. Live Researcher and Validator use read-only remote operations. Validator requires independent readback. Automated Verify captures the patch and runs the manifest's checks. Review assesses the implementation and its evidence. Review classifies failed automated checks. A failed check prevents PASS. A confirmed external prerequisite can block the run. Implementation findings return to Build. Findings requiring new evidence return through Research and Plan before another build.
 
 ### Solution-only
 
@@ -49,9 +50,11 @@ Researcher → Planner → Validator → Reviewer.
 
 The target checkout supplies evidence. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
+For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
+
 ### Handoffs and retries
 
-Every agent stage starts a fresh Codex session. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after Build or Validate so a collection retry leaves the completed agent alone.
+Every agent stage starts a fresh Codex session. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
 
 Revision limits apply to automatic attempts. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
 
