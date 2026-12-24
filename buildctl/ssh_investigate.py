@@ -1,0 +1,82 @@
+"""Run an investigation command through an explicitly configured SSH alias."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="JSON connection configuration")
+    parser.add_argument("--section", default="", help="optional dotted connection section in the JSON config")
+    parser.add_argument("target", help="target name mapped by BUILDCTL_SSH_<TARGET>")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.target):
+        parser.error("target must contain letters, numbers, underscores, or hyphens")
+    variable = "BUILDCTL_SSH_" + args.target.upper().replace("-", "_")
+    host = os.environ.get(variable, "")
+    password_variable = None
+    options = []
+    if args.config:
+        try:
+            connection = json.loads(args.config.read_text())
+            for section in args.section.split(".") if args.section else []:
+                connection = connection[section]
+            ssh = connection.get("ssh", connection)
+            host = ssh.get("host") or connection.get("host") or urlsplit(connection.get("url", "")).hostname
+            username = ssh["username"]
+            port = ssh.get("port", 22)
+            if not host or host.startswith("-") or not isinstance(username, str) or not username:
+                raise ValueError("invalid SSH host or username")
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("invalid SSH port")
+            options = ["-l", username, "-p", str(port)]
+            if "password" in ssh:
+                reference = ssh["password"]
+                if not isinstance(reference, dict) or set(reference) != {"env"}:
+                    raise ValueError("SSH password requires an environment variable reference")
+                password_variable = reference["env"]
+                if not isinstance(password_variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", password_variable):
+                    raise ValueError("invalid password environment variable name")
+                if not os.environ.get(password_variable):
+                    raise ValueError(f"set the password environment variable {password_variable}")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"could not load SSH configuration: {error}")
+    elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host):
+        parser.error(f"set {variable} to an SSH config alias or user@host")
+    command = args.command
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        parser.error("provide a remote command after the target")
+    try:
+        with TemporaryDirectory(prefix=".buildctl-askpass-", dir=Path.cwd()) as temporary:
+            environment = os.environ.copy()
+            if password_variable:
+                askpass = Path(temporary) / "askpass"
+                code = f"import os,sys; sys.stdout.write(os.environ[{password_variable!r}] + chr(10))"
+                askpass.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-c', code])}\n")
+                askpass.chmod(0o700)
+                environment.update(SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force", DISPLAY=environment.get("DISPLAY") or ":0")
+                options.extend(["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"])
+            result = subprocess.run([
+                "ssh", "-T", "-o", f"BatchMode={'no' if password_variable else 'yes'}", "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+                "-o", "ConnectTimeout=10", *options, host, shlex.join(command),
+            ], timeout=60, env=environment, stdin=subprocess.DEVNULL)
+        return result.returncode
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"SSH investigation failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

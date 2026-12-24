@@ -34,6 +34,7 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 | `--workspace PATH` | Required. Select the source Git repository. In-place runs require its repository root. |
 | `--project PATH` | Select a manifest. The default is `projects/<workspace-name>.toml` relative to the current directory. |
 | `--goal TEXT` | Provide the work to do. Interactive setup prompts when this is omitted. |
+| `--target TEXT` | Set the target context and `{target}` placeholder for evidence collectors. Skips the interactive target prompt. |
 | `--solution-only` | Research, plan, validate, and review a recommendation without editing the target checkout. |
 | `--interactive` | Use terminal prompts. This is the default. |
 | `--non-interactive` | Require `--goal` and a check mode on the command line. For a live check, include the target and operation in the goal. |
@@ -194,7 +195,27 @@ Implementation runs finish with a path to the successful attempt's `patch.diff`.
 
 ### Collect diagnostic evidence
 
+SSH connection locations belong in each project manifest. For example, Versa uses:
+
+```toml
+[ssh]
+config = "{source}/env/{target}/versa.json"
+section = "director"
+```
+
+A Cisco project can supply its own config path and section. The helper accepts `--config PATH` and optional `--section NAME` (including dotted nested sections). The connection can have `host`, `username`, and `port` directly, or an `ssh` mapping containing those fields. It can also derive the host from a connection `url`. Passwords use an environment reference such as `"password": {"env": "LAB_SSH_PASSWORD"}`. SSH askpass reads the variable without placing its value in command arguments or the temporary helper file. The project path supports `{source}`, `{workspace}`, and `{target}`. An omitted SSH configuration uses the alias mapping below.
+
+Live builders and validators can use a general SSH investigation helper. Configure an existing SSH alias with `export BUILDCTL_SSH_TEST=director-test` or `export BUILDCTL_SSH_DEV=director-dev`. The agent receives the helper's absolute path and selects diagnostic commands according to the failure. For manual use from the buildctl directory, run:
+
+```sh
+.venv/bin/python -m buildctl.ssh_investigate test -- ls /opt/versa/vnms/etc/conf/mastertemplates/sdwan/
+```
+
+The helper accepts a target and a remote command with arguments. It supports investigating source, logs, generated artifacts, and system status. SSH uses existing keys, strict known-host verification, no agent forwarding, and a 60-second timeout. Arguments are shell-quoted before transmission. The helper executes the supplied command, so use a restricted remote account to enforce read-only access. Agents are instructed to keep investigation read-only unless the goal authorizes modifications. Commands and output appear in the agent log, and agents save sanitized supporting evidence under the attempt folder. Offline agent shells cannot connect through this helper. A target is mapped through `BUILDCTL_SSH_<TARGET>`, with hyphens converted to underscores.
+
 Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research and again after Build or Validate. Each attempt stores the latest outputs under `attempts/<number>/evidence/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
+
+The Versa manifest includes `schema-inventory` for local schema versions and `director-health` for the existing read-only doctor report. The health collector uses the selected checkout's code with the original source workspace's lab configuration. Select an exact `test` or `dev` target through the prompt or `--target`. A missing target skips that collector, and another target value fails its explicit lab check. Offline mode skips it. These collectors provide schema and connectivity evidence. Deployment errors, generated JSON, and vendor renderer files still require environment-specific collection commands or staged reference files.
 
 ```toml
 [[evidence_sources]]

@@ -6,6 +6,7 @@ import fcntl
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -99,6 +100,7 @@ def initialize(args, run):
         "goal": args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
+        "target": args.target,
     }
     (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     with closing(sqlite3.connect(run / "state.sqlite")) as db, db:
@@ -140,6 +142,14 @@ def prompt_for(stage, run, meta, attempt, evidence):
             lines.append(f"Read the independent validation report at {evidence / 'validate.md'} and inspect its evidence.")
     if meta.get("check_mode") == "live":
         live_stage = "validate" if solution_only else "build"
+        if stage == live_stage:
+            helper = Path(__file__).with_name("ssh_investigate.py").resolve()
+            ssh = project.get("ssh", {})
+            invocation = ["python3", str(helper)]
+            if ssh.get("config"):
+                config = ssh["config"].replace("{source}", meta["source"]).replace("{workspace}", str(Path(meta["source"]) if meta.get("in_place") else run / "workspace"))
+                invocation.extend(["--config", config, "--section", ssh.get("section", "")])
+            lines.append(f"For authorized remote investigation, use {shlex.join(invocation)} TARGET -- COMMAND ARGUMENTS. Replace TARGET and any {{target}} config placeholder with the selected target. The helper reads the project-configured JSON connection or resolves BUILDCTL_SSH_<TARGET> when no config is set. Choose diagnostic commands based on observed failures, inspect relevant source and logs, and save sanitized evidence under {evidence}. Use read-only remote operations unless the goal explicitly authorizes modifications. Remote account permissions enforce access.")
         lines.append("Validation mode: live. Use only the target and operations specified in the goal.")
         if stage != live_stage:
             lines.append(f"The {live_stage} stage executes live checks. Do not contact the target or attempt credential lookup in this stage.")
@@ -273,7 +283,7 @@ def execute(run, *, interactive=False):
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if stage == "research" and not (evidence / "evidence/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
                 agent_workspace = workspace
                 if stage == "validate":
                     agent_workspace = evidence / "scratch"
@@ -293,11 +303,11 @@ def execute(run, *, interactive=False):
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "build":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
                     checkpoint(db, "verify", attempt)
                 elif stage == "validate":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline)
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, offline=offline, target=meta.get("target"))
                     checkpoint(db, "review", attempt)
                 elif not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
                     checkpoint(db, "verify", attempt, "patch changed during review")
@@ -405,14 +415,16 @@ def prompt_run(args):
             else:
                 print("Enter 1 or 2.", file=sys.stderr)
     if args.check_mode == "live":
-        target = input("Live target: ").strip()
+        target = args.target or input("Live target: ").strip()
         if not target:
             raise ValueError("provide a target for live verification")
         args.goal = f"{args.goal}\nLive target: {target}"
+        args.target = target
     else:
-        target = input("Target context for offline checks (Enter to skip): ").strip()
+        target = args.target or input("Target context for offline checks (Enter to skip): ").strip()
         if target:
             args.goal = f"{args.goal}\nOffline target context: {target}"
+            args.target = target
 
 
 def main():
@@ -423,6 +435,7 @@ def main():
     start.add_argument("--workspace", required=True)
     start.add_argument("--project", help="manifest path (default: projects/<workspace-name>.toml)")
     start.add_argument("--goal")
+    start.add_argument("--target", help="explicit target for evidence collectors and agent context")
     start.add_argument("--solution-only", action="store_true",
                        help="research, plan, validate, and review without editing the target checkout")
     interaction = start.add_mutually_exclusive_group()
@@ -456,6 +469,8 @@ def main():
         commands.add_parser(command).add_argument("run_id")
     args = parser.parse_args()
     if args.command == "run":
+        if not args.interactive and args.target:
+            args.goal = f"{args.goal or ''}\nTarget: {args.target}" if args.goal else None
         if args.project is None:
             workspace_name = Path(args.workspace).resolve().name
             args.project = Path("projects") / f"{workspace_name}.toml"

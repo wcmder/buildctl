@@ -187,7 +187,7 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
     return all(result.get("exit_code") == 0 for result in results)
 
 
-def collect_evidence(workspace, source, evidence, sources, *, attempt, offline):
+def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, target=None):
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
         return
@@ -208,7 +208,14 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, offline):
             result["reason"] = "live evidence unavailable in offline mode"
             results.append(result)
             continue
-        replacements = {"{workspace}": str(workspace), "{source}": str(source)}
+        if any("{target}" in arg for arg in collector["argv"]) and not target:
+            result.update(status="skipped", reason="collector requires an explicit target")
+            results.append(result)
+            continue
+        replacements = {"{workspace}": str(workspace), "{source}": str(source),
+                        "{buildctl}": str(Path(__file__).resolve().parent)}
+        if target:
+            replacements["{target}"] = target
 
         def expand(value):
             for key, replacement in replacements.items():
