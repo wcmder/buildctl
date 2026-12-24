@@ -123,6 +123,12 @@ def stage_label(stage, attempt, *, bracketed=False):
     return f"\033[34m{label}\033[0m" if sys.stdout.isatty() else label
 
 
+def command_preview(command, limit=180):
+    """Keep terminal commands on one line while logs retain the complete text."""
+    text = " ".join(redact(command).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def show_command_events(events, stage, attempt):
     while True:
         offset = events.tell()
@@ -139,7 +145,7 @@ def show_command_events(events, stage, attempt):
             continue
         if event.get("type") == "item.started" and isinstance(item.get("command"), str):
             label = stage_label(stage, attempt, bracketed=True)
-            print(f"  {label} Running: {json.dumps(redact(item['command']), ensure_ascii=False)}", flush=True)
+            print(f"  {label} Running: {command_preview(item['command'])}", flush=True)
         elif event.get("type") == "item.completed":
             exit_code = item.get("exit_code")
             status = f"exit {exit_code}" if exit_code is not None else item.get("status", "finished")
@@ -246,7 +252,7 @@ def verify(workspace, source, evidence, checks, *, attempt, offline=False):
         with filtered_log(log_path) as log:
             try:
                 label = stage_label("verify", attempt, bracketed=True)
-                print(f"  {label} Running: {shlex.join(argv)}", flush=True)
+                print(f"  {label} Running: {command_preview(shlex.join(argv))}", flush=True)
                 process = subprocess.run(
                     [*sandbox, *argv], cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                     timeout=check.get("timeout", 300),
@@ -300,7 +306,7 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, offline, 
             raise ValueError("remove credentials from command arguments")
         env = {**os.environ, **{key: expand(value) for key, value in collector.get("env", {}).items()}}
         result.update(argv=argv, log=f"{collector['name']}.log")
-        print(f"  [evidence (attempt {attempt})] Running: {shlex.join(argv)}", flush=True)
+        print(f"  [evidence (attempt {attempt})] Running: {command_preview(shlex.join(argv))}", flush=True)
         with filtered_log(destination / result["log"]) as log:
             try:
                 process = subprocess.run([*sandbox, *argv], cwd=workspace, env=env,
