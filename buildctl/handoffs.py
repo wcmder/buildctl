@@ -13,7 +13,7 @@ def instructions(stage, run):
         lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
         lines.append(f"Read {run / 'plan.json'}.")
     if stage == "review":
-        lines.append("For BLOCKED or revision verdicts put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors, RESEARCH_REQUIRED for vendor defects or evidence gaps, BLOCKED for confirmed external prerequisites.")
+        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors, RESEARCH_REQUIRED for vendor defects or unexplained evidence gaps, BLOCKED for confirmed external prerequisites.")
     return lines
 
 
@@ -64,13 +64,16 @@ def handoff(stage, report, run, evidence, outcome):
 
 def retry_route(data, evidence, attempt):
     failure = data["failure"]
-    if failure in ("vendor", "evidence"):
+    targeted = data["outcome"] in ("EXECUTION_REQUIRED", "VALIDATION_REQUIRED")
+    if not targeted and failure in ("vendor", "evidence"):
         return "RESEARCH_REQUIRED"
     previous = evidence.parent / str(attempt - 1) / "review.json"
     if previous.exists():
         prior = json.loads(previous.read_text())
         def unresolved(item):
             return {k for k, v in item["criteria"].items() if v["status"] != "PASS"}
-        if prior.get("failure") == failure and unresolved(data) & unresolved(prior):
+        if targeted and prior["outcome"] == data["outcome"] and unresolved(data) == unresolved(prior):
+            return "RESEARCH_REQUIRED"
+        if not targeted and prior.get("failure") == failure and unresolved(data) & unresolved(prior):
             return "RESEARCH_REQUIRED"
     return data["outcome"]

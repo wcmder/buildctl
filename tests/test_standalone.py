@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import tomllib
 
 
 class Standalone(unittest.TestCase):
@@ -17,6 +18,11 @@ import sys
 from pathlib import Path
 prompt = sys.stdin.read()
 stage = prompt.splitlines()[0].split()[-1]
+if "ciscosdwan-" in str(Path.cwd()):
+    import os, json
+    role = {"research":"researcher", "plan":"planner", "validate":"validator", "review":"reviewer"}.get(stage, stage)
+    expected = json.loads(os.environ["TEST_PROJECT_MODELS"])[role]
+    assert sys.argv[sys.argv.index("--model")+1] == expected
 assert "--skip-git-repo-check" in sys.argv
 assert "sandbox_workspace_write.network_access=false" in sys.argv
 web = "offline case" not in prompt and stage in ("research", "validate")
@@ -36,9 +42,10 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 goal = "offline case" if "--read-only-check" in flags else "compare options"
                 result = subprocess.run([sys.executable, "-m", "buildctl.cli", "--state-dir", temp,
                                          "run", *flags, "--non-interactive", "--goal", goal],
-                                        env={**os.environ, "PATH": temp}, capture_output=True, text=True)
+                                        env={**os.environ, "PATH": temp, "TEST_PROJECT_MODELS": json.dumps(
+                                            tomllib.loads(Path("projects/ciscosdwan.toml").read_text())["models"])}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                run = Path(result.stdout.split("complete: ")[-1].strip()).parent
+                run = root / Path(result.stdout.split("complete: ")[-1].strip()).parent
                 self.assertEqual((run / "solution.md").read_text().strip(), "Recommendation")
                 self.assertIn("## Verified", (run / "summary.md").read_text())
                 self.assertTrue(json.loads((run / "run.json").read_text())["standalone"])
@@ -69,3 +76,11 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 self.assertEqual(infer_project("branch", "pilot"), named)
                 (root / folder).touch()
                 self.assertEqual(infer_project("branch", "pilot"), folder)
+
+    def test_model_priority(self):
+        from buildctl.cli import resolve_models
+        models = resolve_models({"models": {"planner": "project"}}, "global", ["reviewer=custom"])
+        self.assertEqual(models["planner"], "global")
+        self.assertEqual(models["reviewer"], "custom")
+        with self.assertRaises(ValueError):
+            resolve_models({"models": {"verify": "invalid"}})

@@ -3,9 +3,19 @@ name = "ciscosdwan"
 # Advisory research. Implementation projects supply their own workspace checks.
 constraints = [
   "Focus on Cisco Catalyst SD-WAN. State assumptions and separate documented capabilities, sizing estimates, and behavior confirmed in the target environment.",
+  "Use Cisco Catalyst SD-WAN release 20.18 as the baseline. Verify feature availability, API behavior, and platform compatibility for the applicable 20.18 maintenance release. Flag evidence from other releases and any version differences observed on the target.",
   "Prefer primary Cisco design guides, release notes, compatibility matrices, ordering guides and data sheets. Cite the URL, relevant section and release for material claims. Flag conflicting or unavailable evidence.",
   "For design requests, compare viable alternatives and recommend one. Explain the management, control and data planes, WAN transports, routing, segmentation, internet breakout, redundancy and behavior during failures as relevant to the goal.",
   "For sizing, show site, edge, circuit and tunnel counts with assumptions. Distinguish per-device and aggregate capacity. Consider failover load, encrypted throughput, enabled services, interface types, licensing and growth. Identify missing inputs before selecting a model.",
   "For a requested draw.io diagram, Validator should create editable uncompressed .drawio XML and a matching SVG preview in its scratch directory. Generate both from the same topology. Check XML, labels, link endpoints and node counts without launching desktop applications, including draw.io. State any visual checks that remain incomplete.",
   "Reviewer should link both requested diagram files by absolute path in the final recommendation after verifying they exist. Identify what repeats per site and what is shared across the deployment.",
 ]
+
+[models]
+researcher = "gpt-6.1-sol"
+planner = "gpt-6.3-astra"
+builder = "gpt-6.2-sol"
+executor = "gpt-6.2-sol"
+validator = "gpt-6.3-astra"
+reviewer = "gpt-6.3-astra"
+summarizer = "gpt-6.3-astra"

@@ -17,7 +17,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 7. **Respect access boundaries.** Keep agent Git usage read-only. Offline checks disable agent web tools and command networking, including manifest validation commands. Live access follows the selected target and authorized operation. Use remote account permissions to enforce remote access limits.
 8. **Protect credentials.** Resolve secrets through configured environment references or credential stores. Keep secret values out of prompts, command arguments, reports, and retained artifacts. Evidence collectors must sanitize their output before emitting it.
 9. **Retain recoverable state.** Preserve the run ID, settings, stage, attempt number, reports, and checkout edits across interruptions. A retry must leave earlier evidence available for inspection.
-10. **Make results discoverable.** Show agent roles and executed commands in the terminal. Print the absolute result or blocker path. Document where complete edited files and final recommendations are stored.
+10. **Make results discoverable.** Show agent roles and executed commands in the terminal. Print result and blocker paths from `runs/<run-id>/`. Document where complete edited files and final recommendations are stored.
 
 ## Repository layout
 
@@ -50,7 +50,20 @@ Researcher → Planner → Validator → Reviewer.
 
 The target checkout supplies evidence. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
-For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
+### Targeted retries
+
+Reviewer should request another attempt when a specific check can still resolve a gap. Use the following routes across projects and checkout modes.
+
+| Verdict | Condition | Next stage |
+| --- | --- | --- |
+| `VALIDATION_REQUIRED` | A solution needs another check, or successful live execution needs independent readback | Validator, then Review |
+| `EXECUTION_REQUIRED` | Live checks passed locally and Executor reported `RETRYABLE` for a transient failure with no change applied and no pending operation | Executor, then Validator on success |
+| `RESEARCH_REQUIRED` | The cause is unknown or the same targeted retry leaves the same criteria unresolved | Researcher, then Planner |
+| `BLOCKED` | A required prerequisite is unavailable | Await user input |
+
+Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
+
+For advisory recommendations, exhaust actionable checks first. Explain which external input, permission or resource prevents further progress and why another attempt would not help. For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
 
 Standalone solution runs use a run-local directory without Git. The optional manifest supplies context only. Researcher and Validator may search public sources unless offline mode is selected. Standalone runs skip collectors and target access.
 
@@ -58,7 +71,7 @@ Standalone solution runs use a run-local directory without Git. The optional man
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
-The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
 
 ### Handoffs and retries
 

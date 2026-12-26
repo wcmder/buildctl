@@ -261,4 +261,57 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.assertEqual(self.execute("research", "READY", "validated", "INVALID",
                                           "PASS\nRecommendation", interactive=True), 0)
         self.assertEqual(self.roles, ["research", "plan", "validate", "review", "review"])
-        self.assertIn("correct verdict", (self.run_dir / "follow-up.md").read_text())
+        self.assertIn("correct verdict", (self.run_dir / "goal.md").read_text())
+
+    def test_goal_history(self):
+        cli.initialize(self.args, self.run_dir)
+        legacy = self.run_dir / "follow-up.md"
+        legacy.write_text("Previous instruction")
+        with patch.object(cli, "prompt_multiline", side_effect=["More detail\nSecond line", ""]):
+            self.execute("research", "BLOCKED", "BLOCKED", interactive=True)
+        self.execute()
+        history = (self.run_dir / "goal.md").read_text()
+        self.assertTrue(history.startswith(self.args.goal))
+        self.assertEqual(history.count("Previous instruction"), 1)
+        self.assertIn("More detail\nSecond line", history)
+        self.assertEqual(legacy.read_text(), "Previous instruction")
+
+    def test_direct_readback_retry(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "verify", wraps=cli.verify) as checks:
+            self.assertEqual(self.execute("research", "READY", "built", "SUCCEEDED",
+                                          "UNVERIFIED", "VALIDATION_REQUIRED", "validated", "PASS"), 0)
+            checks.assert_called_once()
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(self.roles.count("validate"), 2)
+        self.assertTrue((self.run_dir / "attempts/2/patch.diff").exists())
+
+    def test_transient_execution_retry(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "built", "RETRYABLE",
+                                      "EXECUTION_REQUIRED", "SUCCEEDED", "validated", "PASS"), 0)
+        self.assertEqual(self.roles.count("build"), 1)
+        self.assertEqual(self.roles.count("execute"), 2)
+
+    def test_no_replay_for_ambiguous_failure(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "agent report"):
+            self.execute("research", "READY", "built", "FAILED", "EXECUTION_REQUIRED")
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_solution_retries_validation(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                      "validated", "PASS\nAnswer"), 0)
+        self.assertEqual(self.roles, ["research", "plan", "validate", "review", "validate", "review"])
+
+    def test_targeted_retry_budget(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 0
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        self.assertFalse((self.run_dir / "attempts/2").exists())
