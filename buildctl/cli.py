@@ -146,6 +146,9 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
+    state_dir = run.parent.parent
+    if not state_dir.exists():
+        warn(f"Run target folder {state_dir} was not found. Creating it.")
     run.mkdir(parents=True, mode=0o700)
     print(f"Run {run.name}", flush=True)
     workspace = source
@@ -783,12 +786,17 @@ def infer_project(workspace, name):
     return None
 
 
+def warn(message):
+    label = "\033[31m[WARNING]\033[0m" if sys.stderr.isatty() else "[WARNING]"
+    print(f"{label} {message}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="buildctl")
     parser.add_argument("--state-dir", type=Path, default=Path(".buildctl"))
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("run")
-    start.add_argument("--name", help="override the default project prefix and look up projects/NAME.toml")
+    start.add_argument("-name", "--name", help="override the default project prefix and look up projects/NAME.toml")
     start.add_argument("--workspace", help="Git checkout, optional for solution-only research")
     start.add_argument("--research-only", action="store_true", help="standalone solution with public web search")
     start.add_argument("--skill", type=Path, help="optional standalone skill Markdown file")
@@ -858,8 +866,11 @@ def main():
             start.error("--name must start with a letter or digit and contain up to 64 letters, digits, underscores or hyphens")
         if args.project is None:
             args.project = infer_project(args.workspace, args.name)
-            if args.workspace and not args.project:
+            if args.workspace and args.project is None:
+                warn(f"No project manifest matched workspace {str(args.workspace)!r}.")
                 start.error("no matching workspace or named manifest in projects/; specify --project PATH")
+            if args.name and args.project is None:
+                warn(f"Project manifest projects/{args.name}.toml was not found.")
         if args.project and args.name is None:
             manifest = Path(args.project)
             try:

@@ -34,7 +34,7 @@ buildctl run --solution-only --name ciscosdwan
 buildctl run --workspace ../sdn/versa --name branch-pilot
 ```
 
-The first command loads `projects/ciscosdwan.toml` for advisory research. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. Standalone research continues without a manifest if neither matches. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
+The first command loads `projects/ciscosdwan.toml` for advisory research. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. If you supply a name and no manifest matches, `buildctl` prints a `[WARNING]` in red on terminals. Standalone research can continue without a manifest. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
 
 ## CLI reference
 
@@ -46,7 +46,7 @@ The first command loads `projects/ciscosdwan.toml` for advisory research. The se
 | `buildctl diff RUN_ID` | Write the current attempt's captured patch to standard output. The patch becomes available after verification captures it. Use `> proposed.patch` to save a copy. |
 | `buildctl --help` | List commands and global options. Use `buildctl COMMAND --help` for options on a specific command. |
 
-`--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`.
+`--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`. If the state directory is missing, `run` prints a `[WARNING]` in red on terminals and creates it.
 
 ### `run` options
 
