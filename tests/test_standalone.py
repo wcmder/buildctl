@@ -21,16 +21,16 @@ assert "--skip-git-repo-check" in sys.argv
 assert "sandbox_workspace_write.network_access=false" in sys.argv
 web = "offline case" not in prompt and stage in ("research", "validate")
 assert ('web_search="live"' if web else 'web_search="disabled"') in sys.argv
-if "offline case" in prompt:
+if "offline case" in prompt and stage != "summarizer":
     assert "sample guidance" in prompt
 result = 'PASS\n{"options":{"status":"PASS","evidence":"fixture"}}\nRecommendation'
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
-    {"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
+    {"summarizer":__import__("json").dumps(dict.fromkeys("Completed Verified Outstanding Reason Impact Recommendation Deliverables".split(), "Research summary")),"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
 ''')
             codex.chmod(0o700)
             (root / "skill.md").write_text("sample guidance")
-            (root / "context.toml").write_text('required_reading=["missing"]\n[[evidence_sources]]\nname="never"\nargv=["false"]')
-            for flags in (["--solution-only"], ["--research-only"],
+            (root / "context.toml").write_text('name="advisory"\nrequired_reading=["missing"]\n[[evidence_sources]]\nname="never"\nargv=["false"]')
+            for flags in (["--solution-only"], ["--research-only", "--name", "ciscosdwan"],
                           ["--solution-only", "--read-only-check", "--skill", str(root / "skill.md"),
                            "--project", str(root / "context.toml")]):
                 goal = "offline case" if "--read-only-check" in flags else "compare options"
@@ -40,5 +40,32 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 run = Path(result.stdout.split("complete: ")[-1].strip()).parent
                 self.assertEqual((run / "solution.md").read_text().strip(), "Recommendation")
+                self.assertIn("## Verified", (run / "summary.md").read_text())
                 self.assertTrue(json.loads((run / "run.json").read_text())["standalone"])
                 self.assertFalse((run / "workspace/.git").exists())
+                if "--project" in flags:
+                    self.assertRegex(run.name, r"^advisory-[0-9a-f]{12}$")
+                elif "--name" not in flags:
+                    self.assertRegex(run.name, r"^[0-9a-f]{12}$")
+                if "--name" in flags:
+                    self.assertRegex(run.name, r"^ciscosdwan-[0-9a-f]{12}$")
+                    self.assertEqual(json.loads((run / "run.json").read_text())["project"]["name"], "ciscosdwan")
+                    for command in ("status", "resume"):
+                        subprocess.run([sys.executable, "-m", "buildctl.cli", "--state-dir", temp,
+                                        command, run.name], check=True, capture_output=True)
+
+    def test_named_manifest_priority(self):
+        from buildctl.cli import infer_project
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch("pathlib.Path.is_file", lambda path: (root / path).exists()):
+                (root / "projects").mkdir()
+                named = Path("projects/pilot.toml")
+                folder = Path("projects/branch.toml")
+                self.assertIsNone(infer_project(None, "pilot"))
+                (root / named).touch()
+                self.assertEqual(infer_project(None, "pilot"), named)
+                self.assertEqual(infer_project("branch", "pilot"), named)
+                (root / folder).touch()
+                self.assertEqual(infer_project("branch", "pilot"), folder)

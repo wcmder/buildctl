@@ -27,6 +27,15 @@ buildctl run --solution-only --read-only-check --skill path/to/SKILL.md
 
 Standalone runs use an empty directory inside the run folder. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
 
+### Named runs
+
+```sh
+buildctl run --solution-only --name ciscosdwan
+buildctl run --workspace ../sdn/versa --name branch-pilot
+```
+
+The first command loads `projects/ciscosdwan.toml` for advisory research. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. Standalone research continues without a manifest if neither matches. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
+
 ## CLI reference
 
 | Command | What it does |
@@ -44,7 +53,8 @@ Standalone runs use an empty directory inside the run folder. Optional manifests
 | Option | Behavior |
 | --- | --- |
 | `--workspace PATH` | Optional for solution-only runs. Select the source Git repository. In-place runs require its repository root. |
-| `--project PATH` | Select a manifest. The default is `projects/<workspace-name>.toml` relative to the current directory. |
+| `--name NAME` | Prefix the run ID with `NAME-`. Use 1–64 letters, digits, underscores or hyphens, starting with a letter or digit. |
+| `--project PATH` | Explicit manifest. Otherwise look for `projects/<workspace-name>.toml`, then `projects/<name>.toml` relative to the current directory. |
 | `--goal TEXT` | Provide the work to do. Interactive setup prompts when this is omitted. |
 | `--target TEXT` | Set the target context and `{target}` placeholder for evidence collectors. Skips the interactive target prompt. |
 | `--research-only` | Standalone solution with public web search. |
@@ -155,7 +165,7 @@ This mode runs Research → Plan → Validate → Review. It can read an in-plac
 
 With `--live-check`, Research and Validate get network access for the read-only operation specified in the goal. Its commands and findings go into `attempts/<number>/validate.log` and `validate.md`. Review can request more research or a revised plan. When review passes, `buildctl status` prints the absolute path to the final `solution.md` in the run folder.
 
-For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified, including when all research criteria pass but live confirmation is pending. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
+For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified, including when all research criteria pass but live confirmation is pending. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. If Reviewer completes a pending check, `review.json` records the updated assessment alongside the original `validator_unverified` evidence. The overall outcome stays incomplete. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
 
 ### Revisions, follow-ups, and resuming
 
@@ -163,9 +173,15 @@ New runs use workflow version 2. Existing runs retain their saved stage sequence
 
 - **Automatic revision.** After a failed check, Review must choose `CHANGES_REQUESTED` for a known implementation fix, `RESEARCH_REQUIRED` for missing evidence or an invalid assumption, or `BLOCKED` for a confirmed external prerequisite. The runner rejects `PASS` while checks fail. Only `CHANGES_REQUESTED` automatically returns directly to Build. When a review finding needs new evidence or invalidates an assumption, `RESEARCH_REQUIRED` starts another Research → Plan → Build cycle with the prior review, evidence, and checkout edits available. The runner archives the previous research and plan under their attempt number. Either route consumes one automatic revision. The default budget is eight after the initial build. Set `--max-revisions 0` to disable automatic revisions or use `--loop-till-cancel` to remove the revision cap. Without a cap, the run can still finish successfully, stop on a planner blocker or runner error, or be interrupted with Ctrl+C. `resume` keeps the saved revision setting.
 - **Interactive follow-up.** After `complete` or `blocked`, the interactive prompt can append your feedback to `follow-up.md`. Later agents receive a pointer to that file. The run returns to Plan after a planner blocker, to Research after an exhausted research request, or to Build after other outcomes. The checkout and run ID stay the same, and earlier reports and patches remain available under their attempt numbers.
-- **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. A separate `collect` checkpoint after offline Build, failed Execute or Validate lets interrupted evidence collection resume without repeating the completed agent. An interrupted build starts from the edits already in the checkout. `resume` runs without the interactive follow-up prompt. A run already marked `complete` or `blocked` reports that state and exits on resume.
+- **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. A separate `collect` checkpoint after offline Build, failed Execute or Validate lets interrupted evidence collection resume without repeating the completed agent. An interrupted build starts from the edits already in the checkout. `resume` defaults to interactive in a terminal, including completed or blocked runs. Use `--non-interactive` for scripts or `--interactive` to force prompts. After a stage error, type `retry` or enter instructions to retry that stage. Blank input exits with the saved state intact. Ctrl+C still interrupts a running stage.
 
 Older live runs without a recorded target can use `buildctl resume RUN_ID --target NAME` once. A saved target cannot be changed. Keep the state directory outside the source checkout.
+
+### Summarizer
+
+After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
+
+The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
 
 ## Run files and attempt evidence
 

@@ -54,6 +54,12 @@ For advisory solution-only goals, a supported recommendation can finish with `VA
 
 Standalone solution runs use a run-local directory without Git. The optional manifest supplies context only. Researcher and Validator may search public sources unless offline mode is selected. Standalone runs skip collectors and target access.
 
+### Summarizer
+
+After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
+
+The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+
 ### Handoffs and retries
 
 Every agent stage starts a fresh Codex session. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.

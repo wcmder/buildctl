@@ -50,9 +50,11 @@ def handoff(stage, report, run, evidence, outcome):
                 raise ValueError("inconsistent validation status or failed criterion")
         if outcome == "VALIDATION_INCOMPLETE":
             validation = json.loads((evidence / "validate.json").read_text())
-            if any(results[key]["status"] != "UNVERIFIED" for key, item in validation["criteria"].items()
-                   if item["status"] == "UNVERIFIED"):
-                raise ValueError("review must preserve unverified criteria")
+            # A reviewer can finish a pending check, but cannot grant full validation.
+            fields["validator_unverified"] = {
+                key: item["evidence"] for key, item in validation["criteria"].items()
+                if item["status"] == "UNVERIFIED"
+            }
         if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
             if len(lines) < 3 or lines[2] not in ("implementation", "design", "vendor", "environment", "evidence"):
                 raise ValueError("expected failure class on line 3")

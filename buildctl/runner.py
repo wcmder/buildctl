@@ -114,6 +114,7 @@ AGENT_ROLES = {
     "execute": "executor",
     "validate": "validator",
     "review": "reviewer",
+    "summary": "summarizer",
 }
 
 

@@ -35,6 +35,12 @@ class Workflow(unittest.TestCase):
         self.enterContext(patch.object(runner, "codex_executable", return_value=str(sandbox)))
 
     def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
+        if stage == "summary":
+            self.assertTrue(kwargs["offline"])
+            self.assertFalse(kwargs["build_network"])
+            summary = f"Outcome for attempt {kwargs['attempt']}"
+            (directory / "summary.md").write_text(summary)
+            return json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, summary))
         self.roles.append(stage)
         answer = next(self.answers)
         if stage == "plan" and answer == "READY":
@@ -213,3 +219,46 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.execute("research", "READY", "validated",
                                       "VALIDATION_INCOMPLETE\nResearch passed. Pilot pending."), 0)
         self.assertIn("Pilot pending", (self.run_dir / "solution.md").read_text())
+
+    def test_summary_cached_across_resume(self):
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "BLOCKED"), 1)
+        summary = self.run_dir / "summary.md"
+        self.assertIn("Status — BLOCKED", summary.read_text())
+        with patch.object(cli, "agent") as agent:
+            self.assertEqual(cli.execute(self.run_dir), 1)
+            agent.assert_not_called()
+
+    def test_summary_failure_preserves_result(self):
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "summarize", side_effect=ValueError("empty summary")):
+            self.assertEqual(self.execute("research", "BLOCKED"), 1)
+        self.assertEqual(self.execute(), 1)
+        self.assertTrue((self.run_dir / "summary.md").exists())
+
+    def test_reviewer_completes_pending_diagram_check(self):
+        from buildctl.handoffs import handoff
+        run = self.root
+        (run / "plan.json").write_text(json.dumps({"criteria": ["diagram"]}))
+        handoff("validate", 'UNVERIFIED\n{"diagram":{"status":"UNVERIFIED","evidence":"pending review"}}',
+                run, run, "UNVERIFIED")
+        result = handoff("review", 'VALIDATION_INCOMPLETE\n{"diagram":{"status":"PASS","evidence":"verified both files"}}',
+                         run, run, "VALIDATION_INCOMPLETE")
+        self.assertEqual(result["validator_unverified"]["diagram"], "pending review")
+        self.assertEqual(result["criteria"]["diagram"]["status"], "PASS")
+        self.assertEqual(result["outcome"], "VALIDATION_INCOMPLETE")
+
+    def test_summary_requires_impact(self):
+        sections = dict.fromkeys(cli.SUMMARY_FIELDS, "observed")
+        del sections["Impact"]
+        with self.assertRaisesRegex(ValueError, "Impact"):
+            cli.publish_summary(self.run_dir, "complete", 1, "COMPLETE", sections)
+
+    def test_interactive_review_error_retry(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "prompt_multiline", side_effect=["correct verdict", ""]):
+            self.assertEqual(self.execute("research", "READY", "validated", "INVALID",
+                                          "PASS\nRecommendation", interactive=True), 0)
+        self.assertEqual(self.roles, ["research", "plan", "validate", "review", "review"])
+        self.assertIn("correct verdict", (self.run_dir / "follow-up.md").read_text())
