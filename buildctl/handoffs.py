@@ -13,7 +13,7 @@ def instructions(stage, run):
         lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
         lines.append(f"Read {run / 'plan.json'}.")
     if stage == "review":
-        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors, RESEARCH_REQUIRED for vendor defects or unexplained evidence gaps, BLOCKED for confirmed external prerequisites.")
+        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors, Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
     return lines
 
 
@@ -49,6 +49,16 @@ def handoff(stage, report, run, evidence, outcome):
             if "FAIL" in statuses or (outcome == "UNVERIFIED" and "UNVERIFIED" not in statuses):
                 raise ValueError("inconsistent validation status or failed criterion")
         if outcome == "VALIDATION_INCOMPLETE":
+            for index, label in enumerate(("Prerequisite", "Retry limitation"), start=2):
+                prefix = label + ":"
+                if len(lines) <= index or not lines[index].startswith(prefix):
+                    raise ValueError(f"missing {label} for incomplete validation")
+                explanation = lines[index][len(prefix):].strip()
+                if explanation.lower() in {"", "none", "n/a", "unknown"}:
+                    raise ValueError(f"explain {label} for incomplete validation")
+                fields[label.lower().replace(" ", "_")] = explanation
+            if not any(line.strip() for line in lines[4:]):
+                raise ValueError("missing recommendation after validation limitations")
             validation = json.loads((evidence / "validate.json").read_text())
             # A reviewer can finish a pending check, but cannot grant full validation.
             fields["validator_unverified"] = {
@@ -62,18 +72,20 @@ def handoff(stage, report, run, evidence, outcome):
     return save(run if stage in {"plan", "research"} else evidence, stage, outcome, **fields)
 
 
+def unresolved(review):
+    return sorted(key for key, value in review["criteria"].items() if value["status"] != "PASS")
+
+
 def retry_route(data, evidence, attempt):
-    failure = data["failure"]
-    targeted = data["outcome"] in ("EXECUTION_REQUIRED", "VALIDATION_REQUIRED")
-    if not targeted and failure in ("vendor", "evidence"):
-        return "RESEARCH_REQUIRED"
+    requested = data["outcome"]
     previous = evidence.parent / str(attempt - 1) / "review.json"
-    if previous.exists():
+    if previous.exists() and not (evidence / "follow-up.json").exists():
         prior = json.loads(previous.read_text())
-        def unresolved(item):
-            return {k for k, v in item["criteria"].items() if v["status"] != "PASS"}
-        if targeted and prior["outcome"] == data["outcome"] and unresolved(data) == unresolved(prior):
-            return "RESEARCH_REQUIRED"
-        if not targeted and prior.get("failure") == failure and unresolved(data) & unresolved(prior):
-            return "RESEARCH_REQUIRED"
-    return data["outcome"]
+        same_gap = unresolved(data) == unresolved(prior)
+        if same_gap and prior["outcome"] == requested and prior.get("failure") == data["failure"]:
+            if requested == "CHANGES_REQUESTED" and data["failure"] == "implementation":
+                previous_route = previous.with_name("routing.json")
+                if not previous_route.exists() or json.loads(previous_route.read_text())["outcome"] != "RESEARCH_REQUIRED":
+                    return "RESEARCH_REQUIRED", "Repeated implementation failure requires root cause analysis."
+            return "BLOCKED", "The same revision left the same criteria unresolved. New evidence or a changed approach is required."
+    return requested, "Reviewer selected this action based on the recorded criterion evidence."

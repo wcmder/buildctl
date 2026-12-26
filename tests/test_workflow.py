@@ -56,6 +56,8 @@ class Workflow(unittest.TestCase):
             answer = outcome + "\n" + json.dumps({"resource": {"status": status, "evidence": "test fixture"}})
             if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
                 answer += "\nimplementation"
+            if outcome == "VALIDATION_INCOMPLETE":
+                answer += "\nPrerequisite: authorized fabric\nRetry limitation: no live access"
             answer += "\n" + body
         (directory / f"{stage}.md").write_text(answer)
         (directory / f"{stage}.log").write_text(answer)
@@ -242,7 +244,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         (run / "plan.json").write_text(json.dumps({"criteria": ["diagram"]}))
         handoff("validate", 'UNVERIFIED\n{"diagram":{"status":"UNVERIFIED","evidence":"pending review"}}',
                 run, run, "UNVERIFIED")
-        result = handoff("review", 'VALIDATION_INCOMPLETE\n{"diagram":{"status":"PASS","evidence":"verified both files"}}',
+        result = handoff("review", 'VALIDATION_INCOMPLETE\n{"diagram":{"status":"PASS","evidence":"verified both files"}}\nPrerequisite: lab\nRetry limitation: no lab access\nUse the design.',
                          run, run, "VALIDATION_INCOMPLETE")
         self.assertEqual(result["validator_unverified"]["diagram"], "pending review")
         self.assertEqual(result["criteria"]["diagram"]["status"], "PASS")
@@ -315,3 +317,40 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         self.assertFalse((self.run_dir / "attempts/2").exists())
+
+    def test_interrupted_execution_resumes_with_readback(self):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        cli.initialize(self.args, self.run_dir)
+        def interrupt(*args, **kwargs):
+            if args[2] == "execute":
+                raise KeyboardInterrupt
+            return self.fake_agent(*args, **kwargs)
+        self.answers = iter(["research", "READY", "built"])
+        with patch.object(cli, "agent", interrupt), self.assertRaises(KeyboardInterrupt):
+            cli.execute(self.run_dir)
+        self.assertEqual(self.execute("UNVERIFIED", "BLOCKED"), 1)
+        self.assertEqual(self.roles[-2:], ["validate", "review"])
+
+    def test_new_evidence_restarts_research(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "prompt_multiline", side_effect=["New evidence from the lab", ""]):
+            self.execute("research", "BLOCKED", "new sources", "BLOCKED", interactive=True)
+        self.assertEqual(self.roles, ["research", "plan", "research", "plan"])
+
+    def test_repeated_validation_stops(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 5
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                      "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        route = json.loads((self.run_dir / "attempts/2/routing.json").read_text())
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertEqual(route["unresolved"], ["resource"])
+
+    def test_missing_retry_limitation(self):
+        from buildctl.handoffs import handoff
+        (self.root / "plan.json").write_text('{"criteria":["design"]}')
+        report = 'VALIDATION_INCOMPLETE\n{"design":{"status":"UNVERIFIED","evidence":"no lab"}}\nPrerequisite: lab'
+        with self.assertRaisesRegex(ValueError, "Retry limitation"):
+            handoff("review", report, self.root, self.root, "VALIDATION_INCOMPLETE")

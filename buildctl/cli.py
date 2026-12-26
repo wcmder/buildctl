@@ -14,12 +14,12 @@ import sys
 import tomllib
 from uuid import uuid4
 
-from .handoffs import handoff, instructions, retry_route, save
+from .handoffs import handoff, instructions, retry_route, save, unresolved
 from .runner import AGENT_ROLES, redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
 
 STAGES = {
-    "execute": "Run the verified checkout code on the selected target. First inspect current state, pending tasks and prior execution reports, including interrupted attempts. Never repeat completed writes. If state or authorization is uncertain, stop and report FAILED. Limit writes to the goal. Record sanitized requests, responses and task results. Start with SUCCEEDED, FAILED or RETRYABLE alone on line 1. Use RETRYABLE only for a transient failure with evidence that no change was applied and no operation is pending. Unknown or partial outcomes are FAILED. Before any retry, reconcile current state and prior attempts. Never repeat a successful operation.",
+    "execute": "Run the verified checkout code on the selected target. First inspect current state, pending tasks and prior execution reports, including interrupted attempts. Never repeat completed writes. If state or authorization is uncertain, stop and report UNKNOWN. Limit writes to the goal. Record sanitized requests, responses and task results. Start with SUCCEEDED, FAILED, UNKNOWN or RETRYABLE alone on line 1. Use RETRYABLE only for a transient failure with evidence that no change was applied and no operation is pending. Use UNKNOWN for uncertain or partial effects. Before any retry, reconcile current state and prior attempts. Never repeat a successful operation.",
     "research": "Identify relevant sources, implementation entry points, and open questions. Cite paths and API versions.",
     "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Put READY or BLOCKED alone on the first line. Explain any blocker.",
     "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
@@ -231,11 +231,11 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if solution_only:
         target = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
         lines.append(f"Solution-only workflow. Read project files in {target}. Do not implement the recommendation or modify project files or external services.")
-        lines.append("For advisory goals, evaluate whether the options or recommendation are supported. Separate research criteria from live assumptions. Do not require a deployment pilot to answer a request for options. Preserve explicit proof requirements. Missing access alone should not block planning.")
+        lines.append("For advisory goals, keep future deployment prerequisites separate from acceptance criteria except when deployment proof is explicitly requested. Use PASS for fully verified design deliverables even if a future pilot is recommended. For advisory goals, evaluate whether the options or recommendation are supported. Separate research criteria from live assumptions. Do not require a deployment pilot to answer a request for options. Preserve explicit proof requirements. Missing access alone should not block planning.")
         if stage == "validate":
             lines.append("Use UNVERIFIED for unavailable evidence and FAIL for contradictory observations. Explain each gap and the check needed to resolve it.")
         if stage == "review":
-            lines.append("Use VALIDATION_INCOMPLETE only for useful advice after all achievable checks are exhausted. Identify the external resource, input or authorization still required and explain why another attempt cannot resolve it. Keep unresolved criteria UNVERIFIED. If you independently complete a pending check, cite the new evidence for that criterion and retain the overall VALIDATION_INCOMPLETE verdict. Explain the outstanding checks. Include supported options, evidence, assumptions, missing checks and next steps. Never claim deployment success. If missing proof prevents answering the actual goal, use BLOCKED. Request research only for a specific obtainable new source. Do not repeat unavailable checks.")
+            lines.append("For VALIDATION_INCOMPLETE write Prerequisite: <missing external input> on line 3 and Retry limitation: <why another attempt cannot resolve it> on line 4, then the recommendation. Use VALIDATION_INCOMPLETE only for useful advice after all achievable checks are exhausted. Identify the external resource, input or authorization still required and explain why another attempt cannot resolve it. Keep unresolved criteria UNVERIFIED. If you independently complete a pending check, cite the new evidence for that criterion and retain the overall VALIDATION_INCOMPLETE verdict. Explain the outstanding checks. Include supported options, evidence, assumptions, missing checks and next steps. Never claim deployment success. If missing proof prevents answering the actual goal, use BLOCKED. Request research only for a specific obtainable new source. Do not repeat unavailable checks.")
             lines.append(f"Read the independent validation report at {evidence / 'validate.md'} and inspect its evidence.")
     if meta.get("check_mode") == "live":
         live_stage = "validate" if solution_only else ("execute" if modern else "build")
@@ -281,7 +281,7 @@ def prompt_for(stage, run, meta, attempt, evidence):
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
     lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with affected optional-field cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
     if stage == "review":
-        lines.append("Use RESEARCH_REQUIRED for unexplained failures or missing diagnostic evidence. Require a reproduction supporting any claimed root cause and evidence that the proposed correction resolves the failing cases.")
+        lines.append("Use RESEARCH_REQUIRED when a specific new source can explain the failure. Require a reproduction supporting any claimed root cause and evidence that the proposed correction resolves the failing cases.")
     if modern:
         lines.extend(instructions(stage, run))
         checkout = Path(meta["source"]) if meta["in_place"] else run / "workspace"
@@ -294,6 +294,8 @@ def prompt_for(stage, run, meta, attempt, evidence):
             if solution_only or meta.get("check_mode") == "live":
                 lines.append("PASS requires a passing validate.json and, for implementation, a successful execute.json. Missing reports after an earlier failure mean PASS is forbidden.")
             lines.append("Additional allowed verdicts are BLOCKED and PLAN_REQUIRED. Reject PASS for missing required live readback or failed execution or validation. Read execute.md and validate.md when present.")
+    if modern and stage in {"validate", "review"} and uncertain_execution(evidence):
+        lines.append("Execution outcome is uncertain. Independently check current state, pending operations and partial effects through read-only observations. Review must return BLOCKED with reconciliation evidence. Never replay the operation.")
     if modern and stage == "review":
         for route in direct_routes(meta, evidence):
             if route == "VALIDATION_REQUIRED":
@@ -429,6 +431,15 @@ def ensure_goal_history(run, meta):
 DIRECT_RETRIES = {"VALIDATION_REQUIRED": "validate", "EXECUTION_REQUIRED": "execute"}
 
 
+def uncertain_execution(evidence):
+    execution = evidence / "execute.json"
+    return execution.is_file() and json.loads(execution.read_text())["outcome"] == "UNKNOWN"
+
+
+def needs_research(feedback):
+    return bool(re.search(r"(?i)https?://|\b(?:new evidence|new sources?|new logs?|research|investigate)\b", feedback))
+
+
 def direct_routes(meta, evidence):
     if meta.get("workflow_version") != 2:
         return ()
@@ -453,7 +464,9 @@ def retry_stage(db, meta, evidence, attempt, route):
     if not meta.get("solution_only"):
         names = ["verified-tree", "patch.diff", "checks.json", "verify.json", "build.md", "build.json"]
         if stage == "validate":
-            names.extend(["execute.json", "execute.md"])
+            names.append("execute.json")
+            if (evidence / "execute.md").exists():
+                names.append("execute.md")
         for name in names:
             shutil.copyfile(evidence / name, following / name)
         shutil.copytree(evidence / "checks", following / "checks", dirs_exist_ok=True)
@@ -509,7 +522,16 @@ def execute(run, *, interactive=False, resume_target=None):
                 with (run / "goal.md").open("a") as notes:
                     notes.write(f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n")
                 previous = run / "attempts" / str(attempt)
-                if detail.partition(" ")[0] in DIRECT_RETRIES:
+                following = previous.parent / str(attempt + 1)
+                following.mkdir(exist_ok=True)
+                save(following, "follow-up", "USER_INPUT", source_attempt=attempt)
+                if modern and uncertain_execution(previous):
+                    retry_stage(db, meta, previous, attempt, "VALIDATION_REQUIRED")
+                elif needs_research(feedback):
+                    archive_research_and_plan(run, attempt)
+                    (run / "solution.md").unlink(missing_ok=True)
+                    checkpoint(db, "research", attempt + 1, "new evidence in user follow-up")
+                elif detail.partition(" ")[0] in DIRECT_RETRIES:
                     retry_stage(db, meta, previous, attempt, detail.split()[0])
                 elif detail == "planner reported a blocker in plan.md":
                     archive_research_and_plan(run, attempt)
@@ -561,7 +583,7 @@ def execute(run, *, interactive=False, resume_target=None):
                     checkpoint(db, "execute" if live and passed else "review", attempt)
                     continue
                 if stage in {"review", "execute", "validate"} and not solution_only and snapshot(workspace, index) != (evidence / "verified-tree").read_text():
-                    if live and ((evidence / "execute.md").exists() or (evidence / "retry.json").exists()):
+                    if live and ((evidence / "execute.json").exists() or (evidence / "execute.md").exists() or (evidence / "retry.json").exists()):
                         raise ValueError("checkout changed after execution. Restore the verified files before resuming")
                     checkpoint(db, "verify", attempt, "patch changed since validation")
                     continue
@@ -574,6 +596,10 @@ def execute(run, *, interactive=False, resume_target=None):
                 if stage in {"validate", "execute"} or (modern and network and stage == "research"):
                     agent_workspace = evidence / ("scratch" if stage == "validate" else stage + "-scratch")
                     agent_workspace.mkdir(exist_ok=True)
+                if stage == "execute":
+                    # Persist a read-only recovery stage before any remote side effect.
+                    save(evidence, "execute", "UNKNOWN")
+                    checkpoint(db, "validate", attempt, "execution requires independent readback")
                 report = agent(
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
                     agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=run.name,
@@ -582,11 +608,11 @@ def execute(run, *, interactive=False, resume_target=None):
                     offline=offline or (modern and not network),
                 )
                 if modern and stage != "review":
-                    outcomes = {"execute": ("SUCCEEDED", "FAILED", "RETRYABLE"), "plan": ("READY", "BLOCKED"),
+                    outcomes = {"execute": ("SUCCEEDED", "FAILED", "UNKNOWN", "RETRYABLE"), "plan": ("READY", "BLOCKED"),
                                 "validate": ("PASS", "FAIL", "UNVERIFIED")}
                     if stage == "execute" and report.splitlines()[0].strip() not in outcomes["execute"]:
                         # Unclear execution results must go to review, never to an automatic replay.
-                        outcome = "FAILED"
+                        outcome = "UNKNOWN"
                     else:
                         outcome = verdict(report, outcomes[stage]) if stage in outcomes else "DONE"
                     handoff(stage, report, run, evidence, outcome)
@@ -598,7 +624,7 @@ def execute(run, *, interactive=False, resume_target=None):
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "execute":
-                    checkpoint(db, "validate" if outcome == "SUCCEEDED" else "collect", attempt)
+                    checkpoint(db, "validate" if outcome in {"SUCCEEDED", "UNKNOWN"} else "collect", attempt)
                 elif stage == "build" and live:
                     checkpoint(db, "verify", attempt)
                 elif stage in {"build", "validate"}:
@@ -623,12 +649,32 @@ def execute(run, *, interactive=False, resume_target=None):
                         allowed.append("VALIDATION_INCOMPLETE")
                     if not failed:
                         allowed.append("PASS")
+                    if live and uncertain_execution(evidence):
+                        allowed = ["BLOCKED"]
                     result = verdict(report, allowed)
                     if modern:
                         data = handoff(stage, report, run, evidence, result)
                         if result not in {"PASS", "BLOCKED", "VALIDATION_INCOMPLETE"}:
-                            result = retry_route(data, evidence, attempt)
-                            save(evidence, "routing", result, failure=data["failure"])
+                            result, reason = retry_route(data, evidence, attempt)
+                        else:
+                            reason = data.get("retry_limitation", "Reviewer issued a terminal verdict.")
+                        action = "\n".join(report.splitlines()[3:]).strip()
+                        if "failure" in data and result == data["outcome"]:
+                            reason = "; ".join(
+                                f"{key}: {data['criteria'][key]['evidence']}" for key in unresolved(data)
+                            ) or reason
+                        if result == "VALIDATION_INCOMPLETE":
+                            action = data["prerequisite"]
+                        elif result == "PASS":
+                            action = "Complete the run."
+                        elif result != data["outcome"]:
+                            action = reason
+                        save(evidence, "routing", result, requested=data["outcome"],
+                             failure=data.get("failure"), unresolved=unresolved(data), reason=reason,
+                             next_action=action or reason)
+                        if result == "BLOCKED" and data["outcome"] != result:
+                            checkpoint(db, "blocked", attempt, reason)
+                            continue
                     if result in DIRECT_RETRIES:
                         if can_revise(meta, attempt):
                             retry_stage(db, meta, evidence, attempt, result)
@@ -636,7 +682,8 @@ def execute(run, *, interactive=False, resume_target=None):
                             checkpoint(db, "blocked", attempt, f"{result} Revision budget exhausted")
                         continue
                     if result == "BLOCKED":
-                        checkpoint(db, "blocked", attempt, "review identified an external prerequisite")
+                        detail = "execution outcome uncertain after readback" if uncertain_execution(evidence) else "review identified an external prerequisite"
+                        checkpoint(db, "blocked", attempt, detail)
                         continue
                     if result in {"PASS", "VALIDATION_INCOMPLETE"}:
                         result_path = evidence / "patch.diff"
@@ -667,8 +714,9 @@ def execute(run, *, interactive=False, resume_target=None):
                 if not interactive or isinstance(error, KeyboardInterrupt):
                     raise
                 print(f"buildctl: {redact(str(error))}\n  {evidence}", file=sys.stderr)
-                if stage == "execute":
-                    print("Check remote state before retrying. A live operation may have already succeeded.")
+                if stage == "execute" and db.execute("SELECT stage FROM state").fetchone()[0] == "validate":
+                    print("Execution interrupted. Continuing with read-only validation.")
+                    continue
                 try:
                     feedback = prompt_multiline(f"Enter retry or instructions to retry {stage} (blank exits): ", empty_exits=True)
                 except (EOFError, KeyboardInterrupt):
