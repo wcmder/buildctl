@@ -132,3 +132,20 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(cli.main(), 1)
             connect.assert_not_called()
         self.assertFalse((self.root / "runs").exists())
+
+    def test_timeout_reports_gateway_phase(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        for method, phase in (("connect", "negotiating TLS"), ("request", "sending"),
+                              ("getresponse", "response headers"), ("read", "response body")):
+            with self.subTest(method=method), patch.object(gateway, "HTTPSConnection") as https, \
+                    patch.object(gateway, "connect", return_value=(url, None, "fixture-secret")):
+                connection = https.return_value
+                response = connection.getresponse.return_value
+                response.status = 200
+                target = response if method == "read" else connection
+                getattr(target, method).side_effect = TimeoutError(60, "Operation timed out")
+                with self.assertRaisesRegex(ValueError, phase) as caught:
+                    gateway.request("office", {}, 30)
+                self.assertNotIn("fixture-secret", str(caught.exception))
+                self.assertIn("Errno 60", str(caught.exception))
+                connection.close.assert_called_once()

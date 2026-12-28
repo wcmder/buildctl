@@ -24,7 +24,10 @@ def profile(name):
     path = GATEWAYS / f"{name}.json"
     if not path.is_file():
         raise ValueError(f"gateway profile not found: {path}")
-    config = json.loads(path.read_text())
+    try:
+        config = json.loads(path.read_text())
+    except TimeoutError as error:
+        raise ValueError(f"timed out reading gateway profile {path}: {error}") from None
     if not isinstance(config, dict) or not isinstance(config.get("base_url"), str):
         raise ValueError("gateway profile requires base_url")
     url = urlsplit(config["base_url"])
@@ -77,13 +80,18 @@ def contains_token(value, token):
 def request(name, payload, timeout):
     url, context, token = connect(name)
     connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
+    phase = "connecting to the gateway or negotiating TLS"
     try:
+        connection.connect()
+        phase = "sending the model request"
         connection.request("POST", url.path.rstrip("/") + "/chat/completions",
                            body=json.dumps(payload).encode(),
                            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        phase = "waiting for response headers"
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"gateway {name} returned HTTP {response.status}")
+        phase = "reading the response body"
         body = response.read(8 * 1024 * 1024 + 1)
         if len(body) > 8 * 1024 * 1024:
             raise ValueError("gateway response too large")
@@ -94,6 +102,9 @@ def request(name, payload, timeout):
         if contains_token(message, token):
             raise ValueError("gateway echoed credentials")
         return message
+    except TimeoutError as error:
+        raise ValueError(f"gateway {name} ({url.hostname}:{url.port or 443}) timed out while {phase} "
+                         f"(socket timeout {timeout:.1f}s): {error}") from None
     except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError):
         raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
     finally:
@@ -131,6 +142,13 @@ def sandbox_command(workspace, *, writable, network):
 
 
 def check_sandbox():
+    try:
+        _probe_sandbox()
+    except TimeoutError as error:
+        raise ValueError(f"gateway sandbox preflight timed out: {error}") from None
+
+
+def _probe_sandbox():
     """Exercise each gateway policy before creating or resuming a run."""
     probe = Path(__file__).with_name("sandbox_probe.py").resolve()
     with TemporaryDirectory(prefix="buildctl-preflight-") as temp, socket.socket() as listener:
