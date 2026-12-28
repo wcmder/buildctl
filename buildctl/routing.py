@@ -5,7 +5,7 @@ import json
 import re
 
 from .evidence import ReviewEvidence, execution, record
-from .handoffs import save, unresolved
+from .handoffs import report_lines, save, unresolved
 from .verification import matches_verification
 
 
@@ -173,7 +173,7 @@ def decide(meta, facts, data, report):
     if exhausted:
         reason = f"Revision budget exhausted before {outcome}."
         outcome = "BLOCKED"
-    action = "\n".join(report.splitlines()[3:]).strip()
+    action = "\n".join(report_lines(report)[3:]).strip()
     if outcome == "BLOCKED" and facts.uncertain:
         reason = "Execution outcome is partial or uncertain after readback."
         action = "Resolve pending operations and provide new evidence for read-only validation."

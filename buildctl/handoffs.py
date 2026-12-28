@@ -10,6 +10,11 @@ AGENT_OUTCOMES = {
 }
 
 
+def report_lines(report):
+    """Split protocol lines without breaking Unicode separators inside JSON strings."""
+    return report.replace("\r\n", "\n").split("\n")
+
+
 def verdict(report, allowed):
     first_line = report.partition("\n")[0].strip()
     if first_line not in allowed:
@@ -37,7 +42,7 @@ def save(directory, stage, outcome, **fields):
 
 
 def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_sha256=None):
-    lines = report.splitlines()
+    lines = report_lines(report)
     fields = {}
     if stage == "validate" and solution_sha256 is not None:
         fields["solution_sha256"] = solution_sha256
@@ -94,7 +99,7 @@ def unresolved(review):
 
 def reconcile_readback(evidence, report, outcome):
     """Keep the original UNKNOWN record. Only explicit readback can resolve it."""
-    lines = report.splitlines()
+    lines = report_lines(report)
     if len(lines) < 3 or not lines[2].startswith("Reconciliation:"):
         return save(evidence, "reconciliation", "UNKNOWN", evidence="No structured readback supplied.")
     item = json.loads(lines[2].partition(":")[2])

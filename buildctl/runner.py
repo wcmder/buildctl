@@ -393,4 +393,7 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
             except (OSError, subprocess.TimeoutExpired) as error:
                 result.update(status="failed", error=redact(str(error)))
         results.append(result)
-    (destination / "index.json").write_text(json.dumps(results, indent=2) + "\n")
+    # Resume uses the published index as the completion marker for collection.
+    temporary = destination / "index.json.tmp"
+    temporary.write_text(json.dumps(results, indent=2) + "\n")
+    temporary.replace(destination / "index.json")

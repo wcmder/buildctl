@@ -69,6 +69,28 @@ class Workflow(unittest.TestCase):
         with patch.object(workflow, "agent", self.fake_agent):
             return workflow.execute(self.run_dir, **kwargs)
 
+    def test_interrupted_evidence_index_is_recollected_on_resume(self):
+        self.args.check_mode = "read-only"
+        with self.args.project.open("a") as manifest:
+            manifest.write('\n[[evidence_sources]]\nname="probe"\nargv=["true"]\n')
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir / "attempts/1/evidence"
+        write = Path.write_text
+
+        def interrupt(path, *args, **kwargs):
+            if path.parent == folder / "before" and path.name.startswith("index.json"):
+                write(path, "[")
+                raise OSError("interrupted index")
+            return write(path, *args, **kwargs)
+
+        with patch.object(Path, "write_text", interrupt), self.assertRaisesRegex(OSError, "interrupted index"):
+            self.execute()
+        self.assertEqual(self.roles, [])
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        results = json.loads((folder / "before/index.json").read_text())
+        self.assertEqual(results[0]["status"], "complete")
+        self.assertTrue(any(folder.glob("history/*/before/probe.log")))
+
     def test_state_file_reopened_after_builder(self):
         cli.initialize(self.args, self.run_dir)
         path = self.run_dir / "state.sqlite"
@@ -570,6 +592,17 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.assertEqual(self.execute("research", "BLOCKED"), 1)
         self.assertEqual(self.execute(), 1)
         self.assertTrue((self.run_dir / "summary.md").exists())
+
+    def test_unicode_separator_in_json_does_not_shift_readback(self):
+        from buildctl.handoffs import handoff, reconcile_readback
+        observation = "first\u2028second"
+        criteria = {"diagram": {"status": "PASS", "evidence": observation}}
+        handoff("plan", 'READY\r\n["diagram"]', self.root, self.root, "READY")
+        report = "PASS\r\n" + json.dumps(criteria, ensure_ascii=False)
+        report += '\r\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"checked"}'
+        result = handoff("validate", report, self.root, self.root, "PASS")
+        self.assertEqual(result["criteria"], criteria)
+        self.assertEqual(reconcile_readback(self.root, report, "PASS")["outcome"], "COMPLETED")
 
     def test_reviewer_completes_pending_diagram_check(self):
         from buildctl.handoffs import handoff

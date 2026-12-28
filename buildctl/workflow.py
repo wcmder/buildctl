@@ -9,7 +9,7 @@ import subprocess
 
 from . import attempts, gateway, routing
 from .evidence import ReviewEvidence, execution, record, requires_readback
-from .handoffs import agent_outcome, handoff, reconcile_readback, save, verdict
+from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
 from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, git, redact, snapshot, stage_label, verify
 from .storage import check_state_writable, database, read_state
@@ -168,7 +168,7 @@ def review_decision(meta, run, evidence, report):
         return None
     requested = verdict(report, routing.allowed_verdicts(meta, facts))
     if meta["solution_only"] and requested in {"PASS", "VALIDATION_INCOMPLETE"} and not any(
-            line.strip() for line in report.splitlines()[2:]):
+            line.strip() for line in report_lines(report)[2:]):
         raise ValueError("passing solution review must include the final recommendation")
     data = handoff("review", report, run, evidence, requested, validation=facts.validation)
     return routing.decide(meta, facts, data, report)
@@ -355,7 +355,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                         result_path = evidence / "patch.diff"
                         if solution_only:
                             result_path = run / "solution.md"
-                            recommendation = "\n".join(report.splitlines()[2:]).strip()
+                            recommendation = "\n".join(report_lines(report)[2:]).strip()
                             if result == "VALIDATION_INCOMPLETE":
                                 recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
                             publish_markdown(result_path, recommendation + "\n")
