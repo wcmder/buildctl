@@ -354,3 +354,17 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         report = 'VALIDATION_INCOMPLETE\n{"design":{"status":"UNVERIFIED","evidence":"no lab"}}\nPrerequisite: lab'
         with self.assertRaisesRegex(ValueError, "Retry limitation"):
             handoff("review", report, self.root, self.root, "VALIDATION_INCOMPLETE")
+
+    def test_resume_inherits_and_overrides_run_flags(self):
+        self.args.interactive = False
+        self.args.debug = True
+        run = self.root / "runs/0123456789ab"
+        cli.initialize(self.args, run)
+        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.name]
+        for flags, interactive, debug in [([], False, True), (["--interactive", "--no-debug"], True, False)]:
+            with patch.object(sys, "argv", argv + flags), patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(sys.stdout, "isatty", return_value=True), patch.object(cli, "execute") as execute, \
+                    patch.object(cli.gateway, "configure_debug") as configure:
+                cli.main()
+                execute.assert_called_once_with(run, resume_target=None, interactive=interactive)
+                configure.assert_called_with(debug)

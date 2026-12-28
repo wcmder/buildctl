@@ -184,6 +184,7 @@ def initialize(args, run):
     display_goal = " ".join(args.goal.split())
     (run / "goal.md").write_text(args.goal.rstrip("\n") + "\n")
     metadata = {
+        "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
         "name": getattr(args, "name", None), "run_id": run.name,
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model or getattr(args, "gateway_default", None) or DEFAULT_MODEL, "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
@@ -909,7 +910,7 @@ def main():
             interaction = subcommand.add_mutually_exclusive_group()
             interaction.add_argument("--interactive", action="store_true")
             interaction.add_argument("--non-interactive", dest="interactive", action="store_false")
-            subcommand.set_defaults(interactive=sys.stdin.isatty() and sys.stdout.isatty())
+            subcommand.set_defaults(interactive=None)
             subcommand.add_argument("--target", help="supply a missing target for an older live run")
     gateway_parser = commands.add_parser("gateway", help="inspect a private LLM gateway")
     gateway_commands = gateway_parser.add_subparsers(dest="gateway_command", required=True)
@@ -922,6 +923,9 @@ def main():
     test_parser.add_argument("--timeout", type=int, default=60, help="socket timeout per probe in seconds")
     for subparser in (start, commands.choices["resume"], models_parser, test_parser):
         subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
+    resume = commands.choices["resume"]
+    resume.add_argument("--no-debug", dest="debug", action="store_false", help="disable saved gateway diagnostics")
+    resume.set_defaults(debug=None)
     args = parser.parse_args()
     gateway.configure_debug(getattr(args, "debug", False))
     if args.command == "gateway":
@@ -1056,7 +1060,13 @@ def main():
         if not (run / "state.sqlite").is_file():
             raise ValueError(f"run {run_id} has no workflow state")
         if args.command == "resume":
-            if json.loads((run / "run.json").read_text()).get("backend_gw"):
+            saved = json.loads((run / "run.json").read_text())
+            if args.interactive is None:
+                args.interactive = saved.get("interactive", True) and sys.stdin.isatty() and sys.stdout.isatty()
+            if args.debug is None:
+                gateway.configure_debug(saved.get("debug", False))
+            if saved.get("backend_gw"):
+                gateway.logger.debug("Resuming %s interactive=%s", run_id, args.interactive)
                 gateway.check_sandbox()
             return execute(run, resume_target=args.target, interactive=args.interactive)
         with closing(sqlite3.connect(run / "state.sqlite")) as db:
