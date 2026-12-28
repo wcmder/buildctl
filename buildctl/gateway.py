@@ -128,14 +128,23 @@ def unauthorized_message(response, token):
 
 
 def _request_json(name, method, endpoint, timeout, payload=None):
+    deadline = monotonic() + timeout
     url, context, token, limits = connect(name)
     ledger = GATEWAYS / f"{name}.usage.sqlite"
-    deadline = monotonic() + timeout
     request_id = rate_limit.reserve(ledger, limits, limits.estimate(payload), deadline)
     timeout = deadline - monotonic()
     if timeout <= 0:
         raise ValueError("Gateway request timed out waiting for rate limit capacity")
     connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
+
+    def refresh_timeout():
+        nonlocal timeout
+        timeout = max(0, deadline - monotonic())
+        if not timeout:
+            raise TimeoutError("request budget exhausted")
+        if connection.sock is not None:
+            connection.sock.settimeout(timeout)
+
     started = monotonic()
     phase = "connecting to the gateway or negotiating TLS"
     try:
@@ -149,23 +158,27 @@ def _request_json(name, method, endpoint, timeout, payload=None):
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
             logger.debug("POST %s request_bytes=%d", endpoint, len(body))
+        refresh_timeout()
         connection.request(method, url.path.rstrip("/") + endpoint, body=body, headers=headers)
         phase = "waiting for response headers"
         logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
+        refresh_timeout()
         response = connection.getresponse()
         logger.debug("HTTP %s elapsed=%.3fs", response.status, monotonic() - started)
         if response.status == 401:
             target = f"model {payload['model']}" if payload and "model" in payload else endpoint
             connect.cache_clear()
-            if connection.sock is not None:
-                connection.sock.settimeout(min(3, timeout))
-            detail = unauthorized_message(response, token)
+            remaining = deadline - monotonic()
+            if connection.sock is not None and remaining > 0:
+                connection.sock.settimeout(min(3, remaining))
+            detail = unauthorized_message(response, token) if remaining > 0 else ""
             reason = f"gateway {name} returned HTTP 401 for {target}"
             raise ValueError(f"{reason}: {detail}" if detail else reason)
         if response.status != 200:
             raise ValueError(f"gateway {name} returned HTTP {response.status}")
         phase = "reading the response body"
         logger.debug("%s", phase)
+        refresh_timeout()
         body = response.read(8 * 1024 * 1024 + 1)
         if len(body) > 8 * 1024 * 1024:
             raise ValueError("gateway response too large")

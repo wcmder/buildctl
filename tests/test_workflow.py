@@ -401,6 +401,11 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 execute.assert_called_once_with(run, resume_target=None, interactive=interactive, resume_timeout=None)
                 configure.assert_called_with(debug)
 
+    def test_invalid_timeout_minutes(self):
+        for value in ("0", "-1", "nan", "inf", "1e20"):
+            with self.subTest(value=value), self.assertRaises(cli.argparse.ArgumentTypeError):
+                cli.timeout_minutes(value)
+
     def test_run_timeout_minutes(self):
         for flags, seconds in [([], 1800), (["--timeout", "60"], 3600)]:
             argv = ["buildctl", "run", "--solution-only", "--read-only-check",

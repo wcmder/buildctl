@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from threading import TIMEOUT_MAX
 import tomllib
 from uuid import uuid4
 
@@ -933,6 +934,8 @@ def timeout_minutes(value):
     seconds = float(value) * 60
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("timeout must be a positive number of minutes")
+    if seconds > TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError("timeout exceeds the platform limit")
     return seconds
 
 

@@ -164,7 +164,7 @@ buildctl resume RUN_ID --debug 2>gateway-debug.log
 
 **Migration:** Divide previous CLI timeout values by 60. Saved runs keep their original durations.
 
-To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The socket timeout shows the remaining budget when a request starts. Builder restarts from its saved stage with existing files and a fresh conversation.
+To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The gateway recalculates the remaining time before sending the request, waiting for headers and reading the response body. Socket timeouts limit inactivity, so a response arriving in chunks can still exceed the budget. Builder restarts from its saved stage with existing files and a fresh conversation.
 
 For a timeout, check the last phase logged. Connection and TLS setup happen before sending the request. A delay waiting for response headers occurs after the request was sent. Diagnostics include the hostname, port, sandbox checks, Keychain lookup status, stage, model, HTTP status and timings. They omit tokens, prompts and response bodies.
 

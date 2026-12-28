@@ -134,6 +134,27 @@ class GatewayTest(unittest.TestCase):
             connect.assert_not_called()
         self.assertFalse((self.root / "runs").exists())
 
+    def test_http_phases_share_one_timeout(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "monotonic", return_value=0) as clock, \
+                patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            connection.connect.side_effect = lambda: setattr(clock, "return_value", 5)
+            connection.request.side_effect = lambda *a, **kw: setattr(clock, "return_value", 12)
+            response = unittest.mock.Mock(status=200)
+
+            def receive_headers():
+                clock.return_value = 30
+                return response
+
+            connection.getresponse.side_effect = receive_headers
+            with self.assertRaisesRegex(ValueError, "response body.*budget exhausted"):
+                gateway.request("office", {}, 30)
+            self.assertEqual([c.args[0] for c in connection.sock.settimeout.call_args_list], [25, 18])
+            response.read.assert_not_called()
+            connection.close.assert_called_once()
+
     def test_timeout_reports_gateway_phase(self):
         url = gateway.urlsplit("https://example.invalid/v1")
         for method, phase in (("connect", "negotiating TLS"), ("request", "sending"),
