@@ -917,8 +917,9 @@ def prompt_multiline(label, *, empty_exits=False):
 
 def prompt_check_mode(*, standalone):
     default = "2" if standalone else "1"
+    scope = "web only" if standalone else "web + target"
     while True:
-        choice = input(f"Check mode [1=offline, 2=live (web + target)] ({default}): ").strip() or default
+        choice = input(f"Check mode [1=offline, 2=live ({scope})] ({default}): ").strip() or default
         if choice in {"1", "2"}:
             return "read-only" if choice == "1" else "live"
         print("Enter 1 or 2.", file=sys.stderr)
@@ -1088,16 +1089,11 @@ def main():
             if args.interactive and not args.research_only and args.check_mode is None:
                 try:
                     args.check_mode = prompt_check_mode(standalone=True)
-                    if args.check_mode == "live" and not args.skill:
-                        workspace = input("Git workspace for target checks (Enter for web only): ").strip()
-                        if workspace:
-                            args.workspace = str(Path(workspace).expanduser())
                 except (EOFError, KeyboardInterrupt):
                     print("buildctl: cancelled before creating a run", file=sys.stderr)
                     return 130
-            if args.workspace is None:
-                args.check_mode = args.check_mode or "live"
-                args.in_place = False
+            args.check_mode = args.check_mode or "live"
+            args.in_place = False
         elif args.skill:
             start.error("--skill is for standalone research. Configure workspace skills in the manifest")
         if args.in_place is None:

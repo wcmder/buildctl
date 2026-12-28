@@ -32,7 +32,7 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 Run `buildctl run --solution-only` to choose a check mode.
 
 1. **Offline** uses local files, staged references and simulated checks.
-2. **Live** enables public web research for Researcher and Validator. Supply a Git workspace to include read-only target checks, or press Enter at the workspace prompt for web research alone.
+2. **Live** enables public web research for Researcher and Validator. Without `--workspace`, Live uses the web only and skips workspace and target prompts.
 
 Standalone runs default to Live. Workspace runs default to Offline and ask for a target in Live mode. Use `--read-only-check` or `--live-check` to skip mode selection. For an explicit live target, supply `--workspace PATH --live-check --target NAME`. The `--research-only` shortcut runs standalone Live web research.
 

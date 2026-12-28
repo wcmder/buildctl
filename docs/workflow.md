@@ -23,7 +23,7 @@ buildctl run --research-only --name aws-vpngw
 
 **Research → Plan → Build → Validate → Review**
 
-Interactive `--solution-only` offers Offline and Live. Live enables web research. At the optional workspace prompt, press Enter for standalone research or supply a checkout to include target checks. `--research-only` accepts neither a workspace nor check flags. Both start in an empty directory. A named manifest can supply constraints, models, references and a skill. Checkout checks, collectors and private target access are skipped.
+Interactive `--solution-only` offers Offline and Live. Live enables web research. Without `--workspace`, the CLI skips checkout and target prompts. Supply `--workspace PATH` on the command line to include target checks. `--research-only` accepts neither a workspace nor check flags. Both start in an empty directory. A named manifest can supply constraints, models, references and a skill. Checkout checks, collectors and private target access are skipped.
 
 Researcher and Validator can search the public web. A [private gateway](../README.md#public-web-tools) exposes `web_search` and `fetch_url` separately from the offline shell. Planner turns the goal into criteria. Builder drafts the recommendation and creates the requested files offline. Validator independently checks the draft against original sources, cites the applicable versions and sections, and records conflicting or missing evidence. Reviewer checks the quality of that independent verification. Reviewer writes the recommendation that the runner publishes as `solution.md`.
 
