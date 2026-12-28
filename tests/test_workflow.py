@@ -354,6 +354,199 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertTrue(history.startswith(self.args.goal))
         self.assertIn("More detail\nSecond line", history)
 
+    def live_run(self, limit=5):
+        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.args.max_revisions = limit
+        cli.initialize(self.args, self.run_dir)
+
+    def test_interrupted_publication_does_not_leave_a_blocked_solution(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        checkpoint = cli.checkpoint
+
+        def interrupt(path, stage, *args):
+            if stage == "complete":
+                raise KeyboardInterrupt
+            checkpoint(path, stage, *args)
+
+        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "draft", "PASS", "PASS\nOld result")
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/solution.md")))
+
+    def test_repeated_review_discards_uncommitted_validation_route(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        checkpoint = cli.checkpoint
+
+        def interrupt(path, stage, attempt, *args):
+            if attempt == 2:
+                raise KeyboardInterrupt
+            checkpoint(path, stage, attempt, *args)
+
+        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED")
+        second = self.run_dir / "attempts/2"
+        self.assertEqual(cli.solution_build_dir(second).name, "1")
+        self.assertEqual(self.execute("CHANGES_REQUESTED", "new draft", "PASS", "PASS\nDone"), 0)
+        self.assertEqual(cli.solution_build_dir(second), second)
+        self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/2/retry.json")))
+        self.assertEqual(cli.routing.counters(second)["targeted_retries"], 0)
+
+    def test_saved_executor_failure_resumes_at_collection(self):
+        self.live_run()
+        checkpoint = cli.checkpoint
+
+        def interrupt(path, stage, *args):
+            if stage == "collect":
+                raise KeyboardInterrupt
+            checkpoint(path, stage, *args)
+
+        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "RETRYABLE")
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[0], "validate")
+        with patch.object(cli, "collect_evidence", wraps=cli.collect_evidence) as collect:
+            self.assertEqual(self.execute("BLOCKED"), 1)
+            self.assertEqual(collect.call_args.kwargs["phase"], "after")
+        self.assertEqual(self.roles, ["research", "plan", "build", "execute", "review"])
+
+    def test_validator_429_resumes_same_attempt_without_replaying_executor(self):
+        self.live_run()
+        original = self.fake_agent
+
+        def limited(*args, **kwargs):
+            if args[2] == "validate":
+                raise cli.gateway.CompletionError("HTTP 429")
+            return original(*args, **kwargs)
+
+        with patch.object(self, "fake_agent", limited), self.assertRaisesRegex(ValueError, "429"):
+            self.execute("sources", "READY", "built", "SUCCEEDED")
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("validate", 1))
+        self.assertEqual(self.execute("PASS", "PASS"), 0)
+        self.assertEqual(self.roles, ["research", "plan", "build", "execute", "validate", "review"])
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+
+    def test_readback_escalation_retains_successful_execution(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "UNVERIFIED",
+                                      "VALIDATION_REQUIRED", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                      "new sources", "READY", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles[-4:], ["research", "plan", "validate", "review"])
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(self.roles.count("build"), 1)
+        third = self.run_dir / "attempts/3"
+        self.assertEqual(cli.routing.execution(third), "SUCCEEDED")
+        route = cli.routing.record(third, "routing")
+        self.assertEqual(route["research_escalations"], 1)
+        self.assertEqual(route["automatic_revisions"], 2)
+
+    def test_unchanged_rebuild_reuses_execution_but_validates_again(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "FAIL",
+                                      "CHANGES_REQUESTED", "same checkout", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(self.roles.count("validate"), 2)
+        self.assertEqual(cli.routing.record(self.run_dir / "attempts/2", "reuse")["source_attempt"], 1)
+
+    def test_changed_build_gets_fresh_execution(self):
+        self.live_run()
+        original = self.fake_agent
+        def update(*args, **kwargs):
+            if args[2] == "build" and kwargs["attempt"] == 2:
+                (self.source / "code").write_text("new implementation")
+            return original(*args, **kwargs)
+        with patch.object(self, "fake_agent", update):
+            self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "FAIL",
+                                          "CHANGES_REQUESTED", "updated", "SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 2)
+
+    def test_unknown_requires_structured_readback(self):
+        self.live_run()
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("sources", "READY", "built", "UNKNOWN", "PASS", "PASS")
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        readback = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"fresh target state"}'
+        with patch.object(cli, "prompt_multiline", side_effect=["retry execution", ""]):
+            self.assertEqual(self.execute(readback, "PASS", interactive=True), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+        evidence = self.run_dir / "attempts/2"
+        self.assertEqual(cli.routing.record(evidence, "execute")["outcome"], "UNKNOWN")
+        self.assertEqual(cli.routing.execution(evidence), "COMPLETED")
+
+    def test_resumed_validation_replaces_stale_no_effect_readback(self):
+        self.live_run()
+        checkpoint = cli.checkpoint
+
+        def interrupt(path, stage, *args):
+            if stage == "collect":
+                raise KeyboardInterrupt
+            checkpoint(path, stage, *args)
+
+        first = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"empty queue"}'
+        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "UNKNOWN", first)
+        evidence = self.run_dir / "attempts/1"
+        self.assertEqual(cli.routing.execution(evidence), "NO_EFFECT")
+        fresh = 'FAIL\nReconciliation: {"status":"PARTIAL","pending":true,"evidence":"operation in progress"}'
+        with self.assertRaisesRegex(ValueError, "agent report must begin with BLOCKED"):
+            self.execute(fresh, "EXECUTION_REQUIRED")
+        self.assertEqual(cli.routing.execution(evidence), "PARTIAL")
+        archived, = (evidence / "history").glob("*/reconciliation.json")
+        self.assertEqual(json.loads(archived.read_text())["outcome"], "NO_EFFECT")
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_reconciliation_requires_no_pending_tasks(self):
+        self.live_run()
+        pending = 'PASS\nReconciliation: {"status":"COMPLETED","pending":true,"evidence":"target status"}'
+        with self.assertRaisesRegex(ValueError, "pending"):
+            self.execute("sources", "READY", "built", "UNKNOWN", pending)
+        partial = 'FAIL\nReconciliation: {"status":"PARTIAL","pending":false,"evidence":"one step missing"}'
+        self.assertEqual(self.execute(partial, "BLOCKED"), 1)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(cli.routing.execution(self.run_dir / "attempts/1"), "PARTIAL")
+
+    def test_confirmed_no_effect_needs_reviewer_retry(self):
+        self.live_run()
+        none = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"no task or change"}'
+        self.assertEqual(self.execute("sources", "READY", "built", "UNKNOWN", none,
+                                      "EXECUTION_REQUIRED", "SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles[-5:], ["validate", "review", "execute", "validate", "review"])
+
+    def test_changed_follow_up_cannot_dispatch_executor(self):
+        self.live_run(limit=0)
+        self.assertEqual(self.execute("sources", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED"), 1)
+        first = self.run_dir / "attempts/1"
+        self.assertEqual(cli.routing.follow_up(vars(self.args), first, "retry execution"), "execute")
+        self.assertEqual(cli.routing.follow_up(vars(self.args), first, "retry"), "plan")
+        with patch.object(cli, "prompt_multiline", side_effect=["Change the deployment plan before proceeding", ""]):
+            self.assertEqual(self.execute("BLOCKED", interactive=True), 1)
+        self.assertEqual(self.roles[-1], "plan")
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_follow_up_budget_counts_only_automatic_revisions(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "prompt_multiline", side_effect=["Add a diagram", ""]):
+            self.assertEqual(self.execute("sources", "READY", "draft", "PASS", "PASS\nDesign",
+                                          "READY", "draft", "FAIL", "CHANGES_REQUESTED",
+                                          "fixed", "PASS", "PASS\nUpdated", interactive=True), 0)
+        route = cli.routing.record(self.run_dir / "attempts/3", "routing")
+        self.assertEqual((route["attempt"], route["manual_followups"], route["automatic_revisions"]), (3, 1, 1))
+
+    def test_alternating_routes_stop_without_progress(self):
+        self.args.solution_only = True
+        self.args.max_revisions = None
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "FAIL", "CHANGES_REQUESTED",
+                                      "draft", "FAIL", "PLAN_REQUIRED", "READY", "draft",
+                                      "FAIL", "CHANGES_REQUESTED"), 1)
+        route = cli.routing.record(self.run_dir / "attempts/3", "routing")
+        self.assertEqual(route["requested"], "CHANGES_REQUESTED")
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertFalse(route["budget_exhausted"])
+
     def test_direct_readback_retry(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
         cli.initialize(self.args, self.run_dir)
@@ -393,6 +586,11 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         self.assertFalse((self.run_dir / "attempts/2").exists())
+        decision = cli.routing.record(self.run_dir / "attempts/1", "routing")
+        self.assertEqual(decision["requested"], "VALIDATION_REQUIRED")
+        self.assertEqual(decision["outcome"], "BLOCKED")
+        self.assertEqual(decision["next_stage"], "blocked")
+        self.assertTrue(decision["budget_exhausted"])
 
     def test_interrupted_execution_resumes_with_readback(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))

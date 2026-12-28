@@ -303,6 +303,41 @@ class GatewayTest(unittest.TestCase):
                 self.assertIn("Could not save", errors.getvalue())
                 self.assertFalse((self.root / "research.log").exists())
 
+    def test_validator_429_reports_sanitized_details_without_retry(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())) as connect, \
+                patch.object(gateway, "sandbox_command", return_value=[]), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.status = 429
+            response.getheader.return_value = "12"
+            response.read.return_value = b'{"error":{"code":"concurrency_limit","message":"Busy fixture-token"}}'
+            with self.assertRaisesRegex(gateway.CompletionError, "HTTP 429.*private.*concurrency_limit.*Retry after 12 seconds") as error:
+                runner.agent(self.root, self.root, "validate", "goal", "private", 10,
+                             attempt=1, standalone=True, backend_gw="office")
+            connection.request.assert_called_once()
+            connect.cache_clear.assert_not_called()
+        log = (self.root / "validate.log").read_text()
+        self.assertIn("concurrency_limit", log)
+        self.assertNotIn("fixture-token", str(error.exception) + log)
+        self.assertFalse((self.root / "validate.md").exists())
+
+    def test_429_missing_details_and_retry_date(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 429
+            response.read.return_value = b"<html>proxy page</html>"
+            response.getheader.return_value = "Wed, 21 Oct 2026 07:28:00 GMT"
+            with self.assertRaisesRegex(ValueError, "HTTP 429.*did not specify.*Retry at 2026-10-21T07:28:00"):
+                gateway.request("office", {}, 10)
+            response.getheader.return_value = "invalid"
+            response.read.side_effect = TimeoutError()
+            with self.assertRaisesRegex(ValueError, "HTTP 429.*did not specify"):
+                gateway.request("office", {}, 10)
+
     def test_unauthorized_detached_socket_limits_error_read(self):
         url = gateway.urlsplit("https://example.invalid/v1")
         client, peer = socket.socketpair()
@@ -335,14 +370,14 @@ class GatewayTest(unittest.TestCase):
     def test_unauthorized_message_filters_credentials(self):
         response = unittest.mock.Mock()
         response.read.return_value = b'{"error":"unauthorized","error_description":"Locked fixture-token Bearer other-secret"}'
-        detail = gateway.unauthorized_message(response, "fixture-token")
+        detail = gateway.gateway_error_message(response, "fixture-token")
         self.assertIn("Locked", detail)
         self.assertNotIn("fixture-token", detail)
         self.assertNotIn("other-secret", detail)
         response.read.return_value = b"Account locked"
-        self.assertEqual(gateway.unauthorized_message(response, "fixture-token"), "Account locked")
+        self.assertEqual(gateway.gateway_error_message(response, "fixture-token"), "Account locked")
         response.read.side_effect = TimeoutError()
-        self.assertEqual(gateway.unauthorized_message(response, "fixture-token"), "")
+        self.assertEqual(gateway.gateway_error_message(response, "fixture-token"), "")
 
     def test_incomplete_completion_diagnostics(self):
         for reason, message, expected in [

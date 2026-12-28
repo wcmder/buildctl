@@ -23,11 +23,12 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 | Path | Responsibility |
 | --- | --- |
-| `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions, revision routing, and result locations. |
+| `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions and result locations. |
 | `buildctl/storage.py` | Short-lived SQLite connections, workflow state reads, write checks and database diagnostics. |
 | `buildctl/terminal.py` | Escape untrusted display text and keep terminal formatting separate from raw patch exports. |
 | `buildctl/verification.py` | Fingerprint checkout files, including ignored content and internal symlink targets, alongside the Git tree. |
-| `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and repeated failure routing. |
+| `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and reconciliation evidence. |
+| `buildctl/routing.py` | Allowed verdicts, follow-up classification, execution reuse, retry accounting, loop detection and effective routing records. |
 | `buildctl/runner.py` | Agent execution, Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
 | `buildctl/gateway.py` | Private model requests, Keychain lookup, sandbox policy and tool dispatch. |
 | `buildctl/sandbox_probe.py` | Preflight checks of filesystem and loopback restrictions. |
@@ -66,11 +67,11 @@ Reviewer should request another attempt when a specific check can still resolve 
 | Verdict | Condition | Next stage |
 | --- | --- | --- |
 | `VALIDATION_REQUIRED` | A solution needs another check, or successful live execution needs independent readback | Validator, then Review |
-| `EXECUTION_REQUIRED` | Live checks passed locally and Executor reported `RETRYABLE` for a transient failure with no change applied and no pending operation | Executor, then Validator on success |
+| `EXECUTION_REQUIRED` | Live checks passed locally and Executor reported `RETRYABLE` or Validator independently established `NO_EFFECT` with nothing pending | Executor, then Validator on success |
 | `RESEARCH_REQUIRED` | The cause is unknown or the same targeted retry leaves the same criteria unresolved | Researcher, then Planner |
 | `BLOCKED` | A required prerequisite is unavailable | Await user input |
 
-If the same targeted request and unresolved criteria persist after research and replanning, stop for new input. Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
+If the same targeted request and unresolved criteria persist without progress after research and replanning, stop for new input. Reuse verified successful execution for unchanged implementations and obtain fresh validation. Resolve uncertain operations only through explicit independent readback recorded separately from the original execution. Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
 
 For advisory recommendations, exhaust actionable checks first. Explain which external input, permission or resource prevents further progress and why another attempt would not help. For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
 
@@ -86,7 +87,7 @@ Terminal output shows run artifacts from `runs/<run-id>/` relative to the state 
 
 Every agent stage starts a fresh Codex session or private gateway conversation. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
 
-Revision limits apply to automatic attempts. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
+Revision limits apply to automatic attempts. Manual follow-ups neither consume nor reset the revision budget. Record effective blockers separately from the requested verdict. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
 
 ## Project integration rules
 

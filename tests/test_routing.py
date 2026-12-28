@@ -1,0 +1,101 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from buildctl import routing
+from buildctl.handoffs import save
+
+
+class Routing(unittest.TestCase):
+    def setUp(self):
+        self.run = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.first = self.run / "attempts/1"
+        self.first.mkdir(parents=True)
+        self.second = self.run / "attempts/2"
+        self.second.mkdir()
+        self.live = dict(solution_only=False, check_mode="live", max_revisions=None)
+
+    def test_replanning_requires_unchanged_checkout_and_criteria(self):
+        save(self.first, "execute", "SUCCEEDED")
+        save(self.first, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED")
+        save(self.first, "plan", "READY", criteria=["original"])
+        save(self.run, "plan", "READY", criteria=["new"])
+        with patch.object(routing, "matches_verification", return_value=True) as matches:
+            self.assertEqual(routing.after_plan(self.live, self.second, self.run, str), "build")
+            matches.return_value = False
+            with self.assertRaisesRegex(ValueError, "Restore"):
+                routing.after_plan(self.live, self.second, self.run, str)
+
+    def test_follow_up_intents(self):
+        solution = dict(self.live, solution_only=True)
+        save(self.first, "build", "DONE")
+        save(self.first, "validate", "PASS")
+        for text, stage in [("new logs", "research"), ("See https://example.org", "research"),
+                            ("Change the architecture", "plan"), ("Please fix diagram labels", "build"),
+                            ("Validate the connectors", "validate"), ("retry execution", "plan"),
+                            ("please continue", "plan")]:
+            with self.subTest(text=text):
+                self.assertEqual(routing.follow_up(solution, self.first, text), stage)
+        save(self.first, "execute", "UNKNOWN")
+        for text in ("new evidence", "change the plan", "retry execution"):
+            self.assertEqual(routing.follow_up(self.live, self.first, text), "validate")
+
+    def test_changes_in_evidence_and_checkout_affect_loop_guard(self):
+        data = dict(outcome="CHANGES_REQUESTED", failure="implementation",
+                    criteria={"a": {"status": "FAIL", "evidence": "observed"}})
+        for n in range(1, 5):
+            folder = self.run / "attempts" / str(n)
+            folder.mkdir(exist_ok=True)
+            save(folder, "verify", "PASS", checkout_sha256=str(n))
+            result = routing.decide(self.live, folder, data, "")
+            self.assertEqual(result["outcome"], "CHANGES_REQUESTED")
+
+    def test_rewording_alone_does_not_allow_unbounded_retries(self):
+        for n in range(1, 5):
+            folder = self.run / "attempts" / str(n)
+            folder.mkdir(exist_ok=True)
+            data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
+                        criteria={"a": {"status": "UNVERIFIED", "evidence": f"check {n}"}})
+            result = routing.decide(self.live, folder, data, "")
+            self.assertEqual(result["outcome"], "BLOCKED" if n == 4 else "VALIDATION_REQUIRED")
+
+    def test_exhausted_research_escalation_cannot_shortcut_to_execution(self):
+        (self.first / "checks.json").write_text('[{"exit_code":0}]')
+        save(self.first, "execute", "RETRYABLE")
+        save(self.first, "routing", "BLOCKED", requested="EXECUTION_REQUIRED",
+             proposed="RESEARCH_REQUIRED", budget_exhausted=True)
+        self.assertEqual(routing.follow_up(self.live, self.first, "retry execution"), "plan")
+
+    def test_bare_retry_respects_escalation_and_loop_block(self):
+        solution = dict(self.live, solution_only=True)
+        save(self.first, "validate", "UNVERIFIED")
+        for proposed, exhausted, expected in [("RESEARCH_REQUIRED", True, "research"),
+                                              ("VALIDATION_REQUIRED", True, "validate"),
+                                              ("BLOCKED", False, "plan")]:
+            save(self.first, "routing", "BLOCKED", requested="VALIDATION_REQUIRED",
+                 proposed=proposed, budget_exhausted=exhausted)
+            self.assertEqual(routing.follow_up(solution, self.first, "retry"), expected)
+
+    def test_negated_follow_up_does_not_request_research(self):
+        for text in ("Do not research, change the plan", "Don’t investigate this",
+                     "Skip research", "No new evidence, revise the design"):
+            with self.subTest(text=text):
+                self.assertEqual(routing.follow_up(self.live, self.first, text), "plan")
+
+    def test_repair_after_validation_retry_recognizes_original_draft(self):
+        save(self.second, "retry", "VALIDATION_REQUIRED", build_attempt=1)
+        solution = dict(self.live, solution_only=True)
+        self.assertEqual(routing.follow_up(solution, self.second, "Repair the diagram"), "build")
+
+    def test_all_exhausted_routes_record_effective_block(self):
+        for requested in routing.REVISIONS:
+            with self.subTest(requested=requested):
+                data = dict(outcome=requested, failure="implementation",
+                            criteria={"a": {"status": "FAIL", "evidence": "observed"}})
+                result = routing.decide(dict(self.live, max_revisions=0), self.first, data, "")
+                self.assertEqual(result["requested"], requested)
+                self.assertEqual(result["outcome"], "BLOCKED")
+                self.assertTrue(result["budget_exhausted"])
+                self.assertEqual(result["next_stage"], "blocked")
+                self.assertEqual(result["next_action"], "Await user input.")

@@ -186,6 +186,8 @@ Recovery messages and retry prompts appear in red on terminals. Set `NO_COLOR=1`
 
 If the gateway returns `finish_reason=length`, Builder discards the truncated response and asks for smaller tool calls and a shorter report. It allows two recovery requests per Builder session within the same timeout and rate limits. Completed tool results stay in the conversation. Truncated commands never run. If the limit persists, check the model’s output and context limits before using `buildctl resume RUN_ID --debug`. Increasing the timeout does not increase the token limit.
 
+On HTTP 429 (Too Many Requests), buildctl shows the model or endpoint, the sanitized gateway error and the `Retry-After` delay or date when supplied. The agent log records the failed round. A 429 alone does not identify whether requests, tokens, concurrency or another quota caused the rejection. The stage stops without an automatic retry. Wait for capacity, then run `buildctl resume RUN_ID --debug`.
+
 On HTTP 401, buildctl displays the sanitized gateway error message when available, clears the cached credential and stops without retrying. After resolving the authentication issue, use `buildctl resume RUN_ID --debug` to resume the saved run with the current Keychain token.
 
 Add `--debug` to a run or resume command to show timestamped diagnostics on stderr. To save them alongside other errors, redirect stderr to a file.
@@ -325,7 +327,7 @@ buildctl run --workspace ../sdn/versa
 
 Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For an offline check, you can enter an optional target such as `test` or `dev` to identify the local configuration the agents should consult. In an isolated checkout, that configuration needs to be present at the selected commit or available as a staged reference. For live verification, describe the operation in the goal and enter the required target when prompted. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. For a noninteractive live check, pass `--target test` or another configured identifier and describe the operation in the goal.
 
-When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The [follow-up rules](docs/workflow.md#follow-ups-and-resume) determine which stage runs next. Follow-up attempts are available even after the automatic revision budget is exhausted. Press Enter on a blank follow-up to exit.
+When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The [follow-up rules](docs/workflow.md#follow-ups-and-resume) determine which stage runs next. Manual follow-ups neither consume nor reset the automatic revision budget. New evidence goes to Researcher, scope changes and ambiguous requests go to Planner, and specific repairs or checks can go directly to Builder or Validator. Only an explicit `retry execution` can resume a budget-blocked execution retry with evidence of no effect and no pending operation. Press Enter on a blank follow-up to exit.
 
 ## Run files and attempt evidence
 
@@ -355,7 +357,9 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | --- | --- |
 | `execute.md`, `execute.log` | Live operation and transcript. |
 | `<stage>.json` | Machine-readable outcomes. Shared research and plan outcomes live in the run folder until archived. Validation and review include per-criterion evidence. |
-| `routing.json` | Review verdict, route, failure class, unresolved criteria, reason and next action. |
+| `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |
+| `reconciliation.json` | Validator’s independent readback for an uncertain operation. The original `execute.json` remains intact. |
+| `reuse.json` | Source attempt of an earlier successful execution reused after matching verification. |
 | `solution.md` | Previous recommendation archived when a follow-up starts. |
 | `research-scratch/`, `execute-scratch/`, `scratch/` | Working directories for live Research, Execute, and Validate, respectively. |
 | `build.md` | Builder’s solution draft and deliverable paths or local implementation report. |
@@ -375,7 +379,9 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `evidence/{before,after}/index.json` | Collector names, commands, UTC timestamps, outcomes, and output log paths. |
 | `evidence/{before,after}/<name>.log` | Output captured from a configured evidence collector. |
 
-If a targeted retry leaves the same criteria unresolved and Review requests the same retry, the runner returns to Research and Plan. If the same request persists after that investigation, the run blocks for new input. See [retry limits](docs/workflow.md#retry-limits-and-evidence-reuse).
+If a targeted retry makes no progress, the runner escalates to Researcher and Planner. With an unchanged live checkout and the same criteria, a readback escalation returns directly to Validator. A verified rebuild matching a prior successful execution also gets fresh validation without another execution. Repeated gaps and alternating routes without progress can block even with `--loop-till-cancel`. See [retry limits](docs/workflow.md#retry-limits-and-evidence-reuse).
+
+After an interrupted live execution, Validator must independently establish completion or confirm that nothing changed and no operation is pending. Partial or uncertain results stay blocked for read-only follow-up. A plain Validator `PASS` cannot resolve an unknown operation.
 
 Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
 

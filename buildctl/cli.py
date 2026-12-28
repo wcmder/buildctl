@@ -19,7 +19,9 @@ from . import gateway
 from .storage import check_state_writable, database, read_state
 from .verification import checkout_digest, matches_verification
 from .terminal import display, display_patch, recovery, visible, warn
-from .handoffs import handoff, instructions, retry_route, save, unresolved
+from .handoffs import handoff, instructions, reconcile_readback, save
+from . import routing
+from .routing import DIRECT_RETRIES, checks_failed, uncertain_execution
 from .runner import AGENT_ROLES, archive_existing, redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
 
@@ -354,6 +356,8 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if stage in {"research", "plan"} and attempt > 1:
         prior = run / "attempts" / str(attempt - 1)
         lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
+    if stage == "validate" and (evidence / "execute.json").is_file():
+        lines.append(f"Read {evidence / 'execute.json'} and any execute.md, retry.json, reuse.json or reconciliation.json. Check current target state independently.")
     if stage == "review" and not solution_only:
         lines.append(f"Read the patch and checks.json in {evidence} and inspect relevant logs.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
@@ -369,26 +373,28 @@ def prompt_for(stage, run, meta, attempt, evidence):
         lines.append("Independently read back actual target state using read-only operations. Require fresh target evidence for PASS. Executor output alone is insufficient.")
     if stage == "review":
         if solution_only or meta.get("check_mode") == "live":
-            lines.append("PASS requires a passing validate.json and, for implementation, a successful execute.json. Missing reports after an earlier failure mean PASS is forbidden.")
+            lines.append("PASS requires a passing validate.json and, for implementation, a successful execute.json or independently reconciled COMPLETED outcome. Missing reports after an earlier failure mean PASS is forbidden.")
         lines.append("Additional allowed verdicts are BLOCKED and PLAN_REQUIRED. Reject PASS for missing required live readback or failed execution or validation. Read execute.md and validate.md when present.")
-    if stage in {"validate", "review"} and uncertain_execution(evidence):
-        lines.append("Execution outcome is uncertain. Independently check current state, pending operations and partial effects through read-only observations. Review must return BLOCKED with reconciliation evidence. Never replay the operation.")
+    if stage == "validate" and routing.requires_readback(evidence):
+        lines.append('Use independent read-only target observations to reconcile the interrupted operation. '
+                     'On line 3 write Reconciliation: {"status":"COMPLETED","pending":false,"evidence":"specific readback and source"}. '
+                     'Use COMPLETED only for confirmed completion with PASS. NO_EFFECT requires proof nothing changed and no pending tasks. '
+                     'Use PARTIAL for partial changes or UNKNOWN for insufficient proof. Never perform a write.')
     if stage == "review":
-        for route in direct_routes(meta, evidence):
+        if (evidence / "reconciliation.json").is_file():
+            lines.append(f"Read {evidence / 'reconciliation.json'}. Confirmed COMPLETED readback can satisfy execution despite an original UNKNOWN.")
+        if uncertain_execution(evidence):
+            lines.append("Execution is uncertain or partial. Report BLOCKED. Never replay the operation.")
+        for route in routing.direct_routes(meta, evidence):
             if route == "VALIDATION_REQUIRED":
-                lines.append("Use VALIDATION_REQUIRED for an actionable missing check, independent readback or artifact validation. Identify the specific new test. Do not request execution to obtain readback.")
+                lines.append("Use VALIDATION_REQUIRED for a concrete additional check. Identify the specific new test.")
             else:
-                lines.append("Use EXECUTION_REQUIRED only for a confirmed transient no-effect failure safe to retry within existing authorization. Cite the evidence.")
-        lines.append("Prefer targeted retries over research for obtainable checks. Never retry an ambiguous write. Use BLOCKED for unavailable mandatory prerequisites.")
+                lines.append("Use EXECUTION_REQUIRED only for a transient no-effect failure within existing authorization. Cite evidence that nothing is pending.")
+        lines.append("The only allowed verdicts for this attempt are " + ", ".join(routing.allowed_verdicts(meta, evidence)) + ".")
     if stage in {"validate", "execute"} and attempt > 1:
         lines.append(f"Read {evidence.parent / str(attempt - 1) / 'review.md'} if present. Resolve the specific outstanding check using prior evidence and fresh observations.")
     lines.append("The goal includes follow-ups in chronological order. Apply the latest clarification while preserving earlier requirements.")
     return "\n".join(lines)
-
-
-def checks_failed(evidence):
-    checks = json.loads((evidence / "checks.json").read_text())
-    return not checks or any(check.get("exit_code") != 0 for check in checks)
 
 
 def archive_research_and_plan(run, attempt):
@@ -514,33 +520,6 @@ def load_run(run):
     return meta
 
 
-DIRECT_RETRIES = {"VALIDATION_REQUIRED": "validate", "EXECUTION_REQUIRED": "execute"}
-
-
-def uncertain_execution(evidence):
-    execution = evidence / "execute.json"
-    return execution.is_file() and json.loads(execution.read_text())["outcome"] == "UNKNOWN"
-
-
-def needs_research(feedback):
-    return bool(re.search(r"(?i)https?://|\b(?:new evidence|new sources?|new logs?|research|investigate)\b", feedback))
-
-
-def direct_routes(meta, evidence):
-    if meta["solution_only"]:
-        return ("VALIDATION_REQUIRED",) if (evidence / "validate.json").is_file() else ()
-    if meta.get("check_mode") != "live" or checks_failed(evidence):
-        return ()
-    execution = evidence / "execute.json"
-    if execution.is_file():
-        outcome = json.loads(execution.read_text())["outcome"]
-        if outcome == "RETRYABLE":
-            return ("EXECUTION_REQUIRED",)
-        if outcome == "SUCCEEDED":
-            return ("VALIDATION_REQUIRED",)
-    return ()
-
-
 def retry_stage(state_path, meta, evidence, attempt, route):
     stage = DIRECT_RETRIES[route]
     following = evidence.parent / str(attempt + 1)
@@ -548,9 +527,7 @@ def retry_stage(state_path, meta, evidence, attempt, route):
     if not meta["solution_only"]:
         names = ["verified-tree", "patch.diff", "checks.json", "verify.json", "build.md", "build.json"]
         if stage == "validate":
-            names.append("execute.json")
-            if (evidence / "execute.md").exists():
-                names.append("execute.md")
+            routing.copy_execution(evidence, following)
         for name in names:
             shutil.copyfile(evidence / name, following / name)
         shutil.copytree(evidence / "checks", following / "checks", dirs_exist_ok=True)
@@ -558,7 +535,7 @@ def retry_stage(state_path, meta, evidence, attempt, route):
     if meta["solution_only"]:
         fields["build_attempt"] = int(solution_build_dir(evidence).name)
     save(following, "retry", route, source_attempt=attempt, **fields)
-    checkpoint(state_path, stage, attempt + 1, f"review requested {stage} retry")
+    checkpoint(state_path, stage, attempt + 1, f"targeted {stage} retry")
     recovery(f"Retrying {AGENT_ROLES[stage]} in attempt {attempt + 1}.")
 
 
@@ -619,25 +596,15 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 (following / "goal.md.pending").write_text(
                     (run / "goal.md").read_text() + f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n"
                 )
-                save(following, "follow-up", "USER_INPUT", source_attempt=attempt)
-                if uncertain_execution(previous):
-                    retry_stage(state_path, meta, previous, attempt, "VALIDATION_REQUIRED")
-                elif needs_research(feedback):
-                    archive_research_and_plan(run, attempt)
-                    checkpoint(state_path, "research", attempt + 1, "new evidence in user follow-up")
-                elif detail.partition(" ")[0] in DIRECT_RETRIES:
-                    retry_stage(state_path, meta, previous, attempt, detail.split()[0])
-                elif detail == "planner reported a blocker in plan.md":
-                    archive_research_and_plan(run, attempt)
-                    checkpoint(state_path, "plan", attempt + 1, "user follow-up")
-                elif detail.startswith("review requested more research."):
-                    archive_research_and_plan(run, attempt)
-                    checkpoint(state_path, "research", attempt + 1, "user follow-up")
-                elif solution_only or detail.startswith("review requested a revised plan"):
-                    archive_research_and_plan(run, attempt)
-                    checkpoint(state_path, "plan", attempt + 1, "user follow-up")
+                next_stage = routing.follow_up(meta, previous, feedback)
+                save(following, "follow-up", "USER_INPUT", source_attempt=attempt, next_stage=next_stage)
+                if next_stage in DIRECT_RETRIES.values():
+                    route = next(key for key, value in DIRECT_RETRIES.items() if value == next_stage)
+                    retry_stage(state_path, meta, previous, attempt, route)
                 else:
-                    checkpoint(state_path, "build", attempt + 1, "user follow-up")
+                    if next_stage in {"research", "plan"}:
+                        archive_research_and_plan(run, attempt)
+                    checkpoint(state_path, next_stage, attempt + 1, "user follow-up")
                 continue
             heading = stage_label(stage, attempt)
             if stage in AGENT_ROLES:
@@ -656,6 +623,24 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
                     if workspace_has_changes(workspace):
                         raise ValueError("in-place workspace changed before build")
+                if stage == "review":
+                    # A previous dispatch may have staged a retry before its
+                    # checkpoint failed. A new verdict must start from clean evidence.
+                    pending = [evidence.parent / str(attempt + 1), evidence / "routing.json", evidence / "review.json"]
+                    if solution_only:
+                        pending.append(run / "solution.md")
+                    archive_existing(evidence, pending)
+                if live and stage in {"plan", "verify"}:
+                    # Replanning and reverification can stage copies of prior
+                    # execution evidence. Only a committed transition may use them.
+                    archive_existing(evidence, [evidence / name for name in (
+                        "retry.json", "reuse.json", "execute.json", "execute.md", "reconciliation.json",
+                    )])
+                if live and stage == "validate" and routing.execution(evidence) in {"FAILED", "RETRYABLE"}:
+                    # Executor saved a definite failure after the provisional
+                    # readback checkpoint but before it could checkpoint Collect.
+                    checkpoint(state_path, "collect", attempt)
+                    continue
                 if stage == "collect":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
                                      meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name,
@@ -678,7 +663,10 @@ def execute(run, *, interactive=False, resume_timeout=None):
                         raise ValueError("validation changed the checkout, including ignored files")
                     (evidence / "verified-tree").write_text(tree)
                     save(evidence, "verify", "PASS" if passed else "FAIL", checkout_sha256=runtime)
-                    checkpoint(state_path, "execute" if live and passed else "review", attempt)
+                    next_stage = "review"
+                    if live and passed:
+                        next_stage = "validate" if routing.reuse_execution(evidence) else "execute"
+                    checkpoint(state_path, next_stage, attempt)
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if not meta["standalone"] and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
@@ -701,6 +689,9 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     checkpoint(state_path, "verify", attempt, "patch changed since validation")
                     recovery("Patch changed since validation. Repeating verification.")
                     continue
+                if stage == "validate" and routing.requires_readback(evidence):
+                    # An interrupted checkpoint may leave a prior decision in this attempt.
+                    archive_existing(evidence, [evidence / "reconciliation.json"])
                 if stage == "execute":
                     # Persist a read-only recovery stage before any remote side effect.
                     save(evidence, "execute", "UNKNOWN")
@@ -722,11 +713,18 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     else:
                         outcome = verdict(report, outcomes[stage]) if stage in outcomes else "DONE"
                     handoff(stage, report, run, evidence, outcome)
+                    if stage == "validate" and routing.requires_readback(evidence):
+                        reconcile_readback(evidence, report, outcome)
                 if stage == "research":
                     checkpoint(state_path, "plan", attempt)
                 elif stage == "plan":
                     if verdict(report, ("READY", "BLOCKED")) == "READY":
-                        checkpoint(state_path, "build", attempt)
+                        next_stage = routing.after_plan(meta, evidence, workspace, lambda: snapshot(workspace, index))
+                        if next_stage == "validate":
+                            retry_stage(state_path, meta, evidence.parent / str(attempt - 1), attempt - 1,
+                                        "VALIDATION_REQUIRED")
+                        else:
+                            checkpoint(state_path, next_stage, attempt)
                     else:
                         checkpoint(state_path, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "execute":
@@ -743,75 +741,32 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     checkpoint(state_path, "verify", attempt, "patch changed during review")
                     recovery("Patch changed during review. Repeating verification.")
                 else:
-                    failed = not solution_only and checks_failed(evidence)
-                    for required, expected in ([("execute", "SUCCEEDED"), ("validate", "PASS")] if live else
-                                               [("validate", "PASS")] if solution_only else []):
-                        path = evidence / f"{required}.json"
-                        failed |= not path.exists() or json.loads(path.read_text())["outcome"] != expected
-                    allowed = ["BLOCKED", "PLAN_REQUIRED", "RESEARCH_REQUIRED"]
-                    allowed.extend(direct_routes(meta, evidence))
-                    allowed.append("CHANGES_REQUESTED")
-                    validation = evidence / "validate.json"
-                    if solution_only and validation.exists() and json.loads(validation.read_text())["outcome"] in {"PASS", "UNVERIFIED"}:
-                        allowed.append("VALIDATION_INCOMPLETE")
-                    if not failed:
-                        allowed.append("PASS")
-                    if live and uncertain_execution(evidence):
-                        allowed = ["BLOCKED"]
-                    result = verdict(report, allowed)
-                    data = handoff(stage, report, run, evidence, result)
-                    if result not in {"PASS", "BLOCKED", "VALIDATION_INCOMPLETE"}:
-                        result, reason = retry_route(data, evidence, attempt)
-                    else:
-                        reason = data.get("retry_limitation", "Reviewer issued a terminal verdict.")
-                    action = "\n".join(report.splitlines()[3:]).strip()
-                    if "failure" in data and result == data["outcome"]:
-                        reason = "; ".join(
-                            f"{key}: {data['criteria'][key]['evidence']}" for key in unresolved(data)
-                        ) or reason
-                    if result == "VALIDATION_INCOMPLETE":
-                        action = data["prerequisite"]
-                    elif result == "PASS":
-                        action = "Complete the run."
-                    elif result != data["outcome"]:
-                        action = reason
-                    save(evidence, "routing", result, requested=data["outcome"],
-                         failure=data.get("failure"), unresolved=unresolved(data), reason=reason,
-                         next_action=action or reason)
-                    if result == "BLOCKED" and data["outcome"] != result:
-                        checkpoint(state_path, "blocked", attempt, reason)
-                        continue
+                    requested = verdict(report, routing.allowed_verdicts(meta, evidence))
+                    data = handoff(stage, report, run, evidence, requested)
+                    if solution_only and requested in {"PASS", "VALIDATION_INCOMPLETE"} and not any(
+                            line.strip() for line in report.splitlines()[2:]):
+                        raise ValueError("passing solution review must include the final recommendation")
+                    decision = routing.decide(meta, evidence, data, report)
+                    result = decision["outcome"]
                     if result in DIRECT_RETRIES:
-                        if can_revise(meta, attempt):
-                            retry_stage(state_path, meta, evidence, attempt, result)
-                        else:
-                            checkpoint(state_path, "blocked", attempt, f"{result} Revision budget exhausted")
-                        continue
-                    if result == "BLOCKED":
-                        detail = "execution outcome uncertain after readback" if uncertain_execution(evidence) else "review identified an external prerequisite"
-                        checkpoint(state_path, "blocked", attempt, detail)
-                        continue
-                    if result in {"PASS", "VALIDATION_INCOMPLETE"}:
+                        retry_stage(state_path, meta, evidence, attempt, result)
+                    elif result == "BLOCKED":
+                        checkpoint(state_path, "blocked", attempt, decision["reason"])
+                    elif result in {"PASS", "VALIDATION_INCOMPLETE"}:
                         result_path = evidence / "patch.diff"
                         if solution_only:
                             result_path = run / "solution.md"
                             recommendation = "\n".join(report.splitlines()[2:]).strip()
-                            if not recommendation:
-                                raise ValueError("passing solution review must include the final recommendation")
                             if result == "VALIDATION_INCOMPLETE":
                                 recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
                             result_path.write_text(recommendation + "\n")
                         checkpoint(state_path, "complete", attempt, str(result_path))
-                    elif result == "RESEARCH_REQUIRED":
-                        if can_revise(meta, attempt):
-                            archive_research_and_plan(run, attempt)
-                        revise(state_path, meta, attempt, "review requested more research", next_stage="research")
-                    elif result == "PLAN_REQUIRED":
-                        if can_revise(meta, attempt):
-                            archive_research_and_plan(run, attempt)
-                        revise(state_path, meta, attempt, "review requested a revised plan", next_stage="plan")
                     else:
-                        revise(state_path, meta, attempt, "review requested changes")
+                        next_stage = decision["next_stage"]
+                        if next_stage in {"research", "plan"}:
+                            archive_research_and_plan(run, attempt)
+                        checkpoint(state_path, next_stage, attempt + 1, decision["reason"])
+                        recovery(f"Starting attempt {attempt + 1} with {AGENT_ROLES[next_stage]}.")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
                 if meta.get("backend_gw") and isinstance(error, OSError):
                     frame = error.__traceback__
@@ -842,19 +797,6 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     return 1
                 with (run / "goal.md").open("a") as notes:
                     notes.write(f"\n## Retry {stage} attempt {attempt}\n\n{redact(feedback)}\n")
-
-
-def can_revise(meta, attempt):
-    limit = meta["max_revisions"]
-    return limit is None or attempt <= limit
-
-
-def revise(state_path, meta, attempt, reason, *, next_stage="build"):
-    if can_revise(meta, attempt):
-        checkpoint(state_path, next_stage, attempt + 1, reason)
-        recovery(f"Starting attempt {attempt + 1} with {AGENT_ROLES[next_stage]} because {reason}.")
-    else:
-        checkpoint(state_path, "blocked", attempt, f"{reason}. Revision budget exhausted")
 
 
 def prompt_multiline(label, *, empty_exits=False, retry=False):

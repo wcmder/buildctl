@@ -84,6 +84,16 @@ Researcher can gather read-only live evidence. Planner defines the operation and
 | `FAILED` | Collect and Review. The runner rejects direct execution retries. |
 | `UNKNOWN` or interrupted execution | Validator checks for partial effects and pending operations. Review must block while the execution outcome is unknown. |
 
+### Reconciling uncertain execution
+
+Validator keeps the original `execute.json` intact and reports fresh target observations on line 3 after the criterion results. For example, a confirmed completion might use the following line.
+
+```text
+Reconciliation: {"status":"COMPLETED","pending":false,"evidence":"Readback of job 42 shows completion and the expected target state."}
+```
+
+The runner stores the result in `reconciliation.json`. Each new validation of an originally uncertain execution archives any previous reconciliation and requires fresh readback. Only `COMPLETED` with a passing validation, explicit evidence and no pending operation permits Review to pass. `NO_EFFECT` requires evidence and no pending operation. Reviewer can then request a safe execution retry or block. `PARTIAL`, `UNKNOWN` and missing reconciliation require a blocker. Follow-ups in those cases always start with read-only validation.
+
 Verify compares the Git tree and a SHA-256 fingerprint of the checkout before and after checks. The fingerprint covers ignored files and internal symlink targets. Links outside the checkout stop verification. The runner checks both identities again before live execution, validation and review, and after review. These are point-in-time checks. Keep other writers out of the checkout throughout the run.
 
 Before Executor starts, the runner checkpoints Validate so resuming an interrupted operation starts with readback. If the checkout changes after execution, restore the verified files before resuming. Before execution, a changed patch returns to Verify.
@@ -134,7 +144,13 @@ For example, a missing diagram connector goes back to Builder for repair. A miss
 
 ### Retry limits and evidence reuse
 
-Each automatic revision starts a new attempt. The default is eight revisions after the initial attempt. Use `--max-revisions 0` to disable automatic revisions or `--loop-till-cancel` to remove the numeric cap. A recurring verdict with the same failure class and unresolved criteria can still stop the run. A repeated implementation fix gets one research escalation. If Review requests the same targeted retry with the same unresolved criteria, the runner also returns to Research and Plan. If the same request and gaps persist after that investigation, the runner blocks for new input.
+The default is eight automatic revisions. Each automatic retry or escalation starts another attempt and consumes one revision. Manual follow-ups start attempts without consuming or replenishing that budget. Use `--max-revisions 0` to disable automatic revisions or `--loop-till-cancel` to remove the numeric cap.
+
+`routing.json` records the Reviewer’s `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage`. Exhaustion records `BLOCKED` with `budget_exhausted` set. Counts cover attempts already started, including manual follow-ups, automatic revisions, targeted retries and research escalations.
+
+The runner compares unresolved criteria, failure class, prior routes, validation observations and checkout fingerprints since the last manual follow-up. A repeated targeted request or implementation correction without progress escalates to Researcher and Planner. A recurring gap after that investigation or a return to the same failed route through other stages blocks for input. Four matching requests with the same gaps and checkout also block even if evidence wording changes.
+
+For a live readback escalation, unchanged criteria and checkout allow the runner to reuse execution evidence and return directly to Validator after planning. Changed criteria go through Builder and Verify. A successful verification matching the most recent successful execution by Git tree and physical checkout digest reuses that execution and runs fresh validation. A changed implementation requires its own verification and execution.
 
 Solution validation retries reuse the original Builder files. The `build_attempt` field in `retry.json` identifies their attempt. Builder revisions create a new set of files and preserve earlier versions. Validator writes tests and evidence only in its own `scratch/` directory.
 
@@ -160,11 +176,12 @@ An interrupted build resumes with the edits already present. The Collect checkpo
 
 When a solution follow-up starts, the runner moves the prior recommendation to `attempts/<number>/solution.md`. After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
 
-1. Uncertain execution requires read-only validation.
-2. A URL or a phrase such as `new evidence`, `new logs`, `research` or `investigate` restarts Research.
-3. An exhausted targeted retry returns to its requested stage.
-4. An exhausted research request returns to Research. Planner blockers, requested plan revisions and other solution-only feedback return to Plan.
-5. Other implementation feedback returns to Build.
+1. Unresolved or partial execution requires read-only validation.
+2. Negated instructions go to Planner for clarification. Otherwise, new evidence, documentation, investigation requests or URLs go to Researcher.
+3. Scope, plan or architecture changes go to Planner.
+4. An explicit `retry execution` can dispatch Executor only after a budget-blocked Reviewer request with eligible no-effect evidence. A bare `retry` cannot dispatch Executor. It follows the proposed research or validation route if the budget blocked that route. Otherwise it goes to Planner.
+5. A validation request can reuse an eligible draft or successful execution. A specific repair can return to Builder when a build exists.
+6. Ambiguous requests go to Planner. Manual follow-ups start a fresh comparison history for repeated failures.
 
 Only workflow version 3 can resume. Earlier run directories remain available for inspection. Reconcile prior live changes before starting a replacement run. Set the target at initialization. Keep the state directory outside the source checkout.
 

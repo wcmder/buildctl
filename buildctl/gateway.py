@@ -1,6 +1,7 @@
 """OpenAI-compatible Chat Completions backend for named Keychain profiles."""
 
 from contextlib import suppress
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
 import json
@@ -103,7 +104,7 @@ def contains_token(value, token):
     return isinstance(value, str) and token in value
 
 
-def unauthorized_message(response, token):
+def gateway_error_message(response, token):
     from .runner import redact
 
     try:
@@ -115,20 +116,38 @@ def unauthorized_message(response, token):
     text = body.decode("utf-8", errors="replace").strip()
     try:
         data = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         if text.startswith(("<", "{", "[")):
             return ""
         data = text
     if isinstance(data, dict):
         error = data.get("error")
         nested = error.get("message") if isinstance(error, dict) else None
+        fields = error if isinstance(error, dict) else data
+        code = fields.get("code") or fields.get("type")
         data = next((value for value in (nested, data.get("message"), data.get("error_description"),
                      data.get("detail"), error) if isinstance(value, str) and value.strip()), "")
+        if response.status == 429 and isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
+            data = f"{code}: {data}" if data else code
     if not isinstance(data, str):
         return ""
     message = redact(data.replace(token, "[REDACTED]"))
     message = "".join(char if char.isprintable() else " " for char in message)
     return " ".join(message.split())[:512]
+
+
+def retry_after(response):
+    value = response.getheader("Retry-After")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return f"Retry after {int(value)} seconds."
+    try:
+        when = parsedate_to_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        return ""
+    return f"Retry at {when.isoformat()}." if when.tzinfo else ""
 
 
 def _request_json(name, method, endpoint, timeout, payload=None):
@@ -180,9 +199,10 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         refresh_timeout()
         response = connection.getresponse()
         logger.debug("HTTP %s elapsed=%.3fs", response.status, monotonic() - started)
-        if response.status == 401:
+        if response.status in (401, 429):
             target = f"model {payload['model']}" if payload and "model" in payload else endpoint
-            connect.cache_clear()
+            if response.status == 401:
+                connect.cache_clear()
             remaining = deadline - monotonic()
             # A connection-close response can detach the socket. Bound
             # diagnostic reads even then, and even for trickling bodies.
@@ -191,7 +211,12 @@ def _request_json(name, method, endpoint, timeout, payload=None):
                 watchdog = Timer(3, interrupt, args=(request_socket,))
                 watchdog.daemon = True
                 watchdog.start()
-            detail = unauthorized_message(response, token) if remaining > 0 else ""
+            detail = gateway_error_message(response, token) if remaining > 0 else ""
+            if response.status == 429:
+                reason = f"gateway {name} returned HTTP 429 (Too Many Requests) for {target}"
+                detail = detail or "The gateway did not specify which limit was reached."
+                timing = retry_after(response)
+                raise CompletionError(f"{reason}: {detail}" + (f" {timing}" if timing else ""))
             reason = f"gateway {name} returned HTTP 401 for {target}"
             raise ValueError(f"{reason}: {detail}" if detail else reason)
         if response.status != 200:

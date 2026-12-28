@@ -79,20 +79,20 @@ def unresolved(review):
     return sorted(key for key, value in review["criteria"].items() if value["status"] != "PASS")
 
 
-def retry_route(data, evidence, attempt):
-    requested = data["outcome"]
-    previous = evidence.parent / str(attempt - 1) / "review.json"
-    if previous.exists() and not (evidence / "follow-up.json").exists():
-        prior = json.loads(previous.read_text())
-        same_gap = unresolved(data) == unresolved(prior)
-        if same_gap and prior["outcome"] == requested:
-            targeted = requested in {"VALIDATION_REQUIRED", "EXECUTION_REQUIRED"}
-            if not targeted and prior.get("failure") != data["failure"]:
-                return requested, "Reviewer identified a different failure class."
-            implementation = requested == "CHANGES_REQUESTED" and data["failure"] == "implementation"
-            if targeted or implementation:
-                previous_route = previous.with_name("routing.json")
-                if not previous_route.exists() or json.loads(previous_route.read_text())["outcome"] != "RESEARCH_REQUIRED":
-                    return "RESEARCH_REQUIRED", "The retry left the same criteria unresolved. Investigate the cause before replanning."
-            return "BLOCKED", "The same revision left the same criteria unresolved. New evidence or a changed approach is required."
-    return requested, "Reviewer selected this action based on the recorded criterion evidence."
+def reconcile_readback(evidence, report, outcome):
+    """Keep the original UNKNOWN record. Only explicit readback can resolve it."""
+    lines = report.splitlines()
+    if len(lines) < 3 or not lines[2].startswith("Reconciliation:"):
+        return save(evidence, "reconciliation", "UNKNOWN", evidence="No structured readback supplied.")
+    item = json.loads(lines[2].partition(":")[2])
+    if not isinstance(item, dict) or item.get("status") not in ("COMPLETED", "NO_EFFECT", "PARTIAL", "UNKNOWN"):
+        raise ValueError("invalid reconciliation status")
+    status = item["status"]
+    observation = item.get("evidence")
+    if not isinstance(observation, str) or observation.strip().casefold() in {"", "none", "unknown", "n/a"}:
+        raise ValueError("reconciliation needs independent target evidence")
+    if status in {"COMPLETED", "NO_EFFECT"} and item.get("pending") is not False:
+        raise ValueError("reconciliation must explicitly rule out pending operations")
+    if (status == "COMPLETED") != (outcome == "PASS"):
+        raise ValueError("only confirmed completion with passing criteria can reconcile as completed")
+    return save(evidence, "reconciliation", status, evidence=observation, pending=item.get("pending"))
