@@ -219,7 +219,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                 try:
                     report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
                                          prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label),
-                                         network=network,
+                                         network=network, builder=stage == "build",
                                          web_enabled=stage in {"research", "validate"} and not offline)
                     gateway.logger.debug("Writing %s report", stage)
                     save_gateway_artifact(answer, StringIO(report))

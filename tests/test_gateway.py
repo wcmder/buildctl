@@ -357,6 +357,39 @@ class GatewayTest(unittest.TestCase):
                 with self.assertRaisesRegex(gateway.CompletionError, expected):
                     gateway.request("office", {}, 30)
 
+    def test_builder_recovers_without_replaying_or_running_partial_commands(self):
+        def tool(command, reason):
+            call = {"id": "one", "type": "function", "function": {
+                "name": "shell", "arguments": json.dumps({"command": command})}}
+            return {"choices": [{"finish_reason": reason, "message": {"tool_calls": [call]}}]}
+
+        responses = [tool("echo completed", "tool_calls"), tool("echo discarded", "length"),
+                     {"choices": [{"finish_reason": "stop", "message": {"content": "complete report"}}]}]
+        with patch.object(gateway, "_request_json", side_effect=responses) as send, \
+                patch.object(gateway, "sandbox_command", return_value=[]), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"completed")) as cmd:
+            result = runner.agent(self.root, self.root, "build", "goal", "private", 10,
+                                  attempt=1, standalone=True, backend_gw="office")
+        self.assertEqual(result, "complete report")
+        self.assertEqual(send.call_count, 3)
+        cmd.assert_called_once()
+        self.assertEqual(cmd.call_args.args[0][-1], "echo completed")
+        messages = send.call_args.args[-1]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "user"])
+        self.assertNotIn("echo discarded", json.dumps(messages))
+        self.assertNotIn("echo discarded", (self.root / "build.log").read_text())
+
+    def test_builder_generation_recovery_is_bounded(self):
+        data = {"choices": [{"finish_reason": "length", "message": {"content": "partial draft"}}]}
+        with patch.object(gateway, "_request_json", return_value=data) as send, \
+                patch.object(gateway, "sandbox_command", return_value=[]):
+            with self.assertRaisesRegex(gateway.GenerationLimit, "exhausted two"):
+                runner.agent(self.root, self.root, "build", "goal", "private", 10,
+                             attempt=1, standalone=True, backend_gw="office")
+        self.assertEqual(send.call_count, 3)
+        self.assertNotIn("partial draft", (self.root / "build.log").read_text())
+        self.assertFalse((self.root / "build.md").exists())
+
     def test_failed_validator_logs_metadata_only(self):
         data = {"choices": [{"finish_reason": "length", "message": {"content": "private partial answer"}}]}
         with patch.object(gateway, "_request_json", return_value=data) as send, \

@@ -237,6 +237,10 @@ class CompletionError(ValueError):
     """A safe diagnostic for a response that cannot be used as a completion."""
 
 
+class GenerationLimit(CompletionError):
+    """The gateway truncated a completion before it could be used."""
+
+
 def request(name, payload, timeout):
     data = _request_json(name, "POST", "/chat/completions", timeout, {**payload, "stream": False})
     if not isinstance(data, dict):
@@ -255,14 +259,14 @@ def request(name, payload, timeout):
         reason = "invalid"
     diagnostic = f"finish_reason={reason}, message_type={type(message).__name__}"
     logger.debug("Gateway completion %s", diagnostic)
+    if isinstance(message, dict) and message.get("refusal"):
+        raise CompletionError(f"model declined the request ({diagnostic})")
     if reason == "length":
-        raise CompletionError(f"gateway reached a generation limit ({diagnostic}). Partial output discarded.")
+        raise GenerationLimit(f"gateway reached a generation limit ({diagnostic}). Partial output discarded.")
     if reason == "content_filter":
         raise CompletionError(f"gateway filtered the completion ({diagnostic})")
     if not isinstance(message, dict):
         raise CompletionError(f"gateway expected a message object ({diagnostic})")
-    if message.get("refusal"):
-        raise CompletionError(f"model declined the request ({diagnostic})")
     if reason not in ("stop", "tool_calls"):
         raise CompletionError(f"incomplete gateway response ({diagnostic})")
     if reason == "tool_calls" and not message.get("tool_calls"):
@@ -361,7 +365,7 @@ def _probe_sandbox():
                     raise ValueError(f"gateway sandbox check failed ({writable=}, {network=}): {error}")
 
 
-def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False):
+def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False, builder=False):
     deadline = monotonic() + timeout
 
     def remaining():
@@ -376,6 +380,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
     env = {"PATH": path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
     if network:
         env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
+    recoveries = 0
     for turn in range(1, 101):
         logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
         try:
@@ -383,7 +388,24 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
         except CompletionError as error:
             print(json.dumps({"type": "completion_error", "round": turn, "error": str(error)}),
                   file=log, flush=True)
-            raise
+            if not builder or not isinstance(error, GenerationLimit) or turn == 100:
+                raise
+            if recoveries >= 2:
+                raise GenerationLimit(
+                    f"{error} Builder exhausted two recovery requests. Check the model output and context limits."
+                ) from None
+            recoveries += 1
+            print(f"[WARNING] Builder hit the generation limit. Requesting a smaller response ({recoveries}/2).",
+                  file=sys.stderr, flush=True)
+            messages.append({"role": "user", "content": (
+                "Your last response was truncated and discarded. No tools from that response ran. "
+                "Preserve prior successful work and inspect existing files before writing. "
+                "Do not repeat completed commands. Split large files into small, independently executable "
+                f"steps using one short tool call per response. Aim for under {1000 // recoveries} tokens "
+                "per response. Keep the final report concise and refer to saved files instead of pasting "
+                "their contents. Preserve all required deliverables and acceptance criteria."
+            )})
+            continue
         content = message.get("content") or ""
         calls = message.get("tool_calls") or []
         if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:
