@@ -50,6 +50,64 @@ class RateLimitTest(unittest.TestCase):
                 rate_limit.reserve(self.ledger, limits, 1, float("inf"))
             sleep.assert_called_once_with(40)
 
+    def test_wait_closes_connection_and_rechecks_replaced_ledger(self):
+        limits = rate_limit.Limits(1, 100)
+        connections = []
+        connect = sqlite3.connect
+
+        def track(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            connections.append(db)
+            return db
+
+        def wait(delay):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connections[-1].execute("SELECT 1")
+            if len(connections) == 2:
+                replacement = self.root / "replacement.sqlite"
+                rate_limit.reserve(replacement, limits, 1, float("inf"))
+                replacement.replace(self.ledger)
+
+        with patch.object(sqlite3, "connect", track), \
+                patch.object(rate_limit.time, "time", side_effect=[100, 110, 150, 160, 210]), \
+                patch.object(rate_limit.time, "sleep", side_effect=wait) as sleep:
+            rate_limit.reserve(self.ledger, limits, 1, float("inf"))
+            rate_limit.reserve(self.ledger, limits, 1, float("inf"))
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [50, 50])
+
+    def test_writer_and_commit_waits_use_remaining_budget(self):
+        with patch.object(rate_limit.time, "monotonic", side_effect=[10, 10.125]):
+            with rate_limit.quota_transaction(self.ledger, "Test", 10.25, mode="rwc") as db:
+                self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone(), (250,))
+                statements = []
+                db.set_trace_callback(statements.append)
+        self.assertIn("PRAGMA busy_timeout = 125", statements)
+
+    def test_expired_transaction_rolls_back_reservation(self):
+        limits = rate_limit.Limits(1, 100)
+        with patch.object(rate_limit.time, "monotonic", side_effect=[10, 11]):
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                rate_limit.reserve(self.ledger, limits, 1, 10.5)
+        rate_limit.reserve(self.ledger, limits, 1, float("inf"))
+
+    def test_late_wakeup_does_not_consume_quota(self):
+        limits = rate_limit.Limits(1, 100)
+        with patch.object(rate_limit.time, "time", side_effect=[100, 159, 161, 161]), \
+                patch.object(rate_limit.time, "monotonic", return_value=0) as clock, \
+                patch.object(rate_limit.time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 3)):
+            rate_limit.reserve(self.ledger, limits, 1, 2)
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                rate_limit.reserve(self.ledger, limits, 1, 2)
+            rate_limit.reserve(self.ledger, limits, 1, 4)
+
+    def test_missing_ledger_after_wait_does_not_reset_quota(self):
+        limits = rate_limit.Limits(1, 100)
+        rate_limit.reserve(self.ledger, limits, 1, float("inf"))
+        with patch.object(rate_limit.time, "sleep", side_effect=lambda _: self.ledger.unlink()):
+            with self.assertRaisesRegex(sqlite3.Error, "Reserve gateway quota"):
+                rate_limit.reserve(self.ledger, limits, 1, float("inf"))
+        self.assertFalse(self.ledger.exists())
+
     def test_reported_usage_and_timeout(self):
         limits = rate_limit.Limits(120, 100)
         first = rate_limit.reserve(self.ledger, limits, 80, float("inf"))

@@ -129,7 +129,7 @@ Set `requests_per_minute` and `tokens_per_minute` to positive integers in the pr
 
 Before sending a chat request, buildctl estimates one input token per three UTF-8 bytes of the JSON payload and reserves up to 8,192 additional tokens (10% of the minute budget at most). It replaces the estimate with `usage.total_tokens` when available. Actual usage can differ from the estimate. Other clients, machines and profiles have separate counters even if they share a gateway key.
 
-When capacity runs low, calls wait within the existing timeout. A single oversized request or a wait longer than the remaining timeout stops with an explanation. Use `--debug` to see reservations, waits and reported usage.
+When capacity runs low, the rate limiter closes the SQLite connection before waiting. It reopens the database and checks shared usage again after each wait. Waiting counts toward the existing timeout. A single oversized request or a wait longer than the remaining timeout stops with an explanation. Use `--debug` to see reservations, waits and reported usage.
 
 ### Public web tools
 

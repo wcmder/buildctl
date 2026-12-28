@@ -210,7 +210,7 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         data = json.loads(body)
         if contains_token(data, token):
             raise ValueError("gateway echoed credentials")
-        rate_limit.reconcile(ledger, request_id, data)
+        rate_limit.reconcile(ledger, request_id, data, deadline=deadline)
         logger.debug("Parsed gateway JSON")
         return data
     except TimeoutError as error:

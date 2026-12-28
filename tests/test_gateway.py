@@ -161,6 +161,7 @@ class GatewayTest(unittest.TestCase):
     def test_http_phases_share_one_timeout(self):
         url = gateway.urlsplit("https://example.invalid/v1")
         with patch.object(gateway, "monotonic", return_value=0) as clock, \
+                patch.object(rate_limit.time, "monotonic", clock), \
                 patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
                 patch.object(gateway, "HTTPSConnection") as https:
             connection = https.return_value
