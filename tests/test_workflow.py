@@ -242,6 +242,51 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertIn("Option A", solution)
         self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review"])
 
+    def test_incomplete_status_uses_saved_decision_on_resume(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED",
+                                      "VALIDATION_INCOMPLETE\nAdvice"), 0)
+        evidence = self.run_dir / "attempts/1"
+        (evidence / "review.md").unlink()
+        stage, attempt, detail = cli.read_state(self.run_dir / "state.sqlite")
+        self.assertIn("validation incomplete", cli.state_detail(self.run_dir, stage, attempt, detail))
+        with patch.object(cli, "agent", side_effect=AssertionError("unexpected dispatch")):
+            self.assertEqual(cli.execute(self.run_dir), 0)
+        self.assertIn("VALIDATION_INCOMPLETE", (self.run_dir / "summary.md").read_text())
+
+    def test_uncertain_review_prompt_only_offers_blocked(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "UNKNOWN", "UNVERIFIED", "BLOCKED"), 1)
+        evidence = self.run_dir / "attempts/1"
+        prompt = cli.prompt_for("review", self.run_dir, cli.load_run(self.run_dir), 1, evidence)
+        self.assertIn("only allowed verdicts for this attempt are BLOCKED.", prompt)
+        self.assertNotIn("Put PASS,", prompt)
+        self.assertNotIn("Additional allowed verdicts", prompt)
+
+    def test_summary_points_to_original_deliverables_on_validation_retry(self):
+        original = self.fake_agent
+        prompts = []
+        def capture(*args, **kwargs):
+            if args[2] == "summary":
+                prompts.append(args[3])
+            return original(*args, **kwargs)
+        with patch.object(self, "fake_agent", capture):
+            self.args.solution_only = True
+            cli.initialize(self.args, self.run_dir)
+            self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                          "validated", "PASS\nAnswer"), 0)
+        self.assertIn(str(self.run_dir / "attempts/1/artifacts"), prompts[-1])
+
+    def test_failed_solution_prompt_excludes_incomplete_instructions(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "FAIL", "BLOCKED"), 1)
+        evidence = self.run_dir / "attempts/1"
+        prompt = cli.prompt_for("review", self.run_dir, cli.load_run(self.run_dir), 1, evidence)
+        self.assertNotIn("VALIDATION_INCOMPLETE", prompt)
+        self.assertIn("CHANGES_REQUESTED", prompt)
+
     def test_failed_solution_cannot_use_incomplete(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)

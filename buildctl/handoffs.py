@@ -13,7 +13,7 @@ def instructions(stage, run):
         lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
         lines.append(f"Read {run / 'plan.json'}.")
     if stage == "review":
-        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors. Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
+        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
     return lines
 
 

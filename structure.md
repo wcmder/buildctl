@@ -23,12 +23,13 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 | Path | Responsibility |
 | --- | --- |
-| `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions and result locations. |
+| `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, stage dispatch, checkpoint commits and result locations. |
 | `buildctl/storage.py` | Short-lived SQLite connections, workflow state reads, write checks and database diagnostics. |
 | `buildctl/terminal.py` | Escape untrusted display text and keep terminal formatting separate from raw patch exports. |
 | `buildctl/verification.py` | Fingerprint checkout files, including ignored content and internal symlink targets, alongside the Git tree. |
 | `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and reconciliation evidence. |
-| `buildctl/routing.py` | Allowed verdicts, follow-up classification, execution reuse, retry accounting, loop detection and effective routing records. |
+| `buildctl/routing.py` | Stage selection, allowed verdicts, follow-up classification, execution reuse decisions, retry accounting, loop detection and effective routing records. |
+| `buildctl/attempts.py` | Prepare attempts, copy verified evidence, publish committed follow-ups and archive incomplete transitions. |
 | `buildctl/runner.py` | Agent execution, Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
 | `buildctl/gateway.py` | Private model requests, Keychain lookup, sandbox policy and tool dispatch. |
 | `buildctl/sandbox_probe.py` | Preflight checks of filesystem and loopback restrictions. |
@@ -50,13 +51,15 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 ### Implementation
 
-Offline runs follow Researcher → Planner → Builder → automated Verify → Reviewer. Live runs insert Executor and independent Validator after passing Verify. Failed checks or execution go to Review.
+- Offline runs follow Researcher → Planner → Builder → Collect → Verify → Reviewer.
+- Live runs follow Researcher → Planner → Builder → Verify → Executor → Validator → Collect → Reviewer.
+- Failed verification goes directly to Reviewer. A saved `FAILED` or `RETRYABLE` execution goes to Collect and Reviewer. An uncertain execution requires independent readback before Review.
 
 Builder edits the checkout offline. Verify always runs offline. Only Executor may make explicitly authorized live changes after checking existing state. Live Researcher and Validator use read-only remote operations. Validator requires independent readback. Automated Verify captures the patch and runs the manifest's checks. Review assesses the implementation and its evidence. Review classifies failed automated checks. A failed check prevents PASS. A confirmed external prerequisite can block the run. Implementation findings return to Build. Findings requiring new evidence return through Research and Plan before another build.
 
 ### Solution-only
 
-Researcher → Planner → Builder → Validator → Reviewer.
+With a checkout, runs follow Researcher → Planner → Builder → Validator → Collect → Reviewer. Standalone runs skip Collect.
 
 When present, the target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
@@ -82,6 +85,14 @@ Offline disables web tools and shell networking. Live enables public research an
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
 Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+
+### Transition and recovery rules
+
+- Keep stage selection in `routing.py`. Apply the same execution outcome rules on dispatch and resume. Keep agent calls, terminal messages and checkpoint commits in the orchestrator.
+- Prepare successor evidence under the run lock through `attempts.py`. Stage feedback before committing the next attempt in SQLite. Publish the updated goal only after that commit. A directory alone never establishes the active attempt.
+- Before repeating a stage, archive incomplete outputs under `history/` and preserve its inputs. Repeated cleanup must be safe even when the previous copy stopped before writing `retry.json`. Reverification keeps Builder output.
+- Checkpoint read-only validation before dispatching Executor. An interruption must never automatically replay a potentially completed write.
+- Test new routes across applicable workflow modes. Exercise interruptions before and after checkpoint commits, assert which roles run, and verify which evidence survives. Use disposable repositories and simulated remote operations.
 
 ### Handoffs and retries
 

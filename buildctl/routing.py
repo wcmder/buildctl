@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import shutil
 
 from .handoffs import save, unresolved
 from .verification import matches_verification
@@ -120,28 +119,22 @@ def after_plan(meta, evidence, workspace, snapshot_tree):
     return "validate" if old and old == current else "build"
 
 
-def copy_execution(source, destination):
-    for name in ("execute.json", "execute.md", "reconciliation.json"):
-        if (source / name).is_file():
-            shutil.copyfile(source / name, destination / name)
-
-
-def reuse_execution(evidence):
+def after_verify(meta, evidence, passed):
     """After fresh verification, reuse only the latest matching successful operation."""
+    if not passed or meta["check_mode"] != "live":
+        return "review", None
     current = record(evidence, "verify")
     for number in range(int(evidence.name) - 1, 0, -1):
         previous = evidence.parent / str(number)
         if not (previous / "execute.json").exists():
             continue
         if execution(previous) not in {"SUCCEEDED", "COMPLETED"}:
-            return False
+            return "execute", None
         if (current != record(previous, "verify") or current.get("outcome") != "PASS"
                 or (previous / "verified-tree").read_bytes() != (evidence / "verified-tree").read_bytes()):
-            return False
-        copy_execution(previous, evidence)
-        save(evidence, "reuse", "VALIDATION_REQUIRED", source_attempt=number)
-        return True
-    return False
+            return "execute", None
+        return "validate", previous
+    return "execute", None
 
 
 def counters(evidence):
@@ -171,6 +164,8 @@ def retry_route(data, evidence, key):
     targeted = requested in DIRECT_RETRIES
     attempt = int(evidence.name)
     repeats = 0
+    escalate = False
+    checkout = record(evidence, "verify").get("checkout_sha256")
     for number in range(attempt - 1, 0, -1):
         if (evidence.parent / str(number + 1) / "follow-up.json").exists():
             break
@@ -179,19 +174,22 @@ def retry_route(data, evidence, key):
             continue
         if not targeted and data.get("failure") != prior.get("failure"):
             continue
+        # Count matching requests even when the latest evidence is identical.
+        # An immediate escalation must not hide an older stop condition.
+        if prior.get("checkout_sha256") == checkout:
+            repeats += 1
+            if repeats >= 3:
+                return "BLOCKED", "Repeated reviews left the same criteria unresolved. Supply new input."
         if prior.get("progress_key") != key:
-            # New observations get another chance. Rewording the same gap
-            # indefinitely must not defeat the unlimited-revision loop guard.
-            if prior.get("checkout_sha256") == record(evidence, "verify").get("checkout_sha256"):
-                repeats += 1
-                if repeats >= 3:
-                    return "BLOCKED", "Repeated reviews left the same criteria unresolved. Supply new input."
             continue
         if prior["outcome"] == "RESEARCH_REQUIRED" or number != attempt - 1:
             return "BLOCKED", "The same unresolved criteria and evidence recurred. New input is required."
         if targeted or (requested == "CHANGES_REQUESTED" and data["failure"] == "implementation"):
-            return "RESEARCH_REQUIRED", "The retry left the same criteria unresolved. Investigate before replanning."
+            escalate = True
+            continue
         return "BLOCKED", "The same revision made no progress. New input is required."
+    if escalate:
+        return "RESEARCH_REQUIRED", "The retry left the same criteria unresolved. Investigate before replanning."
     return requested, "Reviewer selected this action based on the recorded criterion evidence."
 
 
@@ -226,3 +224,25 @@ def decide(meta, evidence, data, report):
                 next_stage=REVISIONS.get(outcome, "blocked" if outcome == "BLOCKED" else "complete"),
                 budget_exhausted=exhausted, max_revisions=limit, progress_key=key,
                 checkout_sha256=record(evidence, "verify").get("checkout_sha256"), **counts)
+
+
+def after_execution(outcome):
+    """Use the same rule at dispatch and after an interrupted checkpoint."""
+    return "collect" if outcome in {"FAILED", "RETRYABLE"} else "validate"
+
+
+def next_stage(meta, stage, outcome=None):
+    """Ordinary transitions. Plan, Verify and Review require evidence decisions."""
+    if stage == "research":
+        return "plan"
+    if stage == "execute":
+        return after_execution(outcome)
+    if stage == "build":
+        if meta["solution_only"]:
+            return "validate"
+        return "verify" if meta["check_mode"] == "live" else "collect"
+    if stage == "validate":
+        return "review" if meta["standalone"] else "collect"
+    if stage == "collect":
+        return "review" if meta["solution_only"] or meta["check_mode"] == "live" else "verify"
+    raise ValueError(f"No ordinary transition for {stage}")

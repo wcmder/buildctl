@@ -60,6 +60,15 @@ class Routing(unittest.TestCase):
             result = routing.decide(self.live, folder, data, "")
             self.assertEqual(result["outcome"], "BLOCKED" if n == 4 else "VALIDATION_REQUIRED")
 
+    def test_fourth_request_blocks_even_when_latest_observation_repeats(self):
+        for n, observation in enumerate(("a", "b", "c", "c"), 1):
+            folder = self.run / "attempts" / str(n)
+            folder.mkdir(exist_ok=True)
+            data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
+                        criteria={"a": {"status": "UNVERIFIED", "evidence": observation}})
+            result = routing.decide(self.live, folder, data, "")
+            self.assertEqual(result["outcome"], "BLOCKED" if n == 4 else "VALIDATION_REQUIRED")
+
     def test_exhausted_research_escalation_cannot_shortcut_to_execution(self):
         (self.first / "checks.json").write_text('[{"exit_code":0}]')
         save(self.first, "execute", "RETRYABLE")
@@ -99,3 +108,28 @@ class Routing(unittest.TestCase):
                 self.assertTrue(result["budget_exhausted"])
                 self.assertEqual(result["next_stage"], "blocked")
                 self.assertEqual(result["next_action"], "Await user input.")
+
+
+class StageTransitions(unittest.TestCase):
+    def test_workflow_modes(self):
+        for solution, standalone, mode, build, validate, collect in [
+            (False, False, "read-only", "collect", None, "verify"),
+            (False, False, "live", "verify", "collect", "review"),
+            (True, False, "read-only", "validate", "collect", "review"),
+            (True, False, "live", "validate", "collect", "review"),
+            (True, True, "read-only", "validate", "review", None),
+            (True, True, "live", "validate", "review", None),
+        ]:
+            meta = dict(solution_only=solution, standalone=standalone, check_mode=mode)
+            with self.subTest(**meta):
+                self.assertEqual(routing.next_stage(meta, "build"), build)
+                if validate:
+                    self.assertEqual(routing.next_stage(meta, "validate"), validate)
+                if collect:
+                    self.assertEqual(routing.next_stage(meta, "collect"), collect)
+
+    def test_execution_recovery_matches_normal_dispatch(self):
+        for outcome in ("SUCCEEDED", "UNKNOWN", "RETRYABLE", "FAILED"):
+            expected = "collect" if outcome in {"RETRYABLE", "FAILED"} else "validate"
+            self.assertEqual(routing.after_execution(outcome), expected)
+            self.assertEqual(routing.next_stage({}, "execute", outcome), expected)

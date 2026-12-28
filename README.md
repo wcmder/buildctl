@@ -381,7 +381,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 
 If a targeted retry makes no progress, the runner escalates to Researcher and Planner. With an unchanged live checkout and the same criteria, a readback escalation returns directly to Validator. A verified rebuild matching a prior successful execution also gets fresh validation without another execution. Repeated gaps and alternating routes without progress can block even with `--loop-till-cancel`. See [retry limits](docs/workflow.md#retry-limits-and-evidence-reuse).
 
-After an interrupted live execution, Validator must independently establish completion or confirm that nothing changed and no operation is pending. Partial or uncertain results stay blocked for read-only follow-up. A plain Validator `PASS` cannot resolve an unknown operation.
+If Executor saved `FAILED` or `RETRYABLE` before an interruption, resume continues with Collect and Review. If the execution outcome is uncertain, Validator must independently establish completion or confirm that nothing changed and no operation is pending. Partial or uncertain results stay blocked for read-only follow-up. A plain Validator `PASS` cannot resolve an unknown operation.
 
 Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
 
