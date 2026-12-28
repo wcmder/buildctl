@@ -1,6 +1,16 @@
 # buildctl
 
-`buildctl` runs a goal-driven IaC development workflow in your existing Git checkout by default. The Python CLI orchestrates individual Codex or private gateway sessions for research, planning, building, and review. The verification stage runs the project's declared commands and records their results.
+`buildctl` is a Python CLI that coordinates AI agents to research questions, design solutions, and implement and verify changes. You can use it to compare technical options, design a network, troubleshoot a deployment, or update application code and infrastructure as code (IaC).
+
+Choose a workflow based on what you want to produce.
+
+| Goal | Start with | Result |
+| --- | --- | --- |
+| Research a question without a checkout | `buildctl run --research-only` | A reviewed recommendation with sources and open questions in `solution.md`. |
+| Design a solution for an existing project | `buildctl run --workspace PATH --solution-only` | A recommendation based on project files and validation evidence. The agents leave the checkout unchanged. |
+| Implement and verify a change | `buildctl run --workspace PATH` | Edits in the checkout, a patch, automated check results, and review findings. |
+
+Use the default Codex backend or connect to a [private LLM gateway](#private-llm-gateway) on macOS. Workspace runs can use local checks or inspect a live target. Only the Executor can make remote changes, and the goal must explicitly authorize them.
 
 ## Install the local CLI
 
