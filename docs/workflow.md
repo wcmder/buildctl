@@ -6,7 +6,7 @@
 
 | Mode | Can edit project files? | Evidence available | Main output |
 | --- | --- | --- | --- |
-| [Standalone research](#standalone-research) | No checkout | Staged references and public search with Codex | `solution.md` |
+| [Standalone research](#standalone-research) | No checkout | Staged references and public web tools | `solution.md` |
 | [Standalone offline research](#standalone-offline-research) | No checkout | Goal, skill and staged references | `solution.md` |
 | [Offline workspace solution](#offline-workspace-solution) | No | Checkout, fixtures and local experiments | `solution.md` |
 | [Live workspace solution](#live-workspace-solution) | No | Checkout and read-only target observations | `solution.md` |
@@ -23,9 +23,9 @@ buildctl run --research-only --name aws-vpngw
 
 **Research → Plan → Build → Validate → Review**
 
-Without a workspace, `--solution-only` follows the same path by default. `--research-only` accepts neither a workspace nor check flags. Both start in an empty directory. A named manifest can supply constraints, models, references and a skill. Checkout checks, collectors and private target access are skipped.
+Without a workspace, interactive `--solution-only` offers offline research, live checks with a workspace prompt, or public web research (the default). `--research-only` accepts neither a workspace nor check flags. Both start in an empty directory. A named manifest can supply constraints, models, references and a skill. Checkout checks, collectors and private target access are skipped.
 
-With Codex, Researcher and Validator can search the public web. With a [private gateway](../README.md#private-llm-gateway), both use offline shell tools and supplied references. Planner turns the goal into criteria. Builder drafts the recommendation and creates the requested files offline. Validator checks them independently. Reviewer writes the recommendation that the runner publishes as `solution.md`.
+Researcher and Validator can search the public web. A [private gateway](../README.md#public-web-tools) exposes `web_search` and `fetch_url` separately from the offline shell. Planner turns the goal into criteria. Builder drafts the recommendation and creates the requested files offline. Validator independently checks the draft against original sources, cites the applicable versions and sections, and records conflicting or missing evidence. Reviewer checks the quality of that independent verification. Reviewer writes the recommendation that the runner publishes as `solution.md`.
 
 ### Standalone offline research
 

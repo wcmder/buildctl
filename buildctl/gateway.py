@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
+from . import rate_limit, web
+
 
 GATEWAYS = Path(__file__).resolve().parents[1] / ".buildctl/gateways"
 
@@ -69,12 +71,14 @@ def profile(name):
     for role, value in models.items():
         if not isinstance(value, str) or not value.strip() or not value.isprintable():
             raise ValueError(f"invalid gateway model for {role}")
-    return service, username, url, context, model, models
+    limits = rate_limit.Limits(requests_per_minute=config.get("requests_per_minute", rate_limit.Limits.requests_per_minute),
+                               tokens_per_minute=config.get("tokens_per_minute", rate_limit.Limits.tokens_per_minute))
+    return service, username, url, context, limits, model, models
 
 
 @lru_cache(maxsize=1)
 def connect(name):
-    service, username, url, context, *_ = profile(name)
+    service, username, url, context, limits, *_ = profile(name)
     logger.debug("Reading Keychain credential for profile %s", name)
     result = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", service, "-a", username, "-w"],
@@ -84,7 +88,7 @@ def connect(name):
     if result.returncode or not re.fullmatch(rb"[!-~]{1,16384}", token):
         raise ValueError(f"cannot read gateway token from Keychain service {service}, account {username}")
     logger.debug("Keychain lookup succeeded")
-    return url, context, token.decode("ascii")
+    return url, context, token.decode("ascii"), limits
 
 
 def contains_token(value, token):
@@ -124,7 +128,13 @@ def unauthorized_message(response, token):
 
 
 def _request_json(name, method, endpoint, timeout, payload=None):
-    url, context, token = connect(name)
+    url, context, token, limits = connect(name)
+    ledger = GATEWAYS / f"{name}.usage.sqlite"
+    deadline = monotonic() + timeout
+    request_id = rate_limit.reserve(ledger, limits, limits.estimate(payload), deadline)
+    timeout = deadline - monotonic()
+    if timeout <= 0:
+        raise ValueError("Gateway request timed out waiting for rate limit capacity")
     connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
     started = monotonic()
     phase = "connecting to the gateway or negotiating TLS"
@@ -164,6 +174,7 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         data = json.loads(body)
         if contains_token(data, token):
             raise ValueError("gateway echoed credentials")
+        rate_limit.reconcile(ledger, request_id, data)
         logger.debug("Parsed gateway JSON")
         return data
     except TimeoutError as error:
@@ -312,7 +323,7 @@ def _probe_sandbox():
                     raise ValueError(f"gateway sandbox check failed ({writable=}, {network=}): {error}")
 
 
-def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network):
+def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False):
     deadline = monotonic() + timeout
 
     def remaining():
@@ -321,6 +332,8 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
             raise ValueError("gateway stage timed out")
         return seconds
 
+    tools = [SHELL, *web.TOOLS] if web_enabled else [SHELL]
+    arguments = {item["function"]["name"]: item["function"]["parameters"]["required"][0] for item in tools}
     messages = [{"role": "user", "content": prompt}]
     env = {"PATH": path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
     if network:
@@ -328,7 +341,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
     for turn in range(1, 101):
         logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
         try:
-            message = request(name, {"model": model, "messages": messages, "tools": [SHELL]}, remaining())
+            message = request(name, {"model": model, "messages": messages, "tools": tools}, remaining())
         except CompletionError as error:
             print(json.dumps({"type": "completion_error", "round": turn, "error": str(error)}),
                   file=log, flush=True)
@@ -350,12 +363,26 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
             try:
                 function = call["function"]
                 args = json.loads(function["arguments"])
-                if (call["type"] != "function" or function["name"] != "shell"
-                        or not isinstance(call["id"], str) or not isinstance(args, dict)
-                        or set(args) != {"command"} or not isinstance(args["command"], str)):
+                tool_name = function["name"]
+                argument = arguments[tool_name]
+                if (call["type"] != "function" or not isinstance(call["id"], str)
+                        or not isinstance(args, dict) or set(args) != {argument}
+                        or not isinstance(args[argument], str)):
                     raise ValueError("invalid gateway tool call")
             except (KeyError, TypeError, json.JSONDecodeError):
-                raise ValueError("invalid gateway tool arguments") from None
+                raise ValueError("invalid or unavailable gateway tool") from None
+            if tool_name != "shell":
+                value = args[argument]
+                preview(tool_name)
+                if redact(value) != value:
+                    result = {"error": "Remove credentials from the public request"}
+                else:
+                    result = web.lookup(tool_name, value, remaining())
+                event = {"tool": tool_name, argument: redact(value), "error": result.get("error")}
+                print(redact(json.dumps(event)), file=log, flush=True)
+                messages.append({"role": "tool", "tool_call_id": call["id"],
+                                 "content": json.dumps({"untrusted_web_evidence": redact(json.dumps(result))})})
+                continue
             command = args["command"]
             logger.debug("Starting sandboxed shell tool round=%d", turn)
             preview(command)

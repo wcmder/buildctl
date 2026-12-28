@@ -84,3 +84,31 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
         self.assertEqual(models["reviewer"], "custom")
         with self.assertRaises(ValueError):
             resolve_models({"models": {"verify": "invalid"}})
+
+    def test_interactive_solution_mode_selection(self):
+        from buildctl import cli
+        from unittest.mock import patch
+
+        cases = [
+            (["--solution-only"], ["1"], "read-only"),
+            (["--solution-only"], [""], "research"),
+            (["--solution-only"], ["2", ".", "lab"], "live"),
+            (["--solution-only", "--workspace", "."], ["2", "lab"], "live"),
+            (["--solution-only", "--read-only-check"], [], "read-only"),
+            (["--research-only"], [], "research"),
+        ]
+        for flags, answers, mode in cases:
+            argv = ["buildctl", "run", "--interactive", "--goal", "inspect", "--name", "aws-vpngw", *flags]
+            with self.subTest(flags=flags, mode=mode), patch.object(sys, "argv", argv), \
+                    patch("builtins.input", side_effect=answers) as prompt, \
+                    patch.object(cli, "initialize") as initialize, patch.object(cli, "execute", return_value=0):
+                self.assertEqual(cli.main(), 0)
+                args = initialize.call_args.args[0]
+                self.assertEqual(args.check_mode, mode)
+                self.assertEqual(prompt.call_count, len(answers))
+                if mode == "live":
+                    self.assertEqual(args.workspace, ".")
+                    self.assertEqual(args.target, "lab")
+                    self.assertTrue(args.in_place)
+                else:
+                    self.assertIsNone(args.workspace)

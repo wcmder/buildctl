@@ -29,7 +29,15 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 
 ## Standalone research
 
-Run `buildctl run --solution-only` or `buildctl run --research-only` and enter a goal. The default backend requires an authenticated Codex CLI. On macOS, you can instead use `--backend-gw NAME --model MODEL`. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
+Run `buildctl run --solution-only` to choose a check mode. Without a workspace, interactive setup offers three options.
+
+1. **Read-only offline** uses the goal and staged references.
+2. **Live target** asks for a Git workspace and then a target for read-only checks. The workspace needs a matching or explicit project manifest.
+3. **Public web research** is the default when you press Enter.
+
+Use `--research-only` to skip the choice and start public research, or `--solution-only --read-only-check` to select offline mode directly. With `--workspace`, the existing two-option prompt defaults to offline. Non-interactive standalone runs default to public research.
+
+The default backend requires an authenticated Codex CLI. On macOS, you can instead use `--backend-gw NAME --model MODEL`. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
 
 ```sh
 buildctl run --research-only --non-interactive --goal "Compare branch enrollment options"
@@ -62,6 +70,8 @@ Save the gateway URL in `.buildctl/gateways/office.json` in the buildctl checkou
 {
   "base_url": "https://gateway.example.org/v1",
   "model": "PRIVATE_MODEL",
+  "requests_per_minute": 120,
+  "tokens_per_minute": 500000,
   "models": {
     "researcher": "research-model",
     "planner": "reasoning-model",
@@ -98,7 +108,28 @@ All requests still go to the selected gateway. Set `model` to a private fallback
 
 Use the API base URL. The client appends `/chat/completions`. For a private certificate authority, add `ca_pem` containing the PEM certificate. Keep the token in Keychain. Run metadata stores the profile name and model choices. Resume reads credentials from Keychain again. Authentication or gateway errors stop the stage without switching providers.
 
-Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, allowed and denied writes, protection of Git and state directories, and allowed and denied loopback connections. A failed check stops the run before any model request. Standalone gateway research has no built-in web search tool. Provide references for claims requiring external verification.
+Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, allowed and denied writes, protection of Git and state directories, and allowed and denied loopback connections. A failed check stops the run before any model request.
+
+### Gateway rate limits
+
+Set `requests_per_minute` and `tokens_per_minute` to positive integers in the profile JSON. The defaults are 120 requests and 500,000 tokens per rolling 60 seconds. All local runs using the same profile share a ledger in `.buildctl/gateways/NAME.usage.sqlite`. It stores request IDs, times and token counts. Model listing consumes a request. Chat and diagnostic calls consume both budgets.
+
+Before sending a chat request, buildctl estimates one input token per three UTF-8 bytes of the JSON payload and reserves up to 8,192 additional tokens (10% of the minute budget at most). It replaces the estimate with `usage.total_tokens` when available. Actual usage can differ from the estimate. Other clients, machines and profiles have separate counters even if they share a gateway key.
+
+When capacity runs low, calls wait within the existing timeout. A single oversized request or a wait longer than the remaining timeout stops with an explanation. Use `--debug` to see reservations, waits and reported usage.
+
+### Public web tools
+
+In standalone research and live workspace runs, gateway Researcher and Validator can call two tools through the Python runner. Standalone shell networking stays disabled. Use `--solution-only --read-only-check` for offline research with local references.
+
+| Tool | Behavior |
+| --- | --- |
+| `web_search` | Sends a search query to DuckDuckGo’s HTML endpoint or, when `BUILDCTL_BRAVE_API_KEY` is set, the [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search). Returns up to eight titles and URLs. |
+| `fetch_url` | Retrieves public HTTPS text or HTML on port 443. Checks destinations on each redirect, limits downloads to 4 MiB and returns up to 24,000 characters of text. |
+
+These tools make requests from the machine running buildctl. The search provider receives query terms and the destination site receives the requested URL. The model receives the resulting evidence. The gateway token stays with the configured model endpoint. Search providers may return challenges or limit requests. Supply primary documentation URLs in the goal for direct retrieval, or stage local references for offline use.
+
+Validator independently checks material claims against primary sources and direct observations. Reviewer assesses those checks before approval. Missing evidence should be marked `UNVERIFIED` and contradictions should be documented.
 
 ### List available gateway models
 

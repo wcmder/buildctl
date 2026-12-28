@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from buildctl import cli, gateway, runner
+from buildctl import cli, gateway, rate_limit, runner
 
 
 class GatewayTest(unittest.TestCase):
@@ -139,7 +139,7 @@ class GatewayTest(unittest.TestCase):
         for method, phase in (("connect", "negotiating TLS"), ("request", "sending"),
                               ("getresponse", "response headers"), ("read", "response body")):
             with self.subTest(method=method), patch.object(gateway, "HTTPSConnection") as https, \
-                    patch.object(gateway, "connect", return_value=(url, None, "fixture-secret")):
+                    patch.object(gateway, "connect", return_value=(url, None, "fixture-secret", rate_limit.Limits())):
                 connection = https.return_value
                 response = connection.getresponse.return_value
                 response.status = 200
@@ -156,7 +156,7 @@ class GatewayTest(unittest.TestCase):
         url = gateway.urlsplit("https://example.invalid/v1")
         self.addCleanup(gateway.configure_debug, False)
         with patch.object(sys, "stderr", stream), patch.object(gateway, "HTTPSConnection") as https, \
-                patch.object(gateway, "connect", return_value=(url, None, "fixture-token")):
+                patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())):
             gateway.configure_debug(True)
             https.return_value.getresponse.side_effect = TimeoutError(60, "Operation timed out")
             with self.assertRaisesRegex(ValueError, "timed out"):
@@ -169,7 +169,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_model_listing(self):
         url = gateway.urlsplit("https://example.invalid/v1/")
-        with patch.object(gateway, "connect", return_value=(url, None, "fixture-secret")), \
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-secret", rate_limit.Limits())), \
                 patch.object(gateway, "HTTPSConnection") as https:
             connection = https.return_value
             response = connection.getresponse.return_value
@@ -214,7 +214,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_close_timeout_preserves_completed_response(self):
         url = gateway.urlsplit("https://example.invalid/v1")
-        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token")), \
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
                 patch.object(gateway, "HTTPSConnection") as https:
             connection = https.return_value
             connection.close.side_effect = TimeoutError(60, "Operation timed out")
