@@ -401,13 +401,29 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 execute.assert_called_once_with(run, resume_target=None, interactive=interactive, resume_timeout=None)
                 configure.assert_called_with(debug)
 
+    def test_run_timeout_minutes(self):
+        for flags, seconds in [([], 1800), (["--timeout", "60"], 3600)]:
+            argv = ["buildctl", "run", "--solution-only", "--read-only-check",
+                    "--non-interactive", "--goal", "test", *flags]
+            with patch.object(sys, "argv", argv), patch.object(cli, "initialize") as init, patch.object(cli, "execute"):
+                cli.main()
+                self.assertEqual(init.call_args.args[0].timeout, seconds)
+
+    def test_gateway_timeout_minutes(self):
+        for flags, seconds in [([], 60), (["--timeout", "1.5"], 90)]:
+            argv = ["buildctl", "gateway", "test", "office", "--model", "demo", *flags]
+            with patch.object(sys, "argv", argv), patch.object(cli.gateway, "profile", return_value=(None, {})), \
+                    patch.object(cli.gateway, "test_model") as probe:
+                self.assertEqual(cli.main(), 0)
+                probe.assert_called_once_with("office", "demo", seconds)
+
     def test_resume_timeout_is_temporary(self):
         run = self.root / "runs/0123456789ab"
         cli.initialize(self.args, run)
         argv = ["buildctl", "--state-dir", str(self.root), "resume", run.name, "--timeout"]
         with patch.object(sys, "argv", argv + ["0"]), self.assertRaises(SystemExit):
             cli.main()
-        for flags, seconds in [(["--timeout", "3600"], 3600), ([], 10)]:
+        for flags, seconds in [(["--timeout", "60"], 3600), ([], 10)]:
             with patch.object(sys, "argv", argv[:-1] + flags), \
                     patch.object(cli, "agent", side_effect=TimeoutError("test")) as agent:
                 self.assertEqual(cli.main(), 1)

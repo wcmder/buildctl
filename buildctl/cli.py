@@ -928,6 +928,14 @@ def warn(message):
     print(f"{label} {message}", file=sys.stderr)
 
 
+def timeout_minutes(value):
+    """Convert CLI minutes to the seconds used in saved runs and by backends."""
+    seconds = float(value) * 60
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of minutes")
+    return seconds
+
+
 def main():
     parser = argparse.ArgumentParser(prog="buildctl")
     parser.add_argument("--state-dir", type=Path, default=Path(".buildctl"))
@@ -964,7 +972,7 @@ def main():
     start.add_argument("--model", help="override all project models")
     start.add_argument("--agent-model", action="append", default=[], metavar="ROLE=MODEL",
                        help="override one agent model, repeatable")
-    start.add_argument("--timeout", type=int, default=1200, help="seconds per agent")
+    start.add_argument("--timeout", type=timeout_minutes, metavar="MINUTES", default="30", help="minutes per agent (default %(default)s)")
     revisions = start.add_mutually_exclusive_group()
     revisions.add_argument("--max-revisions", type=int,
                            help="automatic revisions after the initial build (default: %(default)s)")
@@ -988,11 +996,11 @@ def main():
     test_parser = gateway_commands.add_parser("test", help="test chat responses with and without tools")
     test_parser.add_argument("name", help="gateway profile name")
     test_parser.add_argument("--model", help="model ID (defaults to gateway researcher or model)")
-    test_parser.add_argument("--timeout", type=int, default=60, help="socket timeout per probe in seconds")
+    test_parser.add_argument("--timeout", type=timeout_minutes, metavar="MINUTES", default="1", help="minutes per probe (default 1)")
     for subparser in (start, commands.choices["resume"], models_parser, test_parser):
         subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
     resume = commands.choices["resume"]
-    resume.add_argument("--timeout", type=int, help="override seconds per agent for this resume only")
+    resume.add_argument("--timeout", type=timeout_minutes, metavar="MINUTES", help="override minutes per agent for this resume only")
     resume.add_argument("--no-debug", dest="debug", action="store_false", help="disable saved gateway diagnostics")
     resume.set_defaults(debug=None)
     args = parser.parse_args()
@@ -1002,8 +1010,8 @@ def main():
             if args.gateway_command == "test":
                 *_, default, roles = gateway.profile(args.name)
                 model = args.model or roles.get("researcher", default)
-                if not model or not model.strip() or args.timeout < 1:
-                    test_parser.error("provide a model ID and a positive timeout")
+                if not model or not model.strip():
+                    test_parser.error("provide a model ID")
                 gateway.test_model(args.name, model.strip(), args.timeout)
                 return 0
             models = gateway.list_models(args.name)
@@ -1127,8 +1135,8 @@ def main():
     run = args.state_dir.resolve() / "runs" / run_id
     try:
         if args.command == "run":
-            if args.timeout < 1 or (args.max_revisions is not None and args.max_revisions < 0):
-                start.error("provide a positive timeout and a nonnegative revision limit")
+            if args.max_revisions is not None and args.max_revisions < 0:
+                start.error("provide a nonnegative revision limit")
             if args.backend_gw:
                 gateway.check_sandbox()
             initialize(args, run)
@@ -1136,8 +1144,6 @@ def main():
         if not (run / "state.sqlite").is_file():
             raise ValueError(f"run {run_id} has no workflow state")
         if args.command == "resume":
-            if args.timeout is not None and args.timeout < 1:
-                resume.error("provide a positive timeout")
             saved = json.loads((run / "run.json").read_text())
             if args.interactive is None:
                 args.interactive = saved.get("interactive", True) and sys.stdin.isatty() and sys.stdout.isatty()

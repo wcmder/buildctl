@@ -148,10 +148,10 @@ If model listing succeeds but a run times out waiting for response headers, test
 
 ```sh
 buildctl gateway test office --debug
-buildctl gateway test office --model MODEL_ID --timeout 90 --debug
+buildctl gateway test office --model MODEL_ID --timeout 1.5 --debug
 ```
 
-The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
+The default timeout is 1 minute per probe. The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
 
 On HTTP 401, buildctl displays the sanitized gateway error message when available, clears the cached credential and stops without retrying. After resolving the authentication issue, use `buildctl resume RUN_ID --debug` to resume the saved run with the current Keychain token.
 
@@ -162,7 +162,9 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
 buildctl resume RUN_ID --debug 2>gateway-debug.log
 ```
 
-To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 3600 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The socket timeout shows the remaining budget when a request starts. Builder restarts from its saved stage with existing files and a fresh conversation.
+**Migration:** Divide previous CLI timeout values by 60. Saved runs keep their original durations.
+
+To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The socket timeout shows the remaining budget when a request starts. Builder restarts from its saved stage with existing files and a fresh conversation.
 
 For a timeout, check the last phase logged. Connection and TLS setup happen before sending the request. A delay waiting for response headers occurs after the request was sent. Diagnostics include the hostname, port, sandbox checks, Keychain lookup status, stage, model, HTTP status and timings. They omit tokens, prompts and response bodies.
 
@@ -230,7 +232,7 @@ For completed or blocked runs, `resume` restores missing summary Markdown from v
 | `--backend-gw NAME` | Select a named private gateway for every role. Set `model` or `models` in the gateway JSON or pass `--model MODEL`. |
 | `--model MODEL` | Override all manifest models. The fallback is `gpt-6.2-sol`. |
 | `--agent-model ROLE=MODEL` | Override one role, even with `--model`. Repeat for multiple roles. |
-| `--timeout SECONDS` | Set the timeout for each agent session. Defaults to 1200 seconds. Manifest checks have their own timeouts. |
+| `--timeout MINUTES` | Set the timeout for each agent session. Defaults to 30 minutes. Fractional minutes are supported. Manifest timeouts remain in seconds. |
 | `--max-revisions COUNT` | Cap automatic revisions after the initial build. Defaults to 8. Use `0` to disable automatic revisions. |
 | `--loop-till-cancel` | Remove the automatic revision cap. A successful run, a planner blocker, a runner error, or Ctrl+C can still end the loop. |
 
@@ -250,7 +252,7 @@ buildctl run --read-only-check \
 
 By default, `buildctl` looks for `projects/<workspace-name>.toml` relative to the directory where you run it. For `../sdn/versa`, that is `projects/versa.toml`. Use `--project PATH` to select a different manifest.
 
-The CLI prints a run ID during initialization. The project’s `[models]` table maps researcher, planner, builder, executor, validator, reviewer and summarizer to model IDs. Unspecified roles use `gpt-6.2-sol`. Resuming uses the saved assignments. See `projects/ciscosdwan.toml` for an example. Use `--model` to override it and `--timeout` to set the per-agent limit in seconds (the default is 1200). Add draft documents to the manifest's `references` if the agents need to read them.
+The CLI prints a run ID during initialization. The project’s `[models]` table maps researcher, planner, builder, executor, validator, reviewer and summarizer to model IDs. Unspecified roles use `gpt-6.2-sol`. Resuming uses the saved assignments. See `projects/ciscosdwan.toml` for an example. Use `--model` to override it and `--timeout` to set the per-agent limit in minutes (the default is 30). Add draft documents to the manifest's `references` if the agents need to read them.
 
 ```sh
 buildctl status RUN_ID

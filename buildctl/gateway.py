@@ -257,7 +257,7 @@ def test_model(name, model, timeout):
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with OK only."}]}
     for label in ("plain chat", "chat with shell tool advertised"):
         started = monotonic()
-        print(f"Testing {model} ({label}, timeout {timeout}s)", flush=True)
+        print(f"Testing {model} ({label}, timeout {timeout / 60:g} min)", flush=True)
         message = request(name, payload, timeout)
         if not message.get("content") and not message.get("tool_calls"):
             raise ValueError(f"{label} returned an empty message")
