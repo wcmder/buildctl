@@ -76,6 +76,19 @@ class CheckoutVerification(unittest.TestCase):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
                         "commit", "-qm", "base"], cwd=self.workspace, check=True)
 
+    def test_digest_covers_partial_last_chunk_and_empty_files(self):
+        prefix = b"x" * (512 * 1024)
+        self.file.write_bytes(prefix + b"A")
+        empty = self.workspace / "runtime/empty"
+        empty.touch()
+        original = checkout_digest(self.workspace)
+        self.file.write_bytes(prefix + b"B")
+        self.assertNotEqual(checkout_digest(self.workspace), original)
+        self.file.write_bytes(prefix + b"A")
+        self.assertEqual(checkout_digest(self.workspace), original)
+        empty.unlink()
+        self.assertNotEqual(checkout_digest(self.workspace), original)
+
     def test_ignored_referent_is_part_of_verification(self):
         tree = runner.snapshot(self.workspace, self.root / "index")
         (self.root / "verified-tree").write_text(tree)

@@ -3,18 +3,28 @@
 import json
 
 
-def instructions(stage, run):
-    lines = ["Write Markdown. Keep credentials out of all artifacts."]
-    if stage == "plan":
-        lines.append('On READY put a nonempty JSON list of acceptance criteria on line 2, e.g. ["Resource exists"]. Keep unchanged criteria stable across revisions. Include dependencies, verification, safe retries and recovery.')
-    if stage in {"validate", "review"}:
-        if stage == "validate":
-            lines.append("Start with PASS, FAIL or UNVERIFIED alone on line 1.")
-        lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
-        lines.append(f"Read {run / 'plan.json'}.")
-    if stage == "review":
-        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
-    return lines
+AGENT_OUTCOMES = {
+    "execute": ("SUCCEEDED", "FAILED", "UNKNOWN", "RETRYABLE"),
+    "plan": ("READY", "BLOCKED"),
+    "validate": ("PASS", "FAIL", "UNVERIFIED"),
+}
+
+
+def verdict(report, allowed):
+    first_line = report.partition("\n")[0].strip()
+    if first_line not in allowed:
+        raise ValueError("agent report must begin with " + " or ".join(allowed))
+    return first_line
+
+
+def agent_outcome(stage, report):
+    allowed = AGENT_OUTCOMES.get(stage)
+    if not allowed:
+        return "DONE"
+    # Ambiguous execution must require independent readback, never automatic replay.
+    if stage == "execute" and report.partition("\n")[0].strip() not in allowed:
+        return "UNKNOWN"
+    return verdict(report, allowed)
 
 
 def save(directory, stage, outcome, **fields):
@@ -26,9 +36,11 @@ def save(directory, stage, outcome, **fields):
     return data
 
 
-def handoff(stage, report, run, evidence, outcome):
+def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_sha256=None):
     lines = report.splitlines()
     fields = {}
+    if stage == "validate" and solution_sha256 is not None:
+        fields["solution_sha256"] = solution_sha256
     if stage == "plan" and outcome == "READY":
         criteria = json.loads(lines[1] if len(lines) > 1 else "null")
         if not isinstance(criteria, list) or not criteria or not all(isinstance(x, str) and x.strip() for x in criteria) or len(set(criteria)) != len(criteria):
@@ -62,7 +74,8 @@ def handoff(stage, report, run, evidence, outcome):
                 fields[label.lower().replace(" ", "_")] = explanation
             if not any(line.strip() for line in lines[4:]):
                 raise ValueError("missing recommendation after validation limitations")
-            validation = json.loads((evidence / "validate.json").read_text())
+            if not validation:
+                raise ValueError("incomplete review requires independent validation")
             # A reviewer can finish a pending check, but cannot grant full validation.
             fields["validator_unverified"] = {
                 key: item["evidence"] for key, item in validation["criteria"].items()

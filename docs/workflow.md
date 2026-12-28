@@ -121,11 +121,13 @@ Workspace agent shells get a read-only `git` command. Inspection commands such a
 
 ### Evidence and logs
 
-For workspace runs, the runner gathers configured before-evidence when entering Research, Build or Validate if the attempt lacks a collection index. Collect gathers after-evidence. Empty collector lists require no work. Offline runs skip collectors marked live. Model requests still reach the selected provider in offline mode.
+For workspace runs, the runner gathers configured before-evidence when entering Research, Build or Validate if the attempt lacks a collection index. Collect gathers after-evidence. A collector that references `{target}` in its arguments or environment is skipped when no target is set. Empty collector lists require no work. Offline runs skip collectors marked live. Model requests still reach the selected provider in offline mode.
 
 Terminal stage headings are green. Blue command prefixes show the role, attempt and run ID. Command previews fit the terminal width. Stage logs retain commands and captured output with best-effort credential filtering. Check and collector JSON indexes record arguments and log paths. Use `buildctl diff RUN_ID` to export a captured patch.
 
 ## Review and retries
+
+Both backends stage Reviewer output in `review.pending.md`. The workflow checks the current evidence, verdict and report structure, records the effective route, then atomically renames the staged file to `review.md`. Rejected responses remain unpublished. When Review restarts, the runner archives the previous response and supporting records under `history/`. If publication was interrupted, resume follows the last committed SQLite checkpoint.
 
 Planner returns `READY` or `BLOCKED`. For a ready plan, Validator and Reviewer each assess every criterion in `plan.json` with `PASS`, `FAIL` or `UNVERIFIED` and supporting evidence when their stage runs. A Validator finding goes to Reviewer, who chooses the next action. The runner enforces prerequisites and records the requested verdict, route, reason, unresolved criteria and next action in `routing.json`.
 
@@ -151,6 +153,8 @@ The default is eight automatic revisions. Each automatic retry or escalation sta
 The runner compares unresolved criteria, failure class, prior routes, validation observations and checkout fingerprints since the last manual follow-up. A repeated targeted request or implementation correction without progress escalates to Researcher and Planner. A recurring gap after that investigation or a return to the same failed route through other stages blocks for input. Four matching requests with the same gaps and checkout also block even if evidence wording changes.
 
 For a live readback escalation, unchanged criteria and checkout allow the runner to reuse execution evidence and return directly to Validator after planning. Changed criteria go through Builder and Verify. A successful verification matching the most recent successful execution by Git tree and physical checkout digest reuses that execution and runs fresh validation. A changed implementation requires its own verification and execution.
+
+Validator fingerprints the original `build.md` and `artifacts/` tree before and after its checks. If the files change during validation, resume to validate the current files. Review checks the saved fingerprint before and after dispatch. If it is missing or the contents differ, the runner repeats validation in the same attempt without using a revision. Restore a missing draft or artifact directory before resuming.
 
 Solution validation retries reuse the original Builder files. The `build_attempt` field in `retry.json` identifies their attempt. Builder revisions create a new set of files and preserve earlier versions. Validator writes tests and evidence only in its own `scratch/` directory.
 
@@ -189,4 +193,4 @@ Only workflow version 3 can resume. Earlier run directories remain available for
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
-Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` restores the Markdown from valid saved sections. Missing, malformed or incomplete summary data triggers a fresh summary without repeating the completed workflow. Summary failure leaves the original result available.
+Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` restores the Markdown from valid saved sections. Missing, malformed or incomplete summary data triggers a fresh summary without repeating the completed workflow. The runner validates all seven sections before publishing either Markdown file. Summary failure leaves the original result available.

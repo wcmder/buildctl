@@ -154,7 +154,9 @@ def _request_json(name, method, endpoint, timeout, payload=None):
     deadline = monotonic() + timeout
     url, context, token, limits = connect(name)
     ledger = GATEWAYS / f"{name}.usage.sqlite"
-    request_id = rate_limit.reserve(ledger, limits, limits.estimate(payload), deadline)
+    # Estimate and send the same UTF-8 bytes, including the full tool history.
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    request_id = rate_limit.reserve(ledger, limits, limits.estimate(body), deadline)
     timeout = deadline - monotonic()
     if timeout <= 0:
         raise ValueError("Gateway request timed out waiting for rate limit capacity")
@@ -183,10 +185,8 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         phase = "sending the model request"
         logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
         headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
-        body = None
-        if payload is not None:
+        if body is not None:
             headers["Content-Type"] = "application/json"
-            body = json.dumps(payload).encode()
             logger.debug("POST %s request_bytes=%d", endpoint, len(body))
         refresh_timeout()
         request_socket = connection.sock

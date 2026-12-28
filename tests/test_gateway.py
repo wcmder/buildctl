@@ -11,7 +11,7 @@ from threading import Timer
 import unittest
 from unittest.mock import patch
 
-from buildctl import cli, gateway, rate_limit, runner
+from buildctl import cli, gateway, prompts, rate_limit, runner
 
 
 class GatewayTest(unittest.TestCase):
@@ -24,6 +24,24 @@ class GatewayTest(unittest.TestCase):
         self.profile.write_text('{"base_url":"https://example.invalid/v1"}')
         gateway.connect.cache_clear()
         self.addCleanup(gateway.connect.cache_clear)
+
+    def test_gateway_estimates_and_sends_one_utf8_encoding(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        payload = {"model": "private", "messages": [{"content": "東京 🌍"}]}
+        limits = rate_limit.Limits()
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", limits)), \
+                patch.object(gateway, "HTTPSConnection") as https, \
+                patch.object(rate_limit, "reserve", return_value="request") as reserve, \
+                patch.object(json, "dumps", wraps=json.dumps) as encode:
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"{}"
+            gateway._request_json("office", "POST", "/chat/completions", 30, payload)
+            self.assertEqual(encode.call_count, 1)
+        body = https.return_value.request.call_args.kwargs["body"]
+        self.assertEqual(body, json.dumps(payload, ensure_ascii=False).encode())
+        self.assertEqual(reserve.call_args.args[2], (len(body) + 2) // 3 + 8192)
+        self.assertEqual(limits.estimate(None), 0)
 
     def test_private_workflow(self):
         self.profile.write_text('{"base_url":"https://example.invalid/v1","model":"private","models":{"planner":"reasoning","summarizer":"fast"}}')
@@ -39,7 +57,7 @@ class GatewayTest(unittest.TestCase):
             return real_run(argv, **kwargs)
 
         result = 'PASS\n{"design":{"status":"PASS","evidence":"source"}}\nRecommendation'
-        summary = json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, "done"))
+        summary = json.dumps(dict.fromkeys(prompts.SUMMARY_FIELDS, "done"))
         responses = [{"finish_reason": "tool_calls", "message": {"tool_calls": [
             {"id": "tool1", "type": "function", "function": {"name": "shell",
              "arguments": json.dumps({"command": "pwd"})}}]}}]

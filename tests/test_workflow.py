@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from buildctl import cli, runner
+from buildctl import attempts, cli, prompts, routing, runner, workflow
 
 
 class Workflow(unittest.TestCase):
@@ -41,8 +41,7 @@ class Workflow(unittest.TestCase):
             self.assertTrue(kwargs["offline"])
             self.assertFalse(kwargs["allow_network"])
             summary = f"Outcome for attempt {kwargs['attempt']}"
-            (directory / "summary.md").write_text(summary)
-            return json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, summary))
+            return json.dumps(dict.fromkeys(prompts.SUMMARY_FIELDS, summary))
         self.roles.append(stage)
         answer = next(self.answers)
         if stage == "plan" and answer == "READY":
@@ -61,14 +60,14 @@ class Workflow(unittest.TestCase):
             if outcome == "VALIDATION_INCOMPLETE":
                 answer += "\nPrerequisite: authorized fabric\nRetry limitation: no live access"
             answer += "\n" + body
-        (directory / f"{stage}.md").write_text(answer)
+        (directory / ("review.pending.md" if stage == "review" else f"{stage}.md")).write_text(answer)
         (directory / f"{stage}.log").write_text(answer)
         return answer
 
     def execute(self, *answers, **kwargs):
         self.answers = iter(answers)
-        with patch.object(cli, "agent", self.fake_agent):
-            return cli.execute(self.run_dir, **kwargs)
+        with patch.object(workflow, "agent", self.fake_agent):
+            return workflow.execute(self.run_dir, **kwargs)
 
     def test_state_file_reopened_after_builder(self):
         cli.initialize(self.args, self.run_dir)
@@ -80,8 +79,8 @@ class Workflow(unittest.TestCase):
                 copy.replace(path)
             return self.fake_agent(*args, **kwargs)
         self.answers = iter(["sources", "READY", "built", "BLOCKED"])
-        with patch.object(cli, "agent", build):
-            self.assertEqual(cli.execute(self.run_dir), 1)
+        with patch.object(workflow, "agent", build):
+            self.assertEqual(workflow.execute(self.run_dir), 1)
         self.assertEqual(self.roles.count("build"), 1)
         self.assertEqual(cli.read_state(path)[:2], ("blocked", 1))
 
@@ -94,9 +93,9 @@ class Workflow(unittest.TestCase):
             db = connect(*args, **kwargs)
             db.execute("PRAGMA query_only = ON")
             return db
-        with patch.object(sqlite3, "connect", readonly), patch.object(cli, "agent") as agent:
+        with patch.object(sqlite3, "connect", readonly), patch.object(workflow, "agent") as agent:
             with self.assertRaisesRegex(sqlite3.Error, "state.sqlite.*SQLITE_READONLY"):
-                cli.execute(self.run_dir)
+                workflow.execute(self.run_dir)
             agent.assert_not_called()
         self.assertEqual(cli.read_state(path), before)
 
@@ -107,7 +106,7 @@ class Workflow(unittest.TestCase):
             if kwargs.get("phase") == "after":
                 raise KeyboardInterrupt
 
-        with patch.object(cli, "collect_evidence", side_effect=interrupt_after):
+        with patch.object(workflow, "collect_evidence", side_effect=interrupt_after):
             with self.assertRaises(KeyboardInterrupt):
                 self.execute("research", "READY", "built")
         with closing(sqlite3.connect(self.run_dir / "state.sqlite")) as db:
@@ -129,7 +128,7 @@ class Workflow(unittest.TestCase):
 
     def test_plan_follow_up(self):
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["retry", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["retry", ""]):
             self.execute("research", "BLOCKED\nold", "BLOCKED\nnew", interactive=True)
         for ext in ("log", "md"):
             self.assertIn("old", (self.run_dir / f"attempts/1/plan.{ext}").read_text())
@@ -143,10 +142,110 @@ class Workflow(unittest.TestCase):
         self.args.target = "lab"
         cli.initialize(self.args, self.run_dir)
         meta = json.loads((self.run_dir / "run.json").read_text())
-        prompt = cli.prompt_for("validate", self.run_dir, meta, 1, self.run_dir)
+        prompt = prompts.prompt_for("validate", self.run_dir, meta, 1, self.run_dir)
         self.assertIn("lab -- COMMAND", prompt)
         self.assertNotIn("unless the goal", prompt)
         self.assertEqual(self.execute("research", "READY", "draft", "validated", "PASS\nsolution"), 0)
+
+    def test_collector_requires_target_from_environment_template(self):
+        source = dict(name="probe", argv=[sys.executable, "-c", "import os; print(os.environ['SITE'])"],
+                      env={"SITE": "site-{target}"})
+        for phase, target in (("before", None), ("after", "lab")):
+            runner.collect_evidence(self.source, self.source, self.root, [source], phase=phase,
+                                    attempt=1, offline=True, target=target)
+        before = self.root / "evidence/before"
+        self.assertEqual(json.loads((before / "index.json").read_text())[0]["status"], "skipped")
+        self.assertFalse((before / "probe.log").exists())
+        self.assertEqual((self.root / "evidence/after/probe.log").read_text().strip(), "site-lab")
+
+    def test_changed_solution_during_validation_cannot_save_pass(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        original = self.fake_agent
+
+        def change(*args, **kwargs):
+            report = original(*args, **kwargs)
+            if args[2] == "validate":
+                (args[1] / "build.md").write_text("changed")
+            return report
+
+        with patch.object(self, "fake_agent", change), self.assertRaisesRegex(ValueError, "changed during validation"):
+            self.execute("sources", "READY", "draft", "PASS")
+        self.assertFalse((self.run_dir / "attempts/1/validate.json").exists())
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("validate", 1))
+        self.assertEqual(self.execute("PASS", "PASS\nUpdated"), 0)
+
+    def test_missing_deliverable_on_resume_requires_fresh_validation(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir / "attempts/1"
+        artifact = folder / "artifacts/design.txt"
+        original = self.fake_agent
+
+        def interrupt(*args, **kwargs):
+            if args[2] == "build":
+                artifact.write_text("design")
+            if args[2] == "review":
+                raise KeyboardInterrupt
+            return original(*args, **kwargs)
+
+        with patch.object(self, "fake_agent", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "draft", "PASS")
+        artifact.unlink()
+        with patch.object(runner.gateway, "sandbox_command", return_value=[]), \
+                patch.object(runner.gateway, "run", return_value='FAIL\n{"resource":{"status":"FAIL","evidence":"missing"}}'):
+            def resume(*args, **kwargs):
+                if args[2] == "validate":
+                    return runner.agent(*args, **dict(kwargs, backend_gw="fixture"))
+                return original(*args, **kwargs)
+            with patch.object(self, "fake_agent", resume):
+                self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 1))
+        archived, = folder.glob("history/*/validate.json")
+        self.assertEqual(json.loads(archived.read_text())["outcome"], "PASS")
+        self.assertTrue(archived.with_suffix(".md").is_file())
+        self.assertTrue(archived.with_suffix(".log").is_file())
+        self.assertEqual(json.loads((folder / "validate.json").read_text())["outcome"], "FAIL")
+
+    def test_targeted_retry_rechecks_original_draft_after_review(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        original = self.fake_agent
+
+        def change(*args, **kwargs):
+            answer = original(*args, **kwargs)
+            if args[2] == "review" and kwargs["attempt"] == 2 and answer.startswith("VALIDATION_INCOMPLETE"):
+                (self.run_dir / "attempts/1/build.md").write_text("revised")
+            return answer
+
+        with patch.object(self, "fake_agent", change):
+            self.assertEqual(self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                          "UNVERIFIED", "VALIDATION_INCOMPLETE\nStale", "PASS", "PASS\nFresh"), 0)
+        self.assertEqual(self.roles[-4:], ["validate", "review", "validate", "review"])
+        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "Fresh")
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("complete", 2))
+
+    def test_bad_summary_never_publishes_raw_output(self):
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(workflow, "summarize"):
+            self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        stage, attempt, detail = cli.read_state(self.run_dir / "state.sqlite")
+        codex = self.root / "fake-codex"
+        codex.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                         "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('{}')\n")
+        codex.chmod(0o700)
+        for backend in (None, "fixture"):
+            meta = dict(workflow.load_run(self.run_dir), backend_gw=backend)
+            with self.subTest(backend=backend), patch.object(runner, "codex_executable", return_value=str(codex)), \
+                    patch.object(runner.gateway, "sandbox_command", return_value=[]), \
+                    patch.object(runner.gateway, "run", return_value='{"Completed":"only"}'), \
+                    self.assertRaisesRegex(ValueError, "summary requires"):
+                workflow.summarize(self.run_dir, meta, self.source, stage, attempt, detail)
+            for name in ("summary.md", "attempts/1/summary.md", "attempts/1/summary.json"):
+                self.assertFalse((self.run_dir / name).exists())
+        self.assertEqual(self.execute(), 1)
+        self.assertIn("## Impact", (self.run_dir / "summary.md").read_text())
 
     def test_snapshots_and_redaction(self):
         sandbox = self.root / "mock-codex"
@@ -167,17 +266,104 @@ class Workflow(unittest.TestCase):
 
     def test_known_fix_then_success(self):
         cli.initialize(self.args, self.run_dir)
-        real_verify = cli.verify
+        real_verify = workflow.verify
 
         def verify(workspace, source, evidence, checks, **kwargs):
             if kwargs["attempt"] == 2:
                 checks = [dict(name="unit", argv=["true"])]
             return real_verify(workspace, source, evidence, checks, **kwargs)
 
-        with patch.object(cli, "verify", verify):
+        with patch.object(workflow, "verify", verify):
             self.assertEqual(self.execute("research", "READY", "built", "CHANGES_REQUESTED",
                                           "fixed", "SUCCEEDED", "validated", "PASS"), 0)
         self.assertEqual(self.roles[-4:], ["build", "execute", "validate", "review"])
+
+    def check_review_publication(self, backend):
+        self.args.check_mode = "read-only"
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir / "attempts/1"
+        stub = self.root / "reviewer"
+        response = self.root / "response"
+        stub.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str(response)!r}).read_text())
+""")
+        stub.chmod(0o700)
+        original = self.fake_agent
+
+        def dispatch(*args, **kwargs):
+            if args[2] != "review":
+                return original(*args, **kwargs)
+            with patch.object(runner, "codex_executable", return_value=str(stub)), \
+                    patch.object(runner.gateway, "sandbox_command", return_value=[]), \
+                    patch.object(runner.gateway, "run", return_value=response.read_text()):
+                return runner.agent(*args, **dict(kwargs, backend_gw=backend))
+
+        with patch.object(self, "fake_agent", dispatch):
+            for report, message in [("PASS", "agent report must begin"), ("BLOCKED\n{}", "every planned criterion")]:
+                response.write_text(report)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.execute("sources", "READY", "built")
+                self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
+                for name in ("review.md", "review.json", "routing.json"):
+                    self.assertFalse((folder / name).exists(), name)
+                self.assertEqual((folder / "review.pending.md").read_text(), report)
+            valid = 'BLOCKED\n{"resource":{"status":"FAIL","evidence":"check failed"}}\nenvironment\nRestore fixture'
+            response.write_text(valid)
+            self.assertEqual(self.execute(), 1)
+        self.assertEqual((folder / "review.md").read_text(), valid)
+        self.assertFalse((folder / "review.pending.md").exists())
+        self.assertEqual({p.read_text() for p in folder.glob("history/*/review.pending.md")}, {"PASS", "BLOCKED\n{}"})
+        self.assertEqual(self.roles.count("build"), 1)
+
+    def test_codex_review_publication(self):
+        self.check_review_publication(None)
+
+    def test_gateway_review_publication(self):
+        self.check_review_publication("fixture")
+
+    def test_changed_staged_report_cannot_replace_accepted_verdict(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        original = self.fake_agent
+
+        def change(*args, **kwargs):
+            report = original(*args, **kwargs)
+            if args[2] == "review":
+                (args[1] / "review.pending.md").write_text("PASS")
+            return report
+
+        with patch.object(self, "fake_agent", change), self.assertRaisesRegex(ValueError, "Staged review changed"):
+            self.execute("sources", "READY", "draft", "FAIL", "BLOCKED")
+        folder = self.run_dir / "attempts/1"
+        self.assertFalse((folder / "review.md").exists())
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual((folder / "review.md").read_text().splitlines()[0], "BLOCKED")
+
+    def test_interrupted_review_publication_retries_review_only(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir / "attempts/1"
+        replace = Path.replace
+
+        def interrupt(path, destination):
+            if destination == folder / "review.md":
+                raise KeyboardInterrupt
+            return replace(path, destination)
+
+        with patch.object(Path, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "draft", "PASS", "PASS\nFirst answer")
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
+        self.assertFalse((folder / "review.md").exists())
+        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(self.roles[-2:], ["review", "review"])
+        self.assertEqual((folder / "review.md").read_text().splitlines()[0], "BLOCKED")
+        archived, = folder.glob("history/*/review.pending.md")
+        self.assertIn("First answer", archived.read_text())
+        self.assertEqual(json.loads((archived.parent / "routing.json").read_text())["outcome"], "PASS")
 
     def test_agent_log_and_report(self):
         codex = self.root / "fake-codex"
@@ -193,7 +379,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 report = runner.agent(self.source, self.root, "review", "inspect", None, 10, attempt=1)
                 self.assertNotIn("hidden", report)
                 self.assertNotIn("hidden", (self.root / "review.log").read_text())
-        self.assertEqual(len(list(self.root.glob("history/*/review.md"))), 1)
+        self.assertFalse((self.root / "review.md").exists())
+        self.assertEqual(len(list(self.root.glob("history/*/review.pending.md"))), 1)
 
     def test_target_aliases(self):
         self.args.project.write_text('target_aliases={"Test Lab"="test"}\nlive_targets=["test"]')
@@ -250,40 +437,40 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         evidence = self.run_dir / "attempts/1"
         (evidence / "review.md").unlink()
         stage, attempt, detail = cli.read_state(self.run_dir / "state.sqlite")
-        self.assertIn("validation incomplete", cli.state_detail(self.run_dir, stage, attempt, detail))
-        with patch.object(cli, "agent", side_effect=AssertionError("unexpected dispatch")):
-            self.assertEqual(cli.execute(self.run_dir), 0)
+        self.assertIn("validation incomplete", workflow.state_detail(self.run_dir, stage, attempt, detail))
+        with patch.object(workflow, "agent", side_effect=AssertionError("unexpected dispatch")):
+            self.assertEqual(workflow.execute(self.run_dir), 0)
         self.assertIn("VALIDATION_INCOMPLETE", (self.run_dir / "summary.md").read_text())
 
     def test_uncertain_review_prompt_only_offers_blocked(self):
         self.live_run()
         self.assertEqual(self.execute("sources", "READY", "built", "UNKNOWN", "UNVERIFIED", "BLOCKED"), 1)
         evidence = self.run_dir / "attempts/1"
-        prompt = cli.prompt_for("review", self.run_dir, cli.load_run(self.run_dir), 1, evidence)
+        prompt = prompts.prompt_for("review", self.run_dir, workflow.load_run(self.run_dir), 1, evidence)
         self.assertIn("only allowed verdicts for this attempt are BLOCKED.", prompt)
         self.assertNotIn("Put PASS,", prompt)
         self.assertNotIn("Additional allowed verdicts", prompt)
 
     def test_summary_points_to_original_deliverables_on_validation_retry(self):
         original = self.fake_agent
-        prompts = []
+        captured = []
         def capture(*args, **kwargs):
             if args[2] == "summary":
-                prompts.append(args[3])
+                captured.append(args[3])
             return original(*args, **kwargs)
         with patch.object(self, "fake_agent", capture):
             self.args.solution_only = True
             cli.initialize(self.args, self.run_dir)
             self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
                                           "validated", "PASS\nAnswer"), 0)
-        self.assertIn(str(self.run_dir / "attempts/1/artifacts"), prompts[-1])
+        self.assertIn(str(self.run_dir / "attempts/1/artifacts"), captured[-1])
 
     def test_failed_solution_prompt_excludes_incomplete_instructions(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "FAIL", "BLOCKED"), 1)
         evidence = self.run_dir / "attempts/1"
-        prompt = cli.prompt_for("review", self.run_dir, cli.load_run(self.run_dir), 1, evidence)
+        prompt = prompts.prompt_for("review", self.run_dir, workflow.load_run(self.run_dir), 1, evidence)
         self.assertNotIn("VALIDATION_INCOMPLETE", prompt)
         self.assertIn("CHANGES_REQUESTED", prompt)
 
@@ -305,12 +492,12 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.execute("research", "BLOCKED")
         evidence = self.run_dir / "attempts/1"
         (evidence / "summary.json").unlink()
-        response = json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, "plain\x1btext"))
-        with patch.object(cli, "agent", return_value=response) as agent:
+        response = json.dumps(dict.fromkeys(prompts.SUMMARY_FIELDS, "plain\x1btext"))
+        with patch.object(workflow, "agent", return_value=response) as agent:
             for _ in range(2):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    self.assertEqual(cli.execute(self.run_dir), 1)
+                    self.assertEqual(workflow.execute(self.run_dir), 1)
                 self.assertIn(r"plain\x1btext", output.getvalue())
                 self.assertNotIn("plain\x1btext", output.getvalue())
             agent.assert_called_once()
@@ -320,8 +507,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.execute("research", "BLOCKED"), 1)
         summary = self.run_dir / "summary.md"
         self.assertIn("Status — BLOCKED", summary.read_text())
-        with patch.object(cli, "agent") as agent:
-            self.assertEqual(cli.execute(self.run_dir), 1)
+        with patch.object(workflow, "agent") as agent:
+            self.assertEqual(workflow.execute(self.run_dir), 1)
             agent.assert_not_called()
 
     def test_invalid_manifest_types(self):
@@ -351,14 +538,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.assertIn("Impact", json.loads(marker.read_text())["sections"])
         report = directory / "summary.md"
         report.unlink()
-        with patch.object(cli, "agent") as agent:
-            self.assertEqual(cli.execute(self.run_dir), 1)
+        with patch.object(workflow, "agent") as agent:
+            self.assertEqual(workflow.execute(self.run_dir), 1)
             agent.assert_not_called()
         self.assertIn("Status — BLOCKED", report.read_text())
 
     def test_summary_failure_preserves_result(self):
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "summarize", side_effect=ValueError("empty summary")):
+        with patch.object(workflow, "summarize", side_effect=ValueError("empty summary")):
             self.assertEqual(self.execute("research", "BLOCKED"), 1)
         self.assertEqual(self.execute(), 1)
         self.assertTrue((self.run_dir / "summary.md").exists())
@@ -367,24 +554,24 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         from buildctl.handoffs import handoff
         run = self.root
         (run / "plan.json").write_text(json.dumps({"criteria": ["diagram"]}))
-        handoff("validate", 'UNVERIFIED\n{"diagram":{"status":"UNVERIFIED","evidence":"pending review"}}',
+        validation = handoff("validate", 'UNVERIFIED\n{"diagram":{"status":"UNVERIFIED","evidence":"pending review"}}',
                 run, run, "UNVERIFIED")
         result = handoff("review", 'VALIDATION_INCOMPLETE\n{"diagram":{"status":"PASS","evidence":"verified both files"}}\nPrerequisite: lab\nRetry limitation: no lab access\nUse the design.',
-                         run, run, "VALIDATION_INCOMPLETE")
+                         run, run, "VALIDATION_INCOMPLETE", validation=validation)
         self.assertEqual(result["validator_unverified"]["diagram"], "pending review")
         self.assertEqual(result["criteria"]["diagram"]["status"], "PASS")
         self.assertEqual(result["outcome"], "VALIDATION_INCOMPLETE")
 
     def test_summary_requires_impact(self):
-        sections = dict.fromkeys(cli.SUMMARY_FIELDS, "observed")
+        sections = dict.fromkeys(prompts.SUMMARY_FIELDS, "observed")
         del sections["Impact"]
         with self.assertRaisesRegex(ValueError, "Impact"):
-            cli.publish_summary(self.run_dir, "complete", 1, "COMPLETE", sections)
+            workflow.publish_summary(self.run_dir, "complete", 1, "COMPLETE", sections)
 
     def test_interactive_review_error_retry(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["correct verdict", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["correct verdict", ""]):
             self.assertEqual(self.execute("research", "READY", "draft", "validated", "INVALID",
                                           "PASS\nRecommendation", interactive=True), 0)
         self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "review"])
@@ -392,7 +579,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
 
     def test_goal_history(self):
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["More detail\nSecond line", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["More detail\nSecond line", ""]):
             self.execute("research", "BLOCKED", "BLOCKED", interactive=True)
         self.execute()
         history = (self.run_dir / "goal.md").read_text()
@@ -407,14 +594,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_interrupted_publication_does_not_leave_a_blocked_solution(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        checkpoint = cli.checkpoint
+        checkpoint = workflow.checkpoint
 
         def interrupt(path, stage, *args):
             if stage == "complete":
                 raise KeyboardInterrupt
             checkpoint(path, stage, *args)
 
-        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nOld result")
         self.assertEqual(self.execute("BLOCKED"), 1)
         self.assertFalse((self.run_dir / "solution.md").exists())
@@ -423,35 +610,35 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_repeated_review_discards_uncommitted_validation_route(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        checkpoint = cli.checkpoint
+        checkpoint = workflow.checkpoint
 
         def interrupt(path, stage, attempt, *args):
             if attempt == 2:
                 raise KeyboardInterrupt
             checkpoint(path, stage, attempt, *args)
 
-        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED")
         second = self.run_dir / "attempts/2"
-        self.assertEqual(cli.solution_build_dir(second).name, "1")
+        self.assertEqual(attempts.solution_build_dir(second).name, "1")
         self.assertEqual(self.execute("CHANGES_REQUESTED", "new draft", "PASS", "PASS\nDone"), 0)
-        self.assertEqual(cli.solution_build_dir(second), second)
+        self.assertEqual(attempts.solution_build_dir(second), second)
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/2/retry.json")))
-        self.assertEqual(cli.routing.counters(second)["targeted_retries"], 0)
+        self.assertEqual(routing.record(second, "routing")["targeted_retries"], 0)
 
     def test_saved_executor_failure_resumes_at_collection(self):
         self.live_run()
-        checkpoint = cli.checkpoint
+        checkpoint = workflow.checkpoint
 
         def interrupt(path, stage, *args):
             if stage == "collect":
                 raise KeyboardInterrupt
             checkpoint(path, stage, *args)
 
-        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "built", "RETRYABLE")
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[0], "validate")
-        with patch.object(cli, "collect_evidence", wraps=cli.collect_evidence) as collect:
+        with patch.object(workflow, "collect_evidence", wraps=workflow.collect_evidence) as collect:
             self.assertEqual(self.execute("BLOCKED"), 1)
             self.assertEqual(collect.call_args.kwargs["phase"], "after")
         self.assertEqual(self.roles, ["research", "plan", "build", "execute", "review"])
@@ -481,8 +668,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("execute"), 1)
         self.assertEqual(self.roles.count("build"), 1)
         third = self.run_dir / "attempts/3"
-        self.assertEqual(cli.routing.execution(third), "SUCCEEDED")
-        route = cli.routing.record(third, "routing")
+        self.assertEqual(routing.execution(third), "SUCCEEDED")
+        route = routing.record(third, "routing")
         self.assertEqual(route["research_escalations"], 1)
         self.assertEqual(route["automatic_revisions"], 2)
 
@@ -492,7 +679,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                                       "CHANGES_REQUESTED", "same checkout", "PASS", "PASS"), 0)
         self.assertEqual(self.roles.count("execute"), 1)
         self.assertEqual(self.roles.count("validate"), 2)
-        self.assertEqual(cli.routing.record(self.run_dir / "attempts/2", "reuse")["source_attempt"], 1)
+        self.assertEqual(routing.record(self.run_dir / "attempts/2", "reuse")["source_attempt"], 1)
 
     def test_changed_build_gets_fresh_execution(self):
         self.live_run()
@@ -512,16 +699,16 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.execute("sources", "READY", "built", "UNKNOWN", "PASS", "PASS")
         self.assertEqual(self.execute("BLOCKED"), 1)
         readback = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"fresh target state"}'
-        with patch.object(cli, "prompt_multiline", side_effect=["retry execution", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["retry execution", ""]):
             self.assertEqual(self.execute(readback, "PASS", interactive=True), 0)
         self.assertEqual(self.roles.count("execute"), 1)
         evidence = self.run_dir / "attempts/2"
-        self.assertEqual(cli.routing.record(evidence, "execute")["outcome"], "UNKNOWN")
-        self.assertEqual(cli.routing.execution(evidence), "COMPLETED")
+        self.assertEqual(routing.record(evidence, "execute")["outcome"], "UNKNOWN")
+        self.assertEqual(routing.execution(evidence), "COMPLETED")
 
     def test_resumed_validation_replaces_stale_no_effect_readback(self):
         self.live_run()
-        checkpoint = cli.checkpoint
+        checkpoint = workflow.checkpoint
 
         def interrupt(path, stage, *args):
             if stage == "collect":
@@ -529,14 +716,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             checkpoint(path, stage, *args)
 
         first = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"empty queue"}'
-        with patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "built", "UNKNOWN", first)
         evidence = self.run_dir / "attempts/1"
-        self.assertEqual(cli.routing.execution(evidence), "NO_EFFECT")
+        self.assertEqual(routing.execution(evidence), "NO_EFFECT")
         fresh = 'FAIL\nReconciliation: {"status":"PARTIAL","pending":true,"evidence":"operation in progress"}'
         with self.assertRaisesRegex(ValueError, "agent report must begin with BLOCKED"):
             self.execute(fresh, "EXECUTION_REQUIRED")
-        self.assertEqual(cli.routing.execution(evidence), "PARTIAL")
+        self.assertEqual(routing.execution(evidence), "PARTIAL")
         archived, = (evidence / "history").glob("*/reconciliation.json")
         self.assertEqual(json.loads(archived.read_text())["outcome"], "NO_EFFECT")
         self.assertEqual(self.execute("BLOCKED"), 1)
@@ -550,7 +737,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         partial = 'FAIL\nReconciliation: {"status":"PARTIAL","pending":false,"evidence":"one step missing"}'
         self.assertEqual(self.execute(partial, "BLOCKED"), 1)
         self.assertEqual(self.roles.count("execute"), 1)
-        self.assertEqual(cli.routing.execution(self.run_dir / "attempts/1"), "PARTIAL")
+        self.assertEqual(routing.execution(self.run_dir / "attempts/1"), "PARTIAL")
 
     def test_confirmed_no_effect_needs_reviewer_retry(self):
         self.live_run()
@@ -563,9 +750,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.live_run(limit=0)
         self.assertEqual(self.execute("sources", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED"), 1)
         first = self.run_dir / "attempts/1"
-        self.assertEqual(cli.routing.follow_up(vars(self.args), first, "retry execution"), "execute")
-        self.assertEqual(cli.routing.follow_up(vars(self.args), first, "retry"), "plan")
-        with patch.object(cli, "prompt_multiline", side_effect=["Change the deployment plan before proceeding", ""]):
+        self.assertEqual(routing.follow_up(vars(self.args), first, "retry execution"), "execute")
+        self.assertEqual(routing.follow_up(vars(self.args), first, "retry"), "plan")
+        with patch.object(workflow, "prompt_multiline", side_effect=["Change the deployment plan before proceeding", ""]):
             self.assertEqual(self.execute("BLOCKED", interactive=True), 1)
         self.assertEqual(self.roles[-1], "plan")
         self.assertEqual(self.roles.count("execute"), 1)
@@ -573,11 +760,11 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_follow_up_budget_counts_only_automatic_revisions(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["Add a diagram", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["Add a diagram", ""]):
             self.assertEqual(self.execute("sources", "READY", "draft", "PASS", "PASS\nDesign",
                                           "READY", "draft", "FAIL", "CHANGES_REQUESTED",
                                           "fixed", "PASS", "PASS\nUpdated", interactive=True), 0)
-        route = cli.routing.record(self.run_dir / "attempts/3", "routing")
+        route = routing.record(self.run_dir / "attempts/3", "routing")
         self.assertEqual((route["attempt"], route["manual_followups"], route["automatic_revisions"]), (3, 1, 1))
 
     def test_alternating_routes_stop_without_progress(self):
@@ -587,7 +774,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.execute("sources", "READY", "draft", "FAIL", "CHANGES_REQUESTED",
                                       "draft", "FAIL", "PLAN_REQUIRED", "READY", "draft",
                                       "FAIL", "CHANGES_REQUESTED"), 1)
-        route = cli.routing.record(self.run_dir / "attempts/3", "routing")
+        route = routing.record(self.run_dir / "attempts/3", "routing")
         self.assertEqual(route["requested"], "CHANGES_REQUESTED")
         self.assertEqual(route["outcome"], "BLOCKED")
         self.assertFalse(route["budget_exhausted"])
@@ -595,7 +782,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_direct_readback_retry(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "verify", wraps=cli.verify) as checks:
+        with patch.object(workflow, "verify", wraps=workflow.verify) as checks:
             self.assertEqual(self.execute("research", "READY", "built", "SUCCEEDED",
                                           "UNVERIFIED", "VALIDATION_REQUIRED", "validated", "PASS"), 0)
             checks.assert_called_once()
@@ -631,7 +818,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         self.assertFalse((self.run_dir / "attempts/2").exists())
-        decision = cli.routing.record(self.run_dir / "attempts/1", "routing")
+        decision = routing.record(self.run_dir / "attempts/1", "routing")
         self.assertEqual(decision["requested"], "VALIDATION_REQUIRED")
         self.assertEqual(decision["outcome"], "BLOCKED")
         self.assertEqual(decision["next_stage"], "blocked")
@@ -645,15 +832,15 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 raise KeyboardInterrupt
             return self.fake_agent(*args, **kwargs)
         self.answers = iter(["research", "READY", "built"])
-        with patch.object(cli, "agent", interrupt), self.assertRaises(KeyboardInterrupt):
-            cli.execute(self.run_dir)
+        with patch.object(workflow, "agent", interrupt), self.assertRaises(KeyboardInterrupt):
+            workflow.execute(self.run_dir)
         self.assertEqual(self.execute("UNVERIFIED", "BLOCKED"), 1)
         self.assertEqual(self.roles[-2:], ["validate", "review"])
 
     def test_new_evidence_restarts_research(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["New evidence from the lab", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["New evidence from the lab", ""]):
             self.execute("research", "BLOCKED", "new sources", "BLOCKED", interactive=True)
         self.assertEqual(self.roles, ["research", "plan", "research", "plan"])
 
@@ -721,7 +908,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             cli.main()
         for flags, seconds in [(["--timeout", "60"], 3600), ([], 10)]:
             with patch.object(sys, "argv", argv[:-1] + flags), \
-                    patch.object(cli, "agent", side_effect=TimeoutError("test")) as agent:
+                    patch.object(workflow, "agent", side_effect=TimeoutError("test")) as agent:
                 self.assertEqual(cli.main(), 1)
                 self.assertEqual(agent.call_args.args[5], seconds)
 
@@ -764,8 +951,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         del meta["workflow_version"]
         for saved in (meta, dict(meta, workflow_version=2)):
             path.write_text(json.dumps(saved))
-            with patch.object(cli, "agent") as agent, self.assertRaisesRegex(ValueError, "Unsupported run"):
-                cli.execute(self.run_dir)
+            with patch.object(workflow, "agent") as agent, self.assertRaisesRegex(ValueError, "Unsupported run"):
+                workflow.execute(self.run_dir)
             agent.assert_not_called()
 
     def test_ignored_change_during_verify_stops_dispatch(self):
@@ -775,7 +962,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             return True
         (self.source / ".git/info/exclude").write_text("generated\n")
         (self.source / "generated").write_text("original")
-        with patch.object(cli, "verify", changed), self.assertRaisesRegex(ValueError, "changed the checkout"):
+        with patch.object(workflow, "verify", changed), self.assertRaisesRegex(ValueError, "changed the checkout"):
             self.execute("sources", "READY", "built")
         self.assertEqual(self.roles, ["research", "plan", "build"])
         self.assertFalse((self.run_dir / "attempts/1/execute.json").exists())
@@ -786,7 +973,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.project.write_text('target_aliases = {"test lab" = "lab"}\n' + self.args.project.read_text())
         cli.initialize(self.args, self.run_dir)
         meta = json.loads((self.run_dir / "run.json").read_text())
-        prompt = cli.prompt_for("research", self.run_dir, meta, 1, self.run_dir)
+        prompt = prompts.prompt_for("research", self.run_dir, meta, 1, self.run_dir)
         self.assertIn("Offline target context: lab.", prompt)
         self.assertEqual((self.run_dir / "goal.md").read_text().strip(), self.args.goal)
 
@@ -794,8 +981,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
-        with patch.object(cli, "prompt_multiline", return_value="Revise plan"), \
-                patch.object(cli, "checkpoint", side_effect=OSError("write failed")), \
+        with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(workflow, "checkpoint", side_effect=OSError("write failed")), \
                 self.assertRaisesRegex(OSError, "write failed"):
             self.execute(interactive=True)
         self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "First solution")
@@ -808,29 +995,29 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.max_revisions = 0
         cli.initialize(self.args, self.run_dir)
         self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED")
-        with patch.object(cli, "prompt_multiline", return_value="retry"), \
-                patch.object(cli, "checkpoint", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+        with patch.object(workflow, "prompt_multiline", return_value="retry"), \
+                patch.object(workflow, "checkpoint", side_effect=OSError("interrupted")), self.assertRaises(OSError):
             self.execute(interactive=True)
         second = self.run_dir / "attempts/2"
         self.assertTrue((second / "retry.json").exists())
-        with patch.object(cli, "prompt_multiline", side_effect=["New evidence", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["New evidence", ""]):
             self.assertEqual(self.execute("sources", "READY", "new draft", "validated",
                                           "PASS\nUpdated solution", interactive=True), 0)
-        self.assertEqual(cli.solution_build_dir(second), second)
+        self.assertEqual(attempts.solution_build_dir(second), second)
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/2/retry.json")))
 
     def test_follow_up_recovers_after_checkpoint(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
-        checkpoint = cli.checkpoint
+        checkpoint = workflow.checkpoint
 
         def interrupt(*args):
             checkpoint(*args)
             raise KeyboardInterrupt
 
-        with patch.object(cli, "prompt_multiline", return_value="Revise plan"), \
-                patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute(interactive=True)
         self.assertEqual(self.execute("BLOCKED"), 1)
         self.assertEqual((self.run_dir / "goal.md").read_text().count("Revise plan"), 1)
@@ -855,7 +1042,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_follow_up_preserves_previous_solution(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        with patch.object(cli, "prompt_multiline", side_effect=["Revise plan", ""]):
+        with patch.object(workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
             self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution",
                          "BLOCKED", interactive=True)
         self.assertEqual((self.run_dir / "attempts/1/solution.md").read_text().strip(), "First solution")

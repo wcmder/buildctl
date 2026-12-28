@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from buildctl import routing
+from buildctl.evidence import ReviewEvidence
 from buildctl.handoffs import save
 
 
@@ -48,7 +49,7 @@ class Routing(unittest.TestCase):
             folder = self.run / "attempts" / str(n)
             folder.mkdir(exist_ok=True)
             save(folder, "verify", "PASS", checkout_sha256=str(n))
-            result = routing.decide(self.live, folder, data, "")
+            result = routing.decide(self.live, ReviewEvidence(folder), data, "")
             self.assertEqual(result["outcome"], "CHANGES_REQUESTED")
 
     def test_rewording_alone_does_not_allow_unbounded_retries(self):
@@ -57,7 +58,7 @@ class Routing(unittest.TestCase):
             folder.mkdir(exist_ok=True)
             data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
                         criteria={"a": {"status": "UNVERIFIED", "evidence": f"check {n}"}})
-            result = routing.decide(self.live, folder, data, "")
+            result = routing.decide(self.live, ReviewEvidence(folder), data, "")
             self.assertEqual(result["outcome"], "BLOCKED" if n == 4 else "VALIDATION_REQUIRED")
 
     def test_fourth_request_blocks_even_when_latest_observation_repeats(self):
@@ -66,7 +67,7 @@ class Routing(unittest.TestCase):
             folder.mkdir(exist_ok=True)
             data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
                         criteria={"a": {"status": "UNVERIFIED", "evidence": observation}})
-            result = routing.decide(self.live, folder, data, "")
+            result = routing.decide(self.live, ReviewEvidence(folder), data, "")
             self.assertEqual(result["outcome"], "BLOCKED" if n == 4 else "VALIDATION_REQUIRED")
 
     def test_exhausted_research_escalation_cannot_shortcut_to_execution(self):
@@ -102,7 +103,7 @@ class Routing(unittest.TestCase):
             with self.subTest(requested=requested):
                 data = dict(outcome=requested, failure="implementation",
                             criteria={"a": {"status": "FAIL", "evidence": "observed"}})
-                result = routing.decide(dict(self.live, max_revisions=0), self.first, data, "")
+                result = routing.decide(dict(self.live, max_revisions=0), ReviewEvidence(self.first), data, "")
                 self.assertEqual(result["requested"], requested)
                 self.assertEqual(result["outcome"], "BLOCKED")
                 self.assertTrue(result["budget_exhausted"])

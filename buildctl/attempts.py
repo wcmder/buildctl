@@ -3,6 +3,7 @@
 import shutil
 
 from . import routing
+from .evidence import record
 from .handoffs import save
 from .runner import archive_existing, redact
 
@@ -14,7 +15,7 @@ RETRY_BY_STAGE = {stage: route for route, stage in routing.DIRECT_RETRIES.items(
 
 
 def solution_build_dir(evidence):
-    source = routing.record(evidence, "retry").get("build_attempt")
+    source = record(evidence, "retry").get("build_attempt")
     return evidence.parent / str(source) if source is not None else evidence
 
 
@@ -78,11 +79,20 @@ def publish_goal(run, evidence, solution_only):
         pending.replace(run / "goal.md")
 
 
+def publish_review(evidence, report):
+    """Promote only the response accepted by the workflow under the run lock."""
+    pending = evidence / "review.pending.md"
+    if pending.is_symlink() or pending.read_text().strip() != report.strip():
+        raise ValueError("Staged review changed before publication. Resume to repeat Review.")
+    pending.replace(evidence / "review.md")
+
+
 def prepare_stage(meta, evidence, stage):
     """Archive artifacts that could have been staged before a failed checkpoint."""
     pending = []
     if stage == "review":
-        pending = [evidence.parent / str(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json"]
+        pending = [evidence.parent / str(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
+                   evidence / "review.md", evidence / "review.pending.md", evidence / "review.log"]
         if meta["solution_only"]:
             pending.append(evidence.parent.parent / "solution.md")
     if stage == "verify":

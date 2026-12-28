@@ -40,3 +40,54 @@ def recovery(message):
 
 def warn(message):
     recovery(f"[WARNING] {message}")
+
+
+def prompt_multiline(label, *, empty_exits=False, retry=False):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return input(label).strip()
+
+    from prompt_toolkit import prompt
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+
+    bindings = KeyBindings()
+
+    @bindings.add("c-d")
+    @bindings.add("c-m")
+    def submit(event):
+        event.current_buffer.validate_and_handle()
+
+    @bindings.add("c-j")
+    @bindings.add("escape", "c-m")
+    def newline(event):
+        event.current_buffer.insert_text("\n")
+
+    # Preserve prompt-toolkit's bindings when the terminal reports Ctrl keys as CSI-u.
+    extended_keys = {
+        f"\x1b[{ord(letter)};5u": ANSI_SEQUENCES[chr(ord(letter) - 96)]
+        for letter in "abcdefghijklmnopqrstuvwxyz"
+    }
+    extended_keys.update({
+        "\x1b[13;2u": Keys.ControlJ,
+        "\x1b[27;2;13~": Keys.ControlJ,
+        "\x1b[27u": Keys.Escape,
+    })
+    original_keys = {sequence: ANSI_SEQUENCES.get(sequence) for sequence in extended_keys}
+    ANSI_SEQUENCES.update(extended_keys)
+    print("Enter submits. Shift+Enter or Ctrl+J adds a line."
+          + (" Submit a blank follow-up to exit." if empty_exits else ""))
+    try:
+        # Request distinct modified keys and restore the terminal's prior mode on exit.
+        sys.stdout.write("\x1b[>1u")
+        sys.stdout.flush()
+        message = [("ansired", label)] if retry else label
+        return prompt(message, multiline=True, key_bindings=bindings).strip()
+    finally:
+        sys.stdout.write("\x1b[<u")
+        sys.stdout.flush()
+        for sequence, original in original_keys.items():
+            if original is None:
+                del ANSI_SEQUENCES[sequence]
+            else:
+                ANSI_SEQUENCES[sequence] = original

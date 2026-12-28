@@ -108,6 +108,26 @@ class RateLimitTest(unittest.TestCase):
                 rate_limit.reserve(self.ledger, limits, 1, float("inf"))
         self.assertFalse(self.ledger.exists())
 
+    def test_quota_only_orders_rows_when_waiting_for_capacity(self):
+        limits = rate_limit.Limits(3, 100)
+        statements = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(sqlite3, "connect", trace), \
+                patch.object(rate_limit.time, "time", side_effect=[100, 110, 120, 130, 170]), \
+                patch.object(rate_limit.time, "sleep") as sleep:
+            for cost in (20, 30, 50):
+                rate_limit.reserve(self.ledger, limits, cost, float("inf"))
+            self.assertFalse(any("ORDER BY" in sql for sql in statements))
+            rate_limit.reserve(self.ledger, limits, 45, float("inf"))
+            sleep.assert_called_once_with(40)
+            self.assertEqual(sum("ORDER BY" in sql for sql in statements), 1)
+
     def test_reported_usage_and_timeout(self):
         limits = rate_limit.Limits(120, 100)
         first = rate_limit.reserve(self.ledger, limits, 80, float("inf"))

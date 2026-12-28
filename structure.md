@@ -1,5 +1,7 @@
 # buildctl structure and development rules
 
+Use this document as the development standard for changes to buildctl. [AGENTS.md](AGENTS.md) directs coding agents here. The [workflow guide](docs/workflow.md) describes the same behavior for CLI users.
+
 ## Purpose
 
 `buildctl` is a goal-driven CLI for research, solution design, software development and Infrastructure as Code across multiple vendors. It coordinates research, planning, implementation, validation, and independent review against a user-defined goal. Projects can target vendors such as Versa or Cisco and can use different repositories, lab layouts, APIs, credentials, and validation tools.
@@ -23,10 +25,13 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 | Path | Responsibility |
 | --- | --- |
-| `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, stage dispatch, checkpoint commits and result locations. |
+| `buildctl/cli.py` | Command-line setup, project loading, user input and run initialization. |
+| `buildctl/workflow.py` | Dispatch stages, manage the run lock, commit checkpoints, resume interrupted runs and publish results. |
+| `buildctl/prompts.py` | Assemble agent instructions, report formats and guidance for eligible Reviewer verdicts. |
+| `buildctl/evidence.py` | Read saved reports and share them within one decision, including history for budgets and loop detection. |
 | `buildctl/storage.py` | Short-lived SQLite connections, workflow state reads, write checks and database diagnostics. |
-| `buildctl/terminal.py` | Escape untrusted display text and keep terminal formatting separate from raw patch exports. |
-| `buildctl/verification.py` | Fingerprint checkout files, including ignored content and internal symlink targets, alongside the Git tree. |
+| `buildctl/terminal.py` | Handle multiline terminal input, escape untrusted display text and keep terminal formatting separate from raw patch exports. |
+| `buildctl/verification.py` | Fingerprint the physical checkout alongside the Git tree and verify solution drafts and deliverables. |
 | `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and reconciliation evidence. |
 | `buildctl/routing.py` | Stage selection, allowed verdicts, follow-up classification, execution reuse decisions, retry accounting, loop detection and effective routing records. |
 | `buildctl/attempts.py` | Prepare attempts, copy verified evidence, publish committed follow-ups and archive incomplete transitions. |
@@ -61,7 +66,22 @@ Builder edits the checkout offline. Verify always runs offline. Only Executor ma
 
 With a checkout, runs follow Researcher → Planner → Builder → Validator → Collect → Reviewer. Standalone runs skip Collect.
 
-When present, the target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
+When present, the target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. Validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
+
+Fingerprint the original Builder draft and the entire deliverable tree before and after validation. Save the matching fingerprint as `solution_sha256` in `validate.json`. Check it before and after Review, including on resume and targeted retries. A missing or stale fingerprint requires fresh validation in the same attempt before either completion verdict can be accepted.
+
+### Review decision order
+
+1. **Determine eligibility.** `routing.allowed_verdicts` supplies the list for the Reviewer prompt. When the report returns, `workflow.review_decision` reads fresh evidence and checks the verdict against the list again. Stage the response in `review.pending.md`. Reject an ineligible verdict before publishing `review.md`, saving a structured review or advancing the attempt.
+2. **Validate the report.** `handoffs.py` checks every planned criterion and its supporting evidence. A passing report must mark every criterion `PASS`. A completed solution must include a recommendation.
+3. **Resolve the route.** `routing.decide` records the Reviewer's `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage` after the revision budget is applied. Dispatch the effective route. Preserve the reason for any override in `routing.json`.
+4. **Commit the transition.** After the decision is recorded, atomically promote the staged response to `review.md`. Prepare artifacts under the run lock, then checkpoint the destination in SQLite. Resume from the committed stage and attempt. The summary must preserve the effective verdict, including incomplete validation.
+
+| Mode | Minimum evidence for an eligible `PASS` |
+| --- | --- |
+| Offline implementation | A nonempty set of automated checks with every exit code zero |
+| Live implementation | Passing automated checks, execution marked `SUCCEEDED` or independently reconciled as `COMPLETED`, and a passing Validator report |
+| Solution-only, including standalone research | A passing Validator report on the current Builder deliverables |
 
 ### Targeted retries
 
@@ -69,28 +89,37 @@ Reviewer should request another attempt when a specific check can still resolve 
 
 | Verdict | Condition | Next stage |
 | --- | --- | --- |
-| `VALIDATION_REQUIRED` | A solution needs another check, or successful live execution needs independent readback | Validator, then Review |
+| `VALIDATION_REQUIRED` | A solution needs another check, or successful live execution needs independent readback | Validator, then Collect when using a checkout, then Review |
 | `EXECUTION_REQUIRED` | Live checks passed locally and Executor reported `RETRYABLE` or Validator independently established `NO_EFFECT` with nothing pending | Executor, then Validator on success |
 | `RESEARCH_REQUIRED` | The cause is unknown or the same targeted retry leaves the same criteria unresolved | Researcher, then Planner |
 | `BLOCKED` | A required prerequisite is unavailable | Await user input |
 
-If the same targeted request and unresolved criteria persist without progress after research and replanning, stop for new input. Reuse verified successful execution for unchanged implementations and obtain fresh validation. Resolve uncertain operations only through explicit independent readback recorded separately from the original execution. Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
+If the same targeted request and unresolved criteria persist without progress after research and replanning, stop for new input. Reuse verified successful execution for unchanged implementations and obtain fresh validation. Resolve uncertain operations only through explicit independent readback recorded separately from the original execution. Each automatic targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
 
 For advisory recommendations, exhaust actionable checks first. Explain which external input, permission or resource prevents further progress and why another attempt would not help. For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
 
 Offline disables web tools and shell networking. Live enables public research and, with a workspace, authorized checks against the explicitly selected target. Standalone solution runs use a run-local directory without Git. The optional manifest supplies context only. Researcher and Validator may search public sources unless offline mode is selected. Standalone runs skip collectors and target access.
 
+### Retry limits and manual follow-ups
+
+- Count automatic revisions as `attempt - 1 - manual_followups`. A manual follow-up starts a new comparison history while retaining the budget already spent. Unlimited revisions disable the numeric budget only.
+- Compare the requested route, unresolved criteria and, for non-targeted routes, the failure class. Use validation observations, checkout digest and execution outcome to detect progress. A repeated targeted retry or implementation correction without progress escalates to research and planning. If the same evidence recurs after escalation or through another route, block for input.
+- Block on the fourth matching request with the same checkout digest, even if the wording changes. Check this limit before accepting an escalation. For example, observations A, B, C, C must stop on request four.
+- Resolve uncertain or partial live execution through read-only validation first. A bare `retry` never dispatches Executor. A manual follow-up can go straight to Executor only with an explicit execution retry, an eligible no-effect outcome and a previous execution retry stopped by the budget. Route ambiguous follow-ups to Planner.
+
 ### Summarizer
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
-Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available. Publish summary Markdown only after validating the seven sections. Never write raw model output to either summary Markdown path.
 
 ### Transition and recovery rules
 
-- Keep stage selection in `routing.py`. Apply the same execution outcome rules on dispatch and resume. Keep agent calls, terminal messages and checkpoint commits in the orchestrator.
+- Keep stage selection in `routing.py`. Apply the same execution outcome rules on dispatch and resume. Keep agent calls, terminal messages and checkpoint commits in `workflow.py`.
+- Build Reviewer guidance from `routing.allowed_verdicts`. Use the outcome definitions in `handoffs.py` for both role instructions and report parsing.
+- Scope each `ReviewEvidence` instance to one prompt or decision. Read fresh evidence after each agent call and on resume. Always check the physical checkout and Git tree at verification boundaries.
 - Prepare successor evidence under the run lock through `attempts.py`. Stage feedback before committing the next attempt in SQLite. Publish the updated goal only after that commit. A directory alone never establishes the active attempt.
-- Before repeating a stage, archive incomplete outputs under `history/` and preserve its inputs. Repeated cleanup must be safe even when the previous copy stopped before writing `retry.json`. Reverification keeps Builder output.
+- Before repeating a stage, archive incomplete outputs under `history/` and preserve its inputs. Keep superseded structured reports alongside their Markdown and logs. Preserve Executor’s provisional `UNKNOWN` marker during dispatch. Repeated cleanup must be safe even when the previous copy stopped before writing `retry.json`. Reverification keeps Builder output.
 - Checkpoint read-only validation before dispatching Executor. An interruption must never automatically replay a potentially completed write.
 - Test new routes across applicable workflow modes. Exercise interruptions before and after checkpoint commits, assert which roles run, and verify which evidence survives. Use disposable repositories and simulated remote operations.
 
@@ -100,17 +129,51 @@ Every agent stage starts a fresh Codex session or private gateway conversation. 
 
 Revision limits apply to automatic attempts. Manual follow-ups neither consume nor reset the revision budget. Record effective blockers separately from the requested verdict. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
 
+### Evidence and efficiency
+
+- Read each relevant report at most once within a review decision. Stream history newest first in one pass for revision accounting and loop detection. At a manual follow-up, stop comparing earlier failures and continue counting older attempts. Keep caches local to that decision.
+- Encode each gateway request once. Estimate quota from the same UTF-8 bytes sent to the gateway. Query aggregate usage first and read individual expirations only when the request must wait.
+- Reuse the file read buffer within a checkout scan. Recompute the Git tree and the physical digest at each integrity boundary. Keep saved fingerprints compatible across performance changes.
+- Keep database transactions short. Release SQLite connections before agent calls, network waits and rate-limit sleeps. Reopen the existing database after waiting.
+- Measure changes with equivalent workloads. Count report reads separately from elapsed time and model token usage. Preserve the run lock, verification checks and independent readback when optimizing.
+
 ## Project integration rules
 
-- Put vendor-specific commands in the project manifest or project-owned scripts. Generic collectors execute declared argument arrays with explicit timeouts and record outcomes.
+- Put vendor-specific commands in the project manifest or project-owned scripts. Generic collectors execute declared argument arrays with explicit timeouts and record outcomes. Skip a collector if its arguments or environment templates require `{target}` and no target is selected.
 - Configure connection file locations and JSON sections per project. Shared SSH code must support vendor-neutral host, username, port, and credential references.
 - Prefer existing vendor tooling and established configuration loaders when they preserve the requested checkout's code and the selected target.
 - In isolated mode, identify which configuration comes from the source repository and which implementation comes from the isolated checkout. Ensure tests exercise the intended code.
 - Allow collectors to gather source, logs, generated output, and runtime evidence according to the available account permissions. Keep vendor-file installation within explicitly authorized implementation scope.
-- Keep project manifests usable for both implementation and solution-only runs. Required-reading paths must exist before initialization completes.
+- Implementation manifests must declare at least one automated check and support solution-only runs. Advisory-only manifests may omit checks. Reject implementation runs for those manifests. Validate required-reading paths in the selected checkout before initialization completes. Standalone research uses manifest context only.
+
+## Compliance records
+
+For each compliance check, including a recheck after fixes, create a new Markdown matrix under `docs/compliance/`. Use the UTC completion time in `YYYY-MM-DDTHHMMSSZ.md`. Create the file exclusively and append a numeric suffix if that name already exists. Preserve earlier reports even when a later check resolves a finding.
+
+Place a two-column `Area` and `Status` summary immediately after the overall result. Follow the [summary format and area order](docs/compliance/2026-12-28T211650Z-1.md#compliance-summary). Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. Keep the standard 17 areas, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Retain the detailed evidence matrix below the summary and label its counts separately.
+
+Record the Git revision, whether the working tree includes uncommitted changes, the scope and environment, and the evidence for each result. Distinguish passed, failed, partial and unverified checks. Include commands, test counts, reproducible findings, recommended corrections and any limits on live verification. Omit credentials, private target details and raw logs. Link the saved matrix in the response.
 
 ## Making changes to buildctl
 
 Only the current workflow format may dispatch agents. Reject incompatible saved runs before dispatch and preserve their evidence for inspection. Keep normal CLI entry points working and preserve explicit overrides for documented defaults. Validate changes at the relevant boundary, such as argument parsing, stage transitions, command construction, sandbox behavior, or artifact handling. Use disposable repositories and mocked remote commands where they can verify behavior without touching a lab.
+
+For code changes, use the project virtual environment and run the full suite with warnings treated as errors.
+
+```sh
+.venv/bin/python -W error -m unittest discover -s tests
+.venv/bin/python -m compileall -q buildctl tests
+git diff --check
+```
+
+Reproduce each confirmed defect, add a regression test and rerun the checks after each fix. Repeat the review until a fresh pass finds no new issues. Report any remaining gaps and distinguish simulated checks from live observations.
+
+For changes to core logic, use the relevant tests as a starting point.
+
+| Change | Required coverage |
+| --- | --- |
+| Verdict or prompt | Compare permitted verdicts with prompt guidance and reject stale evidence after dispatch in `tests/test_evidence.py`. |
+| Routing or retries | Check workflow modes, repeated observations, escalation, budget exhaustion and manual follow-ups in `tests/test_routing.py` and `tests/test_workflow.py`. |
+| Checkpoints or artifacts | Interrupt before and after commits. Verify resume, evidence preservation and absence of duplicate execution in `tests/test_attempts.py` and `tests/test_workflow.py`. |
 
 Update the README when commands, prompts, defaults, workflows, or artifact locations change. Keep this document aligned with the engine's responsibilities and the multi-vendor design rules.

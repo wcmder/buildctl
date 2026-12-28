@@ -197,9 +197,14 @@ def save_gateway_artifact(path, stream):
 
 def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, allow_network=False, offline=False, backend_gw=None, artifact_build=False):
     offline = offline or stage not in {"research", "execute", "validate"}
-    answer = evidence / f"{stage}.md"
+    # Only the workflow can promote a validated Reviewer response to review.md.
+    answer = evidence / ("review.pending.md" if stage == "review" else f"{stage}.md")
     log_path = evidence / f"{stage}.log"
-    archive_existing(evidence, [answer, log_path])
+    previous = [answer, log_path]
+    # Executor already has a newly committed UNKNOWN marker for safe readback.
+    if stage != "execute":
+        previous.append(evidence / f"{stage}.json")
+    archive_existing(evidence, previous)
     sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and allow_network and not offline) else "read-only"
     network_access = "true" if allow_network and not standalone and not offline else "false"
     git_executable = shutil.which("git")
@@ -226,9 +231,10 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                                          prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label),
                                          network=network, builder=stage == "build",
                                          web_enabled=stage in {"research", "validate"} and not offline)
-                    gateway.logger.debug("Writing %s report", stage)
-                    save_gateway_artifact(answer, StringIO(report))
-                    gateway.logger.debug("Saved %s report", stage)
+                    if stage != "summary":
+                        gateway.logger.debug("Writing %s report", stage)
+                        save_gateway_artifact(answer, StringIO(report))
+                        gateway.logger.debug("Saved %s report", stage)
                 finally:
                     try:
                         gateway.logger.debug("Saving %s stage log", stage)
@@ -282,9 +288,10 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             with raw_path.open(errors="replace") as raw, log_path.open("w") as output:
                 for line in raw:
                     output.write(redact_event(line))
-            if raw_answer.exists():
+            if stage != "summary" and raw_answer.exists():
                 answer.write_text(redact(raw_answer.read_text()))
-    result = answer.read_text().strip()
+        # Raw summary JSON is private to the agent call until the workflow validates it.
+        result = redact(raw_answer.read_text()).strip() if stage == "summary" else answer.read_text().strip()
     if not result:
         raise ValueError(f"{stage} agent returned an empty report")
     return result
@@ -356,7 +363,8 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
             result["reason"] = "live evidence unavailable in offline mode"
             results.append(result)
             continue
-        if any("{target}" in arg for arg in collector["argv"]) and not target:
+        inputs = [*collector["argv"], *collector.get("env", {}).values()]
+        if not target and any("{target}" in value for value in inputs):
             result.update(status="skipped", reason="collector requires an explicit target")
             results.append(result)
             continue

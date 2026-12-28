@@ -136,7 +136,7 @@ Every agent, including Summarizer, sends its prompt and any tool results to the 
 
 Set `requests_per_minute` and `tokens_per_minute` to positive integers in the profile JSON. The defaults are 120 requests and 500,000 tokens per rolling 60 seconds. All local runs using the same profile share a ledger in `.buildctl/gateways/NAME.usage.sqlite`. It stores request IDs, times and token counts. Model listing consumes a request. Chat and diagnostic calls consume both budgets.
 
-Before sending a chat request, buildctl estimates one input token per three UTF-8 bytes of the JSON payload and reserves up to 8,192 additional tokens (10% of the minute budget at most). It replaces the estimate with `usage.total_tokens` when available. Actual usage can differ from the estimate. Other clients, machines and profiles have separate counters even if they share a gateway key.
+Before sending a chat request, buildctl encodes the JSON payload once, estimates one input token per three UTF-8 bytes of that request body and reserves up to 8,192 additional tokens (10% of the minute budget at most). It replaces the estimate with `usage.total_tokens` when available. Actual usage can differ from the estimate. Other clients, machines and profiles have separate counters even if they share a gateway key.
 
 When capacity runs low, the rate limiter closes the SQLite connection before waiting. It reopens the database and checks shared usage again after each wait. Waiting counts toward the existing timeout. A single oversized request or a wait longer than the remaining timeout stops with an explanation. Use `--debug` to see reservations, waits and reported usage.
 
@@ -151,7 +151,7 @@ In standalone research and live workspace runs, gateway Researcher and Validator
 
 These tools make requests from the machine running buildctl. The search provider receives query terms and the destination site receives the requested URL. The model receives the resulting evidence. The gateway token stays with the configured model endpoint. Search providers may return challenges or limit requests. Supply primary documentation URLs in the goal for direct retrieval, or stage local references for offline use.
 
-Validator independently checks material claims against primary sources and direct observations. Reviewer assesses those checks before approval. Missing evidence should be marked `UNVERIFIED` and contradictions should be documented.
+Validator independently checks material claims against primary sources and direct observations. Reviewer assesses those checks before approval. The runner lists the verdicts permitted by the saved evidence and checks the evidence again when Reviewer responds. Missing evidence should be marked `UNVERIFIED` and contradictions should be documented.
 
 ### List available gateway models
 
@@ -245,7 +245,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
-For completed or blocked runs, `resume` restores missing summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again.
+For completed or blocked runs, `resume` restores missing summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again. Both summary Markdown files are published only after all seven sections pass validation.
 
 `--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`. If the state directory is missing, `run` prints a `[WARNING]` in red on terminals and creates it.
 
@@ -301,6 +301,10 @@ buildctl diff RUN_ID > proposed.patch
 
 With the default settings, run these commands from the same directory so they find `.buildctl/runs`. To store runs elsewhere, put `--state-dir PATH` before the subcommand and use the same path for follow-up commands. The CLI stores runs under `PATH/runs`.
 
+### Solution deliverable verification
+
+For solution-only runs, `validate.json` records a fingerprint of the Builder draft and deliverables. Changes during validation stop the stage. Resume to check the current files. If the fingerprint is missing or the files change before or during review, validation repeats in the same attempt. Restore a missing `build.md` or `artifacts/` directory before resuming.
+
 ### Implementation checkout requirements
 
 Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`.
@@ -331,7 +335,7 @@ When an interactive run completes or is blocked, it asks for follow-up feedback 
 
 ## Run files and attempt evidence
 
-Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest attempt's `review.md` to understand its outcome, then read `build.md` or `validate.md` for the supporting evidence. Execution logs contain the commands and responses behind those reports. Available files depend on the workflow and how far the run progressed.
+Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status RUN_ID` for the committed state. In the latest attempt, read `routing.json` for the effective decision and `review.md` for the accepted Reviewer report. See `build.md` and `validate.md` for supporting evidence. Execution logs contain the commands and responses behind those reports. Available files depend on the workflow and how far the run progressed.
 
 ### Shared files in the run folder
 
@@ -367,7 +371,8 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `build.log` | Builder's execution transcript and command output. |
 | `validate.md` | Validator's findings, checks, outcomes, and remaining uncertainties for live implementation or solution-only runs. |
 | `validate.log` | Validator's execution transcript and command output. |
-| `review.md` | Independent review findings and the verdict that determines completion or revision. |
+| `review.pending.md` | Unpublished Reviewer response. A rejected or interrupted response stays here until the next review archives it under `history/`. |
+| `review.md` | Reviewer findings published after eligibility, evidence, report structure and routing checks succeed. |
 | `review.log` | Reviewer's execution transcript. |
 | `patch.diff` | Proposed changes relative to the run's starting commit, captured during implementation verification. |
 | `checks.json` | Automated check arguments, exit codes or execution errors, and log paths. |
@@ -383,7 +388,7 @@ If a targeted retry makes no progress, the runner escalates to Researcher and Pl
 
 If Executor saved `FAILED` or `RETRYABLE` before an interruption, resume continues with Collect and Review. If the execution outcome is uncertain, Validator must independently establish completion or confirm that nothing changed and no operation is pending. Partial or uncertain results stay blocked for read-only follow-up. A plain Validator `PASS` cannot resolve an unknown operation.
 
-Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
+Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports, structured JSON handoffs and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
 
 Keep secrets in credential stores or inherited environment variables. The runner rejects recognized credential arguments and sensitive manifest environment keys. It filters common credential patterns and known secret environment values from displayed agent commands, retained text logs, and agent reports. This is best-effort. Collectors must sanitize output at the source. Git patches, copied references, and agent-created scratch files are outside this filter.
 
@@ -423,7 +428,7 @@ Live researchers, executors and validators can use a general SSH investigation h
 
 The helper accepts a target and a remote command with arguments. It supports investigating source, logs, generated artifacts, and system status. SSH uses existing keys, strict known-host verification, no agent forwarding, and a 60-second timeout. Arguments are shell-quoted before transmission. The helper executes the supplied command, so use a restricted remote account to enforce read-only access. Validators must always use read-only remote operations. Only an implementation Executor can make changes explicitly authorized in the goal. Commands and output appear in the agent log, and agents save sanitized supporting evidence under the attempt folder. Offline agent shells cannot connect through this helper. A target is mapped through `BUILDCTL_SSH_<TARGET>`, with hyphens converted to underscores.
 
-Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
+Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. If a collector uses `{target}` in an argument or environment value without a selected target, its index entry records the skip. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
 
 The Versa manifest includes `schema-inventory` for local schema versions and `director-health` for the existing read-only doctor report. The health collector uses the selected checkout's code with the original source workspace's lab configuration. Select a lab directory name such as `test`, `dev`, or `prod` through the prompt or `--target`. Live workspace runs require a target. Project manifests can declare a top-level `target_aliases` mapping. Alias names are case-insensitive and must be unique after trimming whitespace and ignoring case. The Versa project sets `target_label_suffix = "lab"`, so labels such as `prod lab` resolve to `prod`. It accepts any valid lab identifier and loads `env/<target>/versa.json` from the source workspace. Adding a lab requires its workspace configuration only. The saved target and connection placeholders use the canonical identifier. The optional top-level manifest list `live_targets` restricts valid identifiers before a run starts. Offline mode skips it. These collectors provide schema and connectivity evidence. Deployment errors, generated JSON, and vendor renderer files still require environment-specific collection commands or staged reference files.
 

@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-import json
 import logging
 import time
 from uuid import uuid4
@@ -23,10 +22,10 @@ class Limits:
             if type(value) is not int or value <= 0:
                 raise ValueError(f"gateway {field} must be a positive integer")
 
-    def estimate(self, payload):
-        if payload is None:
+    def estimate(self, body: bytes | None):
+        if body is None:
             return 0
-        size = len(json.dumps(payload, ensure_ascii=False).encode())
+        size = len(body)
         # Include tool schemas, conversation history and room for the completion.
         return (size + 2) // 3 + min(8192, self.tokens_per_minute // 10)
 
@@ -61,17 +60,19 @@ def reserve(path, limits, tokens, deadline):
         with quota_transaction(path, "Reserve gateway quota", deadline, mode=mode) as db:
             if mode == "rwc":
                 db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, started REAL, tokens INTEGER)")
+                db.execute("CREATE INDEX IF NOT EXISTS requests_started ON requests(started)")
             now = time.time()
             db.execute("DELETE FROM requests WHERE started <= ?", (now - 60,))
-            rows = db.execute("SELECT started, tokens FROM requests ORDER BY started").fetchall()
-            total = sum(cost for _, cost in rows) + tokens
-            count = len(rows) + 1
+            count, total = db.execute("SELECT COUNT(*), COALESCE(SUM(tokens), 0) FROM requests").fetchone()
+            total += tokens
+            count += 1
             if count <= limits.requests_per_minute and total <= limits.tokens_per_minute:
                 db.execute("INSERT INTO requests VALUES (?, ?, ?)", (request_id, now, tokens))
                 logger.debug("Rolling budget requests=%d/%d tokens=%d/%d reserved=%d",
                              count, limits.requests_per_minute, total, limits.tokens_per_minute, tokens)
                 return request_id
-            for started, cost in rows:
+            # Only a blocked reservation needs the expiry order.
+            for started, cost in db.execute("SELECT started, tokens FROM requests ORDER BY started"):
                 total -= cost
                 count -= 1
                 if count <= limits.requests_per_minute and total <= limits.tokens_per_minute:
