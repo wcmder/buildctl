@@ -84,6 +84,8 @@ Researcher can gather read-only live evidence. Planner defines the operation and
 | `FAILED` | Collect and Review. The runner rejects direct execution retries. |
 | `UNKNOWN` or interrupted execution | Validator checks for partial effects and pending operations. Review must block while the execution outcome is unknown. |
 
+Verify compares the Git tree and a SHA-256 fingerprint of the checkout before and after checks. The fingerprint covers ignored files and internal symlink targets. Links outside the checkout stop verification. The runner checks both identities again before live execution, validation and review, and after review. These are point-in-time checks. Keep other writers out of the checkout throughout the run.
+
 Before Executor starts, the runner checkpoints Validate so resuming an interrupted operation starts with readback. If the checkout changes after execution, restore the verified files before resuming. Before execution, a changed patch returns to Verify.
 
 ## How agents share work
@@ -152,7 +154,7 @@ buildctl resume RUN_ID --interactive
 buildctl resume RUN_ID --non-interactive --debug
 ```
 
-Resume uses the saved stage, checkout, model assignments, target and revision budget. It preserves the original `--non-interactive` and `--debug` settings. Override them for one invocation with `--interactive`, `--non-interactive`, `--debug` or `--no-debug`. Redirected input or output disables prompts by default. Older runs without saved flags default to prompts in a terminal and diagnostics off.
+Resume uses the saved stage, checkout, model assignments, target and revision budget. It preserves the original `--non-interactive` and `--debug` settings. Override them for one invocation with `--interactive`, `--non-interactive`, `--debug` or `--no-debug`. Redirected input or output disables prompts by default.
 
 An interrupted build resumes with the edits already present. The Collect checkpoint lets collection resume independently. At an interactive stage error, type `retry` or provide instructions. Blank input exits with the saved state intact. Live execution uses the [readback rules](#live-implementation).
 
@@ -164,7 +166,7 @@ When a solution follow-up starts, the runner moves the prior recommendation to `
 4. An exhausted research request returns to Research. Planner blockers, requested plan revisions and other solution-only feedback return to Plan.
 5. Other implementation feedback returns to Build.
 
-New runs use workflow version 2. Older runs retain their saved workflow. Solution runs created before the separate Builder stage proceed directly from Plan to Validate. For an older live run missing a target, use `buildctl resume RUN_ID --target NAME` once. The target is fixed after selection. Keep the state directory outside the source checkout.
+Only workflow version 3 can resume. Earlier run directories remain available for inspection. Reconcile prior live changes before starting a replacement run. Set the target at initialization. Keep the state directory outside the source checkout.
 
 ## Summarizer
 

@@ -17,7 +17,7 @@ from threading import Event, Thread
 from uuid import uuid4
 
 from . import gateway
-from .terminal import warn
+from .terminal import visible, warn
 
 
 def sensitive_name(name):
@@ -127,12 +127,13 @@ def stage_label(stage, attempt, *, bracketed=False, run_id=None):
     if bracketed:
         suffix = f" - {run_id}" if run_id else ""
         label = f"[{label}{suffix}]"
+    label = visible(label)
     color = 34 if bracketed else 32
-    return f"\033[{color}m{label}\033[0m" if sys.stdout.isatty() else label
+    return f"\033[{color}m{label}\033[0m" if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else label
 
 
 def command_preview(command, limit):
-    text = " ".join(redact(command).split())
+    text = " ".join(visible(redact(command)).split())
     if len(text) <= limit:
         return text
     return text[:max(0, limit - 3)] + "." * min(3, limit)
@@ -165,9 +166,11 @@ def show_command_events(events, stage, attempt, run_id=None):
             print_command(item["command"], label)
         elif event.get("type") == "item.completed":
             exit_code = item.get("exit_code")
-            if isinstance(exit_code, int) and exit_code != 0 and sys.stdout.isatty():
+            if exit_code is not None and not isinstance(exit_code, int):
+                exit_code = visible(exit_code)
+            if isinstance(exit_code, int) and exit_code != 0 and sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
                 exit_code = f"\033[31m{exit_code}\033[0m"
-            status = f"exit {exit_code}" if exit_code is not None else item.get("status", "finished")
+            status = f"exit {exit_code}" if exit_code is not None else visible(item.get("status", "finished"))
             print(f"    Command finished ({status}).", flush=True)
 
 
@@ -192,12 +195,13 @@ def save_gateway_artifact(path, stream):
                 temporary.unlink(missing_ok=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False, backend_gw=None, artifact_build=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, allow_network=False, offline=False, backend_gw=None, artifact_build=False):
+    offline = offline or stage not in {"research", "execute", "validate"}
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
     archive_existing(evidence, [answer, log_path])
-    sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and build_network and not offline) else "read-only"
-    network_access = "true" if stage in {"build", "validate", "execute", "research"} and build_network and not offline else "false"
+    sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and allow_network and not offline) else "read-only"
+    network_access = "true" if allow_network and not standalone and not offline else "false"
     git_executable = shutil.which("git")
     if not git_executable and not standalone:
         raise FileNotFoundError("Git executable not found on PATH")
@@ -242,7 +246,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
                             "skill_mcp_dependency_install"):
                 command.extend(["-c", f"features.{feature}=false"])
-        if stage in {"research", "validate"} and not offline and (standalone or build_network):
+        if stage in {"research", "validate"} and not offline and (standalone or allow_network):
             command.extend(["-c", 'web_search="live"'])
         if standalone and not offline:
             command.extend(["-c", "mcp_servers={}"])
@@ -311,7 +315,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
         argv = [expand(arg) for arg in check["argv"]]
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
-        env = {**os.environ, **{key: expand(value) for key, value in check.get("env", {}).items()}}
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **{key: expand(value) for key, value in check.get("env", {}).items()}}
         log_path = logs / (check["name"] + ".log")
         result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
         with filtered_log(log_path) as log:
@@ -369,7 +373,7 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
         argv = [expand(arg) for arg in collector["argv"]]
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
-        env = {**os.environ, **{key: expand(value) for key, value in collector.get("env", {}).items()}}
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **{key: expand(value) for key, value in collector.get("env", {}).items()}}
         result.update(argv=argv, log=f"{collector['name']}.log")
         print_command(shlex.join(argv), stage_label("evidence", attempt, bracketed=True, run_id=run_id))
         with filtered_log(destination / result["log"]) as log:

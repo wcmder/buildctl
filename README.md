@@ -156,6 +156,12 @@ buildctl gateway models office --debug
 
 The command prints sorted, unique model IDs, one per line. Use `--json` for a JSON array. You can combine it with `--debug` because diagnostics go to stderr.
 
+### Troubleshoot SQLite errors
+
+If you see `attempt to write a readonly database`, check the operation, SQLite error code and file path in the message. The run checkpoint is `PATH/runs/RUN_ID/state.sqlite` under the selected state directory. Gateway accounting uses `.buildctl/gateways/NAME.usage.sqlite` in the buildctl checkout even when `--state-dir` points elsewhere.
+
+The user running buildctl needs write access to the database and its parent directory for SQLite journal files. Keep both on writable local storage. Avoid moving or syncing active database files. After correcting access, use `buildctl status RUN_ID` and `buildctl resume RUN_ID --debug` with the original state directory. Preserve both databases.
+
 ### Troubleshoot gateway connections
 
 If model listing succeeds but a run times out waiting for response headers, test the exact model shown in the failing stage. By default the probe uses the gateway’s Researcher model, then its default model.
@@ -180,7 +186,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
 buildctl resume RUN_ID --debug 2>gateway-debug.log
 ```
 
-**Migration:** Divide previous CLI timeout values by 60. Saved runs keep their original durations.
+Gateway shell commands run in separate process groups. A timeout or interruption stops the command group before the error returns. Check remote state independently if a command might have changed a target.
 
 To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The gateway recalculates the remaining time before sending the request, waiting for headers and reading the response body. A deadline also interrupts a slow response even when the server keeps sending chunks. Builder restarts from its saved stage with existing files and a fresh conversation.
 
@@ -223,6 +229,10 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 | `buildctl resume RUN_ID` | Continue an interrupted run from its saved stage with its existing goal, checkout, model, check mode, and revision limit. |
 | `buildctl diff RUN_ID` | Write the current attempt's captured patch to standard output. The patch becomes available after verification captures it. Use `> proposed.patch` to save a copy. |
 | `buildctl --help` | List commands and global options. Use `buildctl COMMAND --help` for options on a specific command. |
+
+**Run format change.** Only workflow version 3 runs can resume. Earlier runs stay on disk for inspection. Before starting a replacement live run, check the target for completed or pending operations. The live target is fixed when the run starts.
+
+Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
 For completed or blocked runs, `resume` restores missing summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again.
 
@@ -280,6 +290,12 @@ buildctl diff RUN_ID > proposed.patch
 
 With the default settings, run these commands from the same directory so they find `.buildctl/runs`. To store runs elsewhere, put `--state-dir PATH` before the subcommand and use the same path for follow-up commands. The CLI stores runs under `PATH/runs`.
 
+### Implementation checkout requirements
+
+Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`.
+
+Broken links, links outside the checkout, links into Git metadata and special files stop verification. If an ignored virtual environment links to an external interpreter, use `--isolated` or move the environment outside the checkout. A separate source configuration directory, system tools and remote state are outside the checkout fingerprint.
+
 ## Work directly in the Versa checkout
 
 The example edits and verifies directly in `../sdn/versa`. You can watch the changes from your existing Versa editor as the builder works. Start with a clean working tree and index at the current Versa `HEAD`. Run from the `buildctl` directory, or set `--state-dir` to a path outside Versa. You can spell out the default with `--in-place`.
@@ -316,7 +332,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
 | `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
 | `solution.md` | Final recommendation written when review passes in `--solution-only` mode. |
-| `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. Older runs import `follow-up.md` once on resume and retain the old file. |
+| `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |
 | `attempts/` | Reports and evidence grouped by attempt number. |
@@ -344,6 +360,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `checks.json` | Automated check arguments, exit codes or execution errors, and log paths. |
 | `checks/<name>.log` | Output from a manifest check. |
 | `verified-tree` | Git tree identifier used to detect changes to the patch after verification. |
+| `verify.json` | Check outcome and the physical checkout fingerprint in `checkout_sha256`. |
 | `research.md`, `plan.md` | Archived shared reports when a revision returns to Research or Plan. |
 | `scratch/` | Validator experiments and supporting artifacts, such as scripts, sanitized responses, or local reproduction results. Filenames inside this directory are chosen by the agent. |
 | `evidence/{before,after}/index.json` | Collector names, commands, UTC timestamps, outcomes, and output log paths. |

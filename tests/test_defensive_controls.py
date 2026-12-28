@@ -1,0 +1,99 @@
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from buildctl import gateway, runner, terminal
+from buildctl.verification import checkout_digest, matches_verification
+
+
+class Presentation(unittest.TestCase):
+    def test_terminal_preserves_unicode_and_escapes_controls(self):
+        text = "✓\tresult\nA\x1bB\rC\x9bD\u202e"
+        expected = "✓\tresult\nA\\x1bB\\rC\\x9bD\\u202e"
+        self.assertEqual(terminal.visible(text), expected)
+        self.assertNotIn("\x1b", runner.command_preview(text, 100))
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with patch.object(sys, "stdout", output):
+            terminal.display_patch(text.encode())
+        self.assertEqual(output.getvalue(), expected)
+
+    def test_exported_patch_exact_bytes(self):
+        raw = b"patch\x00\x1b\xff\n"
+        with patch.object(sys, "stdout") as output:
+            output.isatty.return_value = False
+            terminal.display_patch(raw)
+            output.buffer.write.assert_called_once_with(raw)
+
+    def test_warning_only_styles_trusted_wrapper(self):
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with patch.object(sys, "stderr", output), patch.dict(os.environ, NO_COLOR=""):
+            terminal.warn("test\x1b")
+        self.assertEqual(output.getvalue(), "\033[31m[WARNING] test\\x1b\033[0m\n")
+
+
+class ShellLifecycle(unittest.TestCase):
+    def test_interrupt_cleans_up_group_and_reaps_leader(self):
+        for error in (subprocess.TimeoutExpired("test", 1), KeyboardInterrupt()):
+            with self.subTest(error=type(error)), patch.object(subprocess, "Popen") as launch, \
+                    patch.object(os, "killpg") as kill_group:
+                process = launch.return_value.__enter__.return_value
+                process.communicate.side_effect = error
+                with self.assertRaises(type(error)):
+                    gateway.run_shell(["test"], cwd=".", env={}, timeout=1)
+                self.assertTrue(launch.call_args.kwargs["start_new_session"])
+                kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+                process.wait.assert_called_once()
+
+    def test_normal_exit_and_timeout(self):
+        result = gateway.run_shell([sys.executable, "-c", "print(123)"], cwd=".", env={}, timeout=5)
+        self.assertEqual(result.stdout, b"123\n")
+        self.assertEqual(result.returncode, 0)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            gateway.run_shell(["/bin/sleep", "5"], cwd=".", env={}, timeout=0.1)
+
+
+class CheckoutVerification(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = self.root / "checkout"
+        self.workspace.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.workspace, check=True)
+        (self.workspace / ".gitignore").write_text("runtime/\n")
+        (self.workspace / "runtime").mkdir()
+        self.file = self.workspace / "runtime/config"
+        self.file.write_text("initial")
+        (self.workspace / "current").symlink_to("runtime/config")
+        subprocess.run(["git", "add", "."], cwd=self.workspace, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "base"], cwd=self.workspace, check=True)
+
+    def test_ignored_referent_is_part_of_verification(self):
+        tree = runner.snapshot(self.workspace, self.root / "index")
+        (self.root / "verified-tree").write_text(tree)
+        (self.root / "verify.json").write_text(json.dumps({"checkout_sha256": checkout_digest(self.workspace)}))
+        self.assertTrue(matches_verification(self.workspace, self.root, tree))
+        self.file.write_text("updated")
+        self.assertFalse(matches_verification(self.workspace, self.root, tree))
+        self.file.write_text("initial")
+        self.assertTrue(matches_verification(self.workspace, self.root, tree))
+        self.file.chmod(0o755)
+        self.assertFalse(matches_verification(self.workspace, self.root, tree))
+
+    def test_external_and_missing_links_stop_verification(self):
+        link = self.workspace / "link"
+        link.symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, "outside verified checkout"):
+            checkout_digest(self.workspace)
+        link.unlink()
+        link.symlink_to("missing")
+        with self.assertRaisesRegex(ValueError, "Cannot verify link"):
+            checkout_digest(self.workspace)

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +27,20 @@ class RateLimitTest(unittest.TestCase):
                 path.write_text(json.dumps({**config, key: bad}))
                 with self.assertRaisesRegex(ValueError, key):
                     gateway.profile("office")
+
+    def test_readonly_ledger_identifies_file_and_operation(self):
+        limits = rate_limit.Limits()
+        request = rate_limit.reserve(self.ledger, limits, 100, float("inf"))
+        connect = sqlite3.connect
+        def readonly(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.execute("PRAGMA query_only = ON")
+            return db
+        with patch.object(sqlite3, "connect", readonly):
+            with self.assertRaisesRegex(sqlite3.Error, "Reserve gateway quota.*office.usage.sqlite.*SQLITE_READONLY"):
+                rate_limit.reserve(self.ledger, limits, 100, float("inf"))
+            with self.assertRaisesRegex(sqlite3.Error, "Record gateway usage.*office.usage.sqlite.*SQLITE_READONLY"):
+                rate_limit.reconcile(self.ledger, request, {"usage": {"total_tokens": 10}})
 
     def test_rolling_requests_across_connections(self):
         limits = rate_limit.Limits(2, 100)

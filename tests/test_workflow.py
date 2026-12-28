@@ -1,4 +1,5 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ class Workflow(unittest.TestCase):
     def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
         if stage == "summary":
             self.assertTrue(kwargs["offline"])
-            self.assertFalse(kwargs["build_network"])
+            self.assertFalse(kwargs["allow_network"])
             summary = f"Outcome for attempt {kwargs['attempt']}"
             (directory / "summary.md").write_text(summary)
             return json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, summary))
@@ -68,6 +69,36 @@ class Workflow(unittest.TestCase):
         self.answers = iter(answers)
         with patch.object(cli, "agent", self.fake_agent):
             return cli.execute(self.run_dir, **kwargs)
+
+    def test_state_file_reopened_after_builder(self):
+        cli.initialize(self.args, self.run_dir)
+        path = self.run_dir / "state.sqlite"
+        def build(*args, **kwargs):
+            if args[2] == "build":
+                copy = path.with_suffix(".copy")
+                copy.write_bytes(path.read_bytes())
+                copy.replace(path)
+            return self.fake_agent(*args, **kwargs)
+        self.answers = iter(["sources", "READY", "built", "BLOCKED"])
+        with patch.object(cli, "agent", build):
+            self.assertEqual(cli.execute(self.run_dir), 1)
+        self.assertEqual(self.roles.count("build"), 1)
+        self.assertEqual(cli.read_state(path)[:2], ("blocked", 1))
+
+    def test_readonly_state_fails_before_dispatch(self):
+        cli.initialize(self.args, self.run_dir)
+        path = self.run_dir / "state.sqlite"
+        before = cli.read_state(path)
+        connect = sqlite3.connect
+        def readonly(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.execute("PRAGMA query_only = ON")
+            return db
+        with patch.object(sqlite3, "connect", readonly), patch.object(cli, "agent") as agent:
+            with self.assertRaisesRegex(sqlite3.Error, "state.sqlite.*SQLITE_READONLY"):
+                cli.execute(self.run_dir)
+            agent.assert_not_called()
+        self.assertEqual(cli.read_state(path), before)
 
     def test_collect_interruption(self):
         self.args.check_mode = "read-only"
@@ -224,6 +255,21 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                                       "VALIDATION_INCOMPLETE\nResearch passed. Pilot pending."), 0)
         self.assertIn("Pilot pending", (self.run_dir / "solution.md").read_text())
 
+    def test_summary_displays_safe_text_on_first_run_and_resume(self):
+        cli.initialize(self.args, self.run_dir)
+        self.execute("research", "BLOCKED")
+        evidence = self.run_dir / "attempts/1"
+        (evidence / "summary.json").unlink()
+        response = json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, "plain\x1btext"))
+        with patch.object(cli, "agent", return_value=response) as agent:
+            for _ in range(2):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(cli.execute(self.run_dir), 1)
+                self.assertIn(r"plain\x1btext", output.getvalue())
+                self.assertNotIn("plain\x1btext", output.getvalue())
+            agent.assert_called_once()
+
     def test_summary_cached_across_resume(self):
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "BLOCKED"), 1)
@@ -301,16 +347,12 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
 
     def test_goal_history(self):
         cli.initialize(self.args, self.run_dir)
-        legacy = self.run_dir / "follow-up.md"
-        legacy.write_text("Previous instruction")
         with patch.object(cli, "prompt_multiline", side_effect=["More detail\nSecond line", ""]):
             self.execute("research", "BLOCKED", "BLOCKED", interactive=True)
         self.execute()
         history = (self.run_dir / "goal.md").read_text()
         self.assertTrue(history.startswith(self.args.goal))
-        self.assertEqual(history.count("Previous instruction"), 1)
         self.assertIn("More detail\nSecond line", history)
-        self.assertEqual(legacy.read_text(), "Previous instruction")
 
     def test_direct_readback_retry(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
@@ -404,7 +446,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                     patch.object(sys.stdout, "isatty", return_value=True), patch.object(cli, "execute") as execute, \
                     patch.object(cli.gateway, "configure_debug") as configure:
                 cli.main()
-                execute.assert_called_once_with(run, resume_target=None, interactive=interactive, resume_timeout=None)
+                execute.assert_called_once_with(run, interactive=interactive, resume_timeout=None)
                 configure.assert_called_with(debug)
 
     def test_invalid_timeout_minutes(self):
@@ -472,15 +514,28 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual((attempts / "2/artifacts/diagram.drawio").read_text(), "version 2")
         self.assertFalse((self.source / "diagram.drawio").exists())
 
-    def test_existing_solution_preserves_stage_order(self):
-        self.args.solution_only = True
+    def test_unsupported_workflows_cannot_dispatch_agents(self):
         cli.initialize(self.args, self.run_dir)
         path = self.run_dir / "run.json"
         meta = json.loads(path.read_text())
-        del meta["solution_builder"]
-        path.write_text(json.dumps(meta))
-        self.assertEqual(self.execute("research", "READY", "validated", "PASS\nDesign"), 0)
-        self.assertEqual(self.roles, ["research", "plan", "validate", "review"])
+        del meta["workflow_version"]
+        for saved in (meta, dict(meta, workflow_version=2)):
+            path.write_text(json.dumps(saved))
+            with patch.object(cli, "agent") as agent, self.assertRaisesRegex(ValueError, "Unsupported run"):
+                cli.execute(self.run_dir)
+            agent.assert_not_called()
+
+    def test_ignored_change_during_verify_stops_dispatch(self):
+        cli.initialize(self.args, self.run_dir)
+        def changed(workspace, *args, **kwargs):
+            (workspace / "generated").write_text("updated")
+            return True
+        (self.source / ".git/info/exclude").write_text("generated\n")
+        (self.source / "generated").write_text("original")
+        with patch.object(cli, "verify", changed), self.assertRaisesRegex(ValueError, "changed the checkout"):
+            self.execute("sources", "READY", "built")
+        self.assertEqual(self.roles, ["research", "plan", "build"])
+        self.assertFalse((self.run_dir / "attempts/1/execute.json").exists())
 
     def test_offline_canonical_target_reaches_agents(self):
         self.args.check_mode = "read-only"

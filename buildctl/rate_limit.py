@@ -1,12 +1,12 @@
 """Shared rolling one-minute budgets for a local gateway profile."""
 
-from contextlib import closing
 from dataclasses import dataclass
 import json
 import logging
-import sqlite3
 import time
 from uuid import uuid4
+
+from .storage import database
 
 
 logger = logging.getLogger("buildctl.gateway")
@@ -35,7 +35,7 @@ def reserve(path, limits, tokens, deadline):
         raise ValueError(f"Estimated request ({tokens} tokens) exceeds tokens_per_minute "
                          f"({limits.tokens_per_minute}). Reduce the prompt or tool output.")
     request_id = uuid4().hex
-    with closing(sqlite3.connect(path)) as db:
+    with database(path, "Reserve gateway quota", mode="rwc") as db:
         db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, started REAL, tokens INTEGER)")
         while True:
             with db:
@@ -69,6 +69,6 @@ def reconcile(path, request_id, data):
     actual = usage.get("total_tokens")
     if type(actual) is not int or actual <= 0:
         return
-    with closing(sqlite3.connect(path)) as db, db:
+    with database(path, "Record gateway usage") as db, db:
         db.execute("UPDATE requests SET tokens = ? WHERE id = ?", (actual, request_id))
     logger.debug("Gateway reported usage=%d tokens", actual)

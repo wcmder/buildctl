@@ -368,7 +368,7 @@ class GatewayTest(unittest.TestCase):
                      {"choices": [{"finish_reason": "stop", "message": {"content": "complete report"}}]}]
         with patch.object(gateway, "_request_json", side_effect=responses) as send, \
                 patch.object(gateway, "sandbox_command", return_value=[]), \
-                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"completed")) as cmd:
+                patch.object(gateway, "run_shell", return_value=subprocess.CompletedProcess([], 0, b"completed")) as cmd:
             result = runner.agent(self.root, self.root, "build", "goal", "private", 10,
                                   attempt=1, standalone=True, backend_gw="office")
         self.assertEqual(result, "complete report")
@@ -389,6 +389,14 @@ class GatewayTest(unittest.TestCase):
                 gateway.warn("Retrying request (1/2).")
             expected = "[WARNING] Retrying request (1/2)."
             self.assertEqual(stream.getvalue(), (f"\033[31m{expected}\033[0m" if tty and not no_color else expected) + "\n")
+
+    def test_builder_always_uses_offline_shell(self):
+        with patch.object(gateway, "sandbox_command", return_value=[]) as sandbox, \
+                patch.object(gateway, "run", return_value="done") as run:
+            runner.agent(self.root, self.root, "build", "goal", "private", 10,
+                         attempt=1, allow_network=True, backend_gw="office")
+        sandbox.assert_called_once_with(self.root, writable=True, network=False)
+        self.assertFalse(run.call_args.kwargs["web_enabled"])
 
     def test_builder_generation_recovery_is_bounded(self):
         data = {"choices": [{"finish_reason": "length", "message": {"content": "partial draft"}}]}
@@ -418,7 +426,7 @@ class GatewayTest(unittest.TestCase):
         call = {"type": "function", "id": "1", "function": {
             "name": "shell", "arguments": json.dumps({"command": "example --password fake-secret"})}}
         with patch.object(gateway, "request", return_value={"tool_calls": [call]}), \
-                patch.object(subprocess, "run") as shell:
+                patch.object(gateway, "run_shell") as shell:
             with self.assertRaisesRegex(ValueError, "Remove credentials"):
                 gateway.run("office", "model", "test", 10, self.root, [], "", io.StringIO(),
                             runner.redact, str, network=False)

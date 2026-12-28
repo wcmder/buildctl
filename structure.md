@@ -24,6 +24,9 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | Path | Responsibility |
 | --- | --- |
 | `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions, revision routing, and result locations. |
+| `buildctl/storage.py` | Short-lived SQLite connections, workflow state reads, write checks and database diagnostics. |
+| `buildctl/terminal.py` | Escape untrusted display text and keep terminal formatting separate from raw patch exports. |
+| `buildctl/verification.py` | Fingerprint checkout files, including ignored content and internal symlink targets, alongside the Git tree. |
 | `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and repeated failure routing. |
 | `buildctl/runner.py` | Agent execution, Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
 | `buildctl/gateway.py` | Private model requests, Keychain lookup, sandbox policy and tool dispatch. |
@@ -96,6 +99,6 @@ Revision limits apply to automatic attempts. An explicit unlimited-revision opti
 
 ## Making changes to buildctl
 
-Preserve saved-run compatibility when changing metadata or stage handling. Keep normal CLI entry points working and preserve explicit overrides for documented defaults. Validate changes at the relevant boundary, such as argument parsing, stage transitions, command construction, sandbox behavior, or artifact handling. Use disposable repositories and mocked remote commands where they can verify behavior without touching a lab.
+Only the current workflow format may dispatch agents. Reject incompatible saved runs before dispatch and preserve their evidence for inspection. Keep normal CLI entry points working and preserve explicit overrides for documented defaults. Validate changes at the relevant boundary, such as argument parsing, stage transitions, command construction, sandbox behavior, or artifact handling. Use disposable repositories and mocked remote commands where they can verify behavior without touching a lab.
 
 Update the README when commands, prompts, defaults, workflows, or artifact locations change. Keep this document aligned with the engine's responsibilities and the multi-vendor design rules.

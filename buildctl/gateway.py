@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -18,7 +19,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from . import rate_limit, web
-from .terminal import warn
+from .terminal import DiagnosticFormatter, display, warn
 
 
 GATEWAYS = Path(__file__).resolve().parents[1] / ".buildctl/gateways"
@@ -33,7 +34,7 @@ def configure_debug(enabled):
     logger.setLevel(logging.DEBUG if enabled else logging.WARNING)
     if enabled:
         handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(asctime)s [gateway] %(message)s"))
+        handler.setFormatter(DiagnosticFormatter("%(asctime)s [gateway] %(message)s"))
         logger.addHandler(handler)
 
 
@@ -300,7 +301,7 @@ def test_model(name, model, timeout):
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with OK only."}]}
     for label in ("plain chat", "chat with shell tool advertised"):
         started = monotonic()
-        print(f"Testing {model} ({label}, timeout {timeout / 60:g} min)", flush=True)
+        display(f"Testing {model} ({label}, timeout {timeout / 60:g} min)")
         message = request(name, payload, timeout)
         if not message.get("content") and not message.get("tool_calls"):
             raise ValueError(f"{label} returned an empty message")
@@ -364,6 +365,23 @@ def _probe_sandbox():
                 if result.returncode or result.stdout.strip() != "passed":
                     error = result.stderr.strip() or "probe did not confirm enforcement"
                     raise ValueError(f"gateway sandbox check failed ({writable=}, {network=}): {error}")
+
+
+def run_shell(argv, *, cwd, env, timeout):
+    """Keep shell jobs in a dedicated process group and reap the leader."""
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            # Do not wait for inherited pipes held by other processes.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.kill()
+            process.wait()
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, output)
 
 
 def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False, builder=False):
@@ -448,9 +466,8 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
                 raise ValueError("Remove credentials from shell commands and use configured credential references.")
             logger.debug("Starting sandboxed shell tool round=%d", turn)
             preview(command)
-            result = subprocess.run([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
-                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=remaining())
+            result = run_shell([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
+                               env=env, timeout=remaining())
             output = redact(result.stdout[:65536].decode(errors="replace"))
             print(f"    Command finished (exit {result.returncode})", flush=True)
             if len(result.stdout) > 65536:
