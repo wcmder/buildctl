@@ -17,6 +17,7 @@ import tomllib
 from uuid import uuid4
 
 from . import gateway
+from .terminal import recovery, warn
 from .handoffs import handoff, instructions, retry_route, save, unresolved
 from .runner import AGENT_ROLES, archive_existing, redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
@@ -564,6 +565,7 @@ def retry_stage(db, meta, evidence, attempt, route):
         fields["build_attempt"] = int(solution_build_dir(evidence).name)
     save(following, "retry", route, source_attempt=attempt, **fields)
     checkpoint(db, stage, attempt + 1, f"review requested {stage} retry")
+    recovery(f"Retrying {AGENT_ROLES[stage]} in attempt {attempt + 1}.")
 
 
 def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
@@ -610,7 +612,7 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                 try:
                     summarize(run, meta, workspace, stage, attempt, detail)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    print(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {run.name}.", file=sys.stderr)
+                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {run.name}.")
                 print(terminal_paths(run, f"{stage}: {state_detail(run, stage, attempt, detail)}"))
                 feedback = ""
                 if interactive:
@@ -696,6 +698,7 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                     if live and ((evidence / "execute.json").exists() or (evidence / "execute.md").exists() or (evidence / "retry.json").exists()):
                         raise ValueError("checkout changed after execution. Restore the verified files before resuming")
                     checkpoint(db, "verify", attempt, "patch changed since validation")
+                    recovery("Patch changed since validation. Repeating verification.")
                     continue
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if not meta.get("standalone") and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
@@ -752,6 +755,7 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                     if live:
                         raise ValueError("checkout changed during review. Restore verified files before resuming")
                     checkpoint(db, "verify", attempt, "patch changed during review")
+                    recovery("Patch changed during review. Repeating verification.")
                 else:
                     failed = not solution_only and checks_failed(evidence)
                     if modern:
@@ -839,12 +843,12 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                                (redact(str(error)) or "interrupted", stage, attempt))
                 if not interactive or isinstance(error, KeyboardInterrupt):
                     raise
-                print(f"buildctl: {redact(str(error))}\n  {evidence}", file=sys.stderr)
+                recovery(f"buildctl: {redact(str(error))}\n  {evidence}")
                 if stage == "execute" and db.execute("SELECT stage FROM state").fetchone()[0] == "validate":
-                    print("Execution interrupted. Continuing with read-only validation.")
+                    recovery("Execution interrupted. Continuing with read-only validation.")
                     continue
                 try:
-                    feedback = prompt_multiline(f"Enter retry or instructions to retry {stage} (blank exits): ", empty_exits=True)
+                    feedback = prompt_multiline(f"Enter retry or instructions to retry {stage} (blank exits): ", empty_exits=True, retry=True)
                 except (EOFError, KeyboardInterrupt):
                     return 1
                 if not feedback.strip():
@@ -861,11 +865,12 @@ def can_revise(meta, attempt):
 def revise(db, meta, attempt, reason, *, next_stage="build"):
     if can_revise(meta, attempt):
         checkpoint(db, next_stage, attempt + 1, reason)
+        recovery(f"Starting attempt {attempt + 1} with {AGENT_ROLES[next_stage]} because {reason}.")
     else:
         checkpoint(db, "blocked", attempt, f"{reason}. Revision budget exhausted")
 
 
-def prompt_multiline(label, *, empty_exits=False):
+def prompt_multiline(label, *, empty_exits=False, retry=False):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return input(label).strip()
 
@@ -904,7 +909,8 @@ def prompt_multiline(label, *, empty_exits=False):
         # Request distinct modified keys and restore the terminal's prior mode on exit.
         sys.stdout.write("\x1b[>1u")
         sys.stdout.flush()
-        return prompt(label, multiline=True, key_bindings=bindings).strip()
+        message = [("ansired", label)] if retry else label
+        return prompt(message, multiline=True, key_bindings=bindings).strip()
     finally:
         sys.stdout.write("\x1b[<u")
         sys.stdout.flush()
@@ -959,11 +965,6 @@ def infer_project(workspace, name):
         if manifest.is_file():
             return manifest
     return None
-
-
-def warn(message):
-    label = "\033[31m[WARNING]\033[0m" if sys.stderr.isatty() else "[WARNING]"
-    print(f"{label} {message}", file=sys.stderr)
 
 
 def timeout_minutes(value):
@@ -1208,11 +1209,11 @@ def main():
     except subprocess.CalledProcessError as error:
         if error.stderr:
             print(error.stderr.decode(errors="replace").strip(), file=sys.stderr)
-        print(f"buildctl: command failed with exit {error.returncode}. See {run} for evidence.", file=sys.stderr)
+        recovery(f"buildctl: command failed with exit {error.returncode}. See {run} for evidence.")
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
-        print(f"buildctl: {error}", file=sys.stderr)
+        recovery(f"buildctl: {error}")
     except KeyboardInterrupt:
-        print(f"buildctl: interrupted. Run {run_id} can be resumed after initialization.", file=sys.stderr)
+        recovery(f"buildctl: interrupted. Run {run_id} can be resumed after initialization.")
         return 130
     return 1
 

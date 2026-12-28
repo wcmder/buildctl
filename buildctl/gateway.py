@@ -18,6 +18,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from . import rate_limit, web
+from .terminal import warn
 
 
 GATEWAYS = Path(__file__).resolve().parents[1] / ".buildctl/gateways"
@@ -395,8 +396,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
                     f"{error} Builder exhausted two recovery requests. Check the model output and context limits."
                 ) from None
             recoveries += 1
-            print(f"[WARNING] Builder hit the generation limit. Requesting a smaller response ({recoveries}/2).",
-                  file=sys.stderr, flush=True)
+            warn(f"Builder hit the generation limit. Requesting a smaller response ({recoveries}/2).")
             messages.append({"role": "user", "content": (
                 "Your last response was truncated and discarded. No tools from that response ran. "
                 "Preserve prior successful work and inspect existing files before writing. "

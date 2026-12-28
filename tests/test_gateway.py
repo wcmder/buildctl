@@ -1,6 +1,7 @@
 from http.client import HTTPConnection
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -378,6 +379,16 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "user"])
         self.assertNotIn("echo discarded", json.dumps(messages))
         self.assertNotIn("echo discarded", (self.root / "build.log").read_text())
+
+    def test_recovery_color_only_on_terminal(self):
+        for tty, no_color in ((True, ""), (False, ""), (True, "1"), (False, "1")):
+            stream = io.StringIO()
+            stream.isatty = lambda: tty
+            with self.subTest(tty=tty, no_color=no_color), patch.object(sys, "stderr", stream), \
+                    patch.dict(os.environ, {"NO_COLOR": no_color}):
+                gateway.warn("Retrying request (1/2).")
+            expected = "[WARNING] Retrying request (1/2)."
+            self.assertEqual(stream.getvalue(), (f"\033[31m{expected}\033[0m" if tty and not no_color else expected) + "\n")
 
     def test_builder_generation_recovery_is_bounded(self):
         data = {"choices": [{"finish_reason": "length", "message": {"content": "partial draft"}}]}

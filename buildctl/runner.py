@@ -17,6 +17,7 @@ from threading import Event, Thread
 from uuid import uuid4
 
 from . import gateway
+from .terminal import warn
 
 
 def sensitive_name(name):
@@ -185,7 +186,7 @@ def save_gateway_artifact(path, stream):
         except TimeoutError as error:
             if attempt:
                 raise TimeoutError(error.errno, f"timed out saving {path.name}", str(path)) from error
-            gateway.logger.debug("Local timeout saving %s, retrying file write", path.name)
+            warn(f"Local timeout saving {path.name}. Retrying file write.")
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -229,7 +230,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                         gateway.logger.debug("Saving %s stage log", stage)
                         save_gateway_artifact(log_path, log)
                     except OSError as error:
-                        print(f"[WARNING] Could not save {log_path}: {error}", file=sys.stderr)
+                        warn(f"Could not save {log_path}: {error}")
             return report.strip()
         command = [
             codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
