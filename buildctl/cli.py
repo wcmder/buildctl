@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 import fcntl
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -42,22 +43,35 @@ STAGE_PROGRESS = {
 
 def load_project(path, *, solution_only=False):
     project = tomllib.loads(path.read_text())
+    targets = project.get("live_targets", [])
+    if not isinstance(targets, list) or any(not isinstance(t, str) or not t.strip() for t in targets):
+        raise ValueError("live_targets must be an array of nonempty target names")
+    for field in ("checks", "evidence_sources"):
+        entries = project.get(field, [])
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            raise ValueError(f"{field} must be an array of tables")
     checks = project.get("checks", [])
     if not checks and not solution_only:
         raise ValueError("project must declare at least one validation check")
     names = set()
     for check in [*checks, *project.get("evidence_sources", [])]:
-        name = check["name"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names:
+        name = check.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names:
             raise ValueError(f"invalid or duplicate check name: {name}")
-        if not check["argv"] or not all(isinstance(arg, str) for arg in check["argv"]):
+        argv = check.get("argv")
+        if (not isinstance(argv, list) or not argv or
+                not all(isinstance(arg, str) for arg in argv) or not argv[0].strip()):
             raise ValueError(f"check {name} must have a nonempty argv array")
-        if any(sensitive_name(key) for key in check.get("env", {})):
+        env = check.get("env", {})
+        if not isinstance(env, dict) or any(not isinstance(value, str) for value in env.values()):
+            raise ValueError(f"{name}: env must be a table of strings")
+        if any(sensitive_name(key) for key in env):
             raise ValueError(f"{name}: inherit credentials from the environment instead of storing them in the manifest")
         if redact(shlex.join(check["argv"])) != shlex.join(check["argv"]):
             raise ValueError(f"{name}: remove credentials from command arguments")
         names.add(name)
-        if "timeout" in check and (not isinstance(check["timeout"], (int, float)) or check["timeout"] <= 0):
+        timeout = check.get("timeout", 300)
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError(f"invalid timeout for {name}")
     for collector in project.get("evidence_sources", []):
         if not isinstance(collector.get("live", False), bool):
@@ -303,6 +317,8 @@ def prompt_for(stage, run, meta, attempt, evidence):
         if stage == "review" and not solution_only and not modern:
             lines.append(f"Read {evidence / 'build.md'}. If live validation failed or lacks evidence, choose the revision verdict that matches the cause and explain what needs to be resolved.")
     elif meta.get("check_mode") == "read-only":
+        if meta.get("target"):
+            lines.append(f"Offline target context: {meta['target']}. Use this canonical identifier for local configuration and reports.")
         lines.append("Validation mode: offline simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not search the web, contact external services, or use live credentials.")
     if stage != "research":
         lines.append(f"Read the research report at {run / 'research.md'}.")
@@ -316,7 +332,7 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if stage == "review" and not solution_only:
         lines.append(f"Read the patch and checks.json in {evidence} and inspect relevant logs.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
-    lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with affected optional-field cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
+    lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with relevant input cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
     if stage == "review":
         lines.append("Use RESEARCH_REQUIRED when a specific new source can explain the failure. Require a reproduction supporting any claimed root cause and evidence that the proposed correction resolves the failing cases.")
     if modern:
@@ -385,10 +401,14 @@ def terminal_paths(run, text):
     return text.replace(str(run) + "/", f"runs/{run.name}/")
 
 
+def valid_summary(sections):
+    return isinstance(sections, dict) and all(
+        isinstance(sections.get(key), str) and sections[key].strip() for key in SUMMARY_FIELDS
+    )
+
+
 def publish_summary(run, stage, attempt, status, sections):
-    if not isinstance(sections, dict) or any(
-        not isinstance(sections.get(key), str) or not sections[key].strip() for key in SUMMARY_FIELDS
-    ):
+    if not valid_summary(sections):
         raise ValueError("summary requires nonempty text for " + ", ".join(SUMMARY_FIELDS))
     evidence = run / "attempts" / str(attempt)
     text = summary_text(run, attempt, status, sections)
@@ -408,11 +428,17 @@ def summarize(run, meta, workspace, stage, attempt, detail):
     report = evidence / "summary.md"
     latest = run / "summary.md"
     marker = evidence / "summary.json"
-    if not report.is_file() or not marker.exists() or not json.loads(marker.read_text()).get("sections"):
-        status = stage.upper()
-        review = evidence / "review.md"
-        if stage == "complete" and review.exists() and review.read_text().splitlines()[:1] == ["VALIDATION_INCOMPLETE"]:
-            status = "RESEARCH COMPLETE — VALIDATION_INCOMPLETE"
+    status = stage.upper()
+    review = evidence / "review.md"
+    if stage == "complete" and review.exists() and review.read_text().splitlines()[:1] == ["VALIDATION_INCOMPLETE"]:
+        status = "RESEARCH COMPLETE — VALIDATION_INCOMPLETE"
+    try:
+        data = json.loads(marker.read_text())
+    except (FileNotFoundError, ValueError):
+        data = None
+    if (not isinstance(data, dict) or data.get("status") != status or
+            data.get("attempt") != attempt or data.get("outcome") != stage or
+            not valid_summary(data.get("sections"))):
         print(stage_label("summary", attempt), f"[{agent_model(meta, 'summary')}]", flush=True)
         prompt = f"""Role: summarizer
 Return only one JSON object without code fences. Use exactly these keys with nonempty Markdown string values:
@@ -440,8 +466,11 @@ run tests, contact services, use credentials or expose secrets."""
               attempt=attempt, run_id=run.name, standalone=meta.get("standalone", False),
               offline=True, build_network=False, backend_gw=meta.get("backend_gw"))
         publish_summary(run, stage, attempt, status, json.loads(response))
-    data = json.loads(marker.read_text())
-    original = summary_text(run, attempt, data["status"], data["sections"])
+        data = json.loads(marker.read_text())
+    original = summary_text(run, attempt, status, data["sections"])
+    expected = original.replace(str(run) + "/", "../../")
+    if not report.is_file() or report.read_bytes() != expected.encode():
+        report.write_text(expected)
     text = original.replace(str(run) + "/", "").strip()
     if not latest.exists() or latest.read_text().strip() != text:
         temporary = run / "summary.md.tmp"
@@ -514,7 +543,7 @@ def retry_stage(db, meta, evidence, attempt, route):
     checkpoint(db, stage, attempt + 1, f"review requested {stage} retry")
 
 
-def execute(run, *, interactive=False, resume_target=None):
+def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
     meta = json.loads((run / "run.json").read_text())
     solution_only = meta.get("solution_only", False)
     offline = meta.get("check_mode") == "read-only"
@@ -542,6 +571,8 @@ def execute(run, *, interactive=False, resume_target=None):
                 temporary = run / "run.json.tmp"
                 temporary.write_text(json.dumps(meta, indent=2) + "\n")
                 temporary.replace(run / "run.json")
+        if resume_timeout is not None:
+            meta["timeout"] = resume_timeout
         while True:
             stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
             if stage in {"complete", "blocked"}:
@@ -558,6 +589,8 @@ def execute(run, *, interactive=False, resume_target=None):
                         print()
                 if not feedback:
                     return int(stage == "blocked")
+                if solution_only and (run / "solution.md").is_file():
+                    (run / "solution.md").replace(run / "attempts" / str(attempt) / "solution.md")
                 (run / "summary.md").unlink(missing_ok=True)
                 with (run / "goal.md").open("a") as notes:
                     notes.write(f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n")
@@ -569,7 +602,6 @@ def execute(run, *, interactive=False, resume_target=None):
                     retry_stage(db, meta, previous, attempt, "VALIDATION_REQUIRED")
                 elif needs_research(feedback):
                     archive_research_and_plan(run, attempt)
-                    (run / "solution.md").unlink(missing_ok=True)
                     checkpoint(db, "research", attempt + 1, "new evidence in user follow-up")
                 elif detail.partition(" ")[0] in DIRECT_RETRIES:
                     retry_stage(db, meta, previous, attempt, detail.split()[0])
@@ -581,7 +613,6 @@ def execute(run, *, interactive=False, resume_target=None):
                     checkpoint(db, "research", attempt + 1, "user follow-up")
                 elif solution_only or detail.startswith("review requested a revised plan"):
                     archive_research_and_plan(run, attempt)
-                    (run / "solution.md").unlink(missing_ok=True)
                     checkpoint(db, "plan", attempt + 1, "user follow-up")
                 else:
                     checkpoint(db, "build", attempt + 1, "user follow-up")
@@ -869,12 +900,10 @@ def prompt_run(args):
         target = args.target or input("Live target: ").strip()
         if not target:
             raise ValueError("provide a target for live verification")
-        args.goal = f"{args.goal}\nLive target: {target}"
         args.target = target
     else:
         target = args.target or input("Target context for offline checks (Enter to skip): ").strip()
         if target:
-            args.goal = f"{args.goal}\nOffline target context: {target}"
             args.target = target
 
 
@@ -963,6 +992,7 @@ def main():
     for subparser in (start, commands.choices["resume"], models_parser, test_parser):
         subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
     resume = commands.choices["resume"]
+    resume.add_argument("--timeout", type=int, help="override seconds per agent for this resume only")
     resume.add_argument("--no-debug", dest="debug", action="store_false", help="disable saved gateway diagnostics")
     resume.set_defaults(debug=None)
     args = parser.parse_args()
@@ -1026,8 +1056,6 @@ def main():
         if args.in_place is None:
             args.in_place = True
         args.ref = args.ref or "HEAD"
-        if not args.interactive and args.target:
-            args.goal = f"{args.goal or ''}\nTarget: {args.target}" if args.goal else None
         if args.name is not None and not re.fullmatch(NAME_PATTERN, args.name):
             start.error("--name must start with a letter or digit and contain up to 64 letters, digits, underscores or hyphens")
         if args.project is None:
@@ -1108,6 +1136,8 @@ def main():
         if not (run / "state.sqlite").is_file():
             raise ValueError(f"run {run_id} has no workflow state")
         if args.command == "resume":
+            if args.timeout is not None and args.timeout < 1:
+                resume.error("provide a positive timeout")
             saved = json.loads((run / "run.json").read_text())
             if args.interactive is None:
                 args.interactive = saved.get("interactive", True) and sys.stdin.isatty() and sys.stdout.isatty()
@@ -1116,7 +1146,7 @@ def main():
             if saved.get("backend_gw"):
                 gateway.logger.debug("Resuming %s interactive=%s", run_id, args.interactive)
                 gateway.check_sandbox()
-            return execute(run, resume_target=args.target, interactive=args.interactive)
+            return execute(run, resume_target=args.target, interactive=args.interactive, resume_timeout=args.timeout)
         with closing(sqlite3.connect(run / "state.sqlite")) as db:
             stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
         if args.command == "status":

@@ -231,6 +231,34 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.assertEqual(cli.execute(self.run_dir), 1)
             agent.assert_not_called()
 
+    def test_invalid_manifest_types(self):
+        for entry in ('live_targets="lab"', 'checks="test"', 'evidence_sources=[1]',
+                      '[[checks]]\nname="unit"\nargv="true"',
+                      '[[checks]]\nname="unit"\nargv=["true"]\ntimeout=true',
+                      '[[checks]]\nname="unit"\nargv=["true"]\ntimeout=nan',
+                      '[[evidence_sources]]\nname="unit"\nargv=["true"]\nenv=1'):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                self.args.project.write_text(entry)
+                cli.load_project(self.args.project, solution_only=True)
+
+    def test_resume_repairs_summary_without_repeating_work(self):
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "BLOCKED"), 1)
+        directory = self.run_dir / "attempts" / "1"
+        marker = directory / "summary.json"
+        data = json.loads(marker.read_text())
+        del data["sections"]["Impact"]
+        for broken in ("{", "[]", json.dumps(data)):
+            marker.write_text(broken)
+            self.assertEqual(self.execute(), 1)
+            self.assertIn("Impact", json.loads(marker.read_text())["sections"])
+        report = directory / "summary.md"
+        report.unlink()
+        with patch.object(cli, "agent") as agent:
+            self.assertEqual(cli.execute(self.run_dir), 1)
+            agent.assert_not_called()
+        self.assertIn("Status — BLOCKED", report.read_text())
+
     def test_summary_failure_preserves_result(self):
         cli.initialize(self.args, self.run_dir)
         with patch.object(cli, "summarize", side_effect=ValueError("empty summary")):
@@ -338,14 +366,18 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.execute("research", "BLOCKED", "new sources", "BLOCKED", interactive=True)
         self.assertEqual(self.roles, ["research", "plan", "research", "plan"])
 
-    def test_repeated_validation_stops(self):
+    def test_repeated_validation_escalates_then_stops(self):
         self.args.solution_only = True
         self.args.max_revisions = 5
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
-                                      "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+                                      "UNVERIFIED", "VALIDATION_REQUIRED", "new evidence", "READY",
+                                      "revised draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         route = json.loads((self.run_dir / "attempts/2/routing.json").read_text())
-        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertEqual(route["outcome"], "RESEARCH_REQUIRED")
+        final = json.loads((self.run_dir / "attempts/3/routing.json").read_text())
+        self.assertEqual(final["outcome"], "BLOCKED")
+        self.assertEqual(self.roles[-5:], ["research", "plan", "build", "validate", "review"])
         self.assertEqual(route["unresolved"], ["resource"])
 
     def test_missing_retry_limitation(self):
@@ -366,8 +398,20 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                     patch.object(sys.stdout, "isatty", return_value=True), patch.object(cli, "execute") as execute, \
                     patch.object(cli.gateway, "configure_debug") as configure:
                 cli.main()
-                execute.assert_called_once_with(run, resume_target=None, interactive=interactive)
+                execute.assert_called_once_with(run, resume_target=None, interactive=interactive, resume_timeout=None)
                 configure.assert_called_with(debug)
+
+    def test_resume_timeout_is_temporary(self):
+        run = self.root / "runs/0123456789ab"
+        cli.initialize(self.args, run)
+        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.name, "--timeout"]
+        with patch.object(sys, "argv", argv + ["0"]), self.assertRaises(SystemExit):
+            cli.main()
+        for flags, seconds in [(["--timeout", "3600"], 3600), ([], 10)]:
+            with patch.object(sys, "argv", argv[:-1] + flags), \
+                    patch.object(cli, "agent", side_effect=TimeoutError("test")) as agent:
+                self.assertEqual(cli.main(), 1)
+                self.assertEqual(agent.call_args.args[5], seconds)
 
     def test_solution_artifact_repair_and_readback(self):
         self.args.solution_only = True
@@ -410,3 +454,42 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         path.write_text(json.dumps(meta))
         self.assertEqual(self.execute("research", "READY", "validated", "PASS\nDesign"), 0)
         self.assertEqual(self.roles, ["research", "plan", "validate", "review"])
+
+    def test_offline_canonical_target_reaches_agents(self):
+        self.args.check_mode = "read-only"
+        self.args.target = "Test lab"
+        self.args.project.write_text('target_aliases = {"test lab" = "lab"}\n' + self.args.project.read_text())
+        cli.initialize(self.args, self.run_dir)
+        meta = json.loads((self.run_dir / "run.json").read_text())
+        prompt = cli.prompt_for("research", self.run_dir, meta, 1, self.run_dir)
+        self.assertIn("Offline target context: lab.", prompt)
+        self.assertEqual((self.run_dir / "goal.md").read_text().strip(), self.args.goal)
+
+    def test_follow_up_preserves_previous_solution(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(cli, "prompt_multiline", side_effect=["Revise plan", ""]):
+            self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution",
+                         "BLOCKED", interactive=True)
+        self.assertEqual((self.run_dir / "attempts/1/solution.md").read_text().strip(), "First solution")
+        self.assertFalse((self.run_dir / "solution.md").exists())
+
+    def test_isolated_checks_use_committed_code_and_source_configuration(self):
+        self.args.in_place = False
+        self.args.check_mode = "read-only"
+        code = self.source / "example.py"
+        code.write_text("value = 'committed'")
+        subprocess.run(["git", "add", "example.py"], cwd=self.source, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "add example"], cwd=self.source, check=True)
+        code.write_text("value = 'uncommitted'")
+        (self.source / "local.txt").write_text("local configuration")
+        command = [sys.executable, "-B", "-c", "import example,sys; print(example.value, open(sys.argv[1]).read())",
+                   "{source}/local.txt"]
+        self.args.project.write_text('required_reading=["example.py"]\n[[checks]]\nname="local"\nargv='
+                                     + json.dumps(command))
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "built", "PASS"), 0)
+        log = self.run_dir / "attempts/1/checks/local.log"
+        self.assertEqual(log.read_text().strip(), "committed local configuration")
+        self.assertEqual(code.read_text(), "value = 'uncommitted'")

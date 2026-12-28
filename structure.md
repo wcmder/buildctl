@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`buildctl` is a goal-driven Infrastructure as Code development workflow for multiple vendors. It coordinates research, planning, implementation, validation, and independent review against a user-defined goal. Projects can target vendors such as Versa or Cisco and can use different repositories, lab layouts, APIs, credentials, and validation tools.
+`buildctl` is a goal-driven CLI for research, solution design, software development and Infrastructure as Code across multiple vendors. It coordinates research, planning, implementation, validation, and independent review against a user-defined goal. Projects can target vendors such as Versa or Cisco and can use different repositories, lab layouts, APIs, credentials, and validation tools.
 
 The orchestration engine must remain reusable across those projects. Vendor knowledge belongs in project configuration, skills, references, and project-owned tooling.
 
@@ -25,13 +25,19 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | --- | --- |
 | `buildctl/cli.py` | Command-line setup, project loading, prompts, run initialization, state transitions, revision routing, and result locations. |
 | `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and repeated failure routing. |
-| `buildctl/runner.py` | Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
+| `buildctl/runner.py` | Agent execution, Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
+| `buildctl/gateway.py` | Private model requests, Keychain lookup, sandbox policy and tool dispatch. |
+| `buildctl/sandbox_probe.py` | Preflight checks of filesystem and loopback restrictions. |
+| `buildctl/web.py` | Public search and document retrieval for live gateway Researcher and Validator sessions. |
+| `buildctl/rate_limit.py` | Rolling usage budgets shared by local runs of a gateway profile. |
+| `.buildctl/gateways/` | Local gateway profiles and usage counters. Tokens live in Keychain. |
 | `buildctl/git_read_only.py` | Inspection-command policy for the Git executable exposed to agent shells. |
 | `buildctl/ssh_investigate.py` | Generic SSH investigation transport using configured JSON connections or SSH aliases. |
 | `projects/<project>.toml` | Project skill, required reading, references, constraints, validation commands, evidence sources, and connection configuration. |
 | `skills/<skill>/SKILL.md` | Vendor or project guidance, API conventions, investigation methods, and evidence expectations. |
 | `docs/<project>/` | Optional project-specific reference material. |
-| `README.md` | Installation, CLI reference, workflows, and artifact locations. |
+| `README.md` | Installation, CLI reference and artifact locations. |
+| [docs/workflow.md](docs/workflow.md) | Mode-specific flows, handoffs, revision routing and recovery. |
 | `NEW_PROJECT.md` | Instructions for bootstrapping a project's foundation documents and first run. |
 | `pyproject.toml` | Package metadata, dependencies, and CLI entry point. |
 | `.buildctl/runs/` | Local run state, reports, evidence, scratch experiments, and isolated checkouts. |
@@ -48,7 +54,7 @@ Builder edits the checkout offline. Verify always runs offline. Only Executor ma
 
 Researcher → Planner → Builder → Validator → Reviewer.
 
-The target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
+When present, the target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
 ### Targeted retries
 
@@ -61,11 +67,11 @@ Reviewer should request another attempt when a specific check can still resolve 
 | `RESEARCH_REQUIRED` | The cause is unknown or the same targeted retry leaves the same criteria unresolved | Researcher, then Planner |
 | `BLOCKED` | A required prerequisite is unavailable | Await user input |
 
-Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
+If the same targeted request and unresolved criteria persist after research and replanning, stop for new input. Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
 
 For advisory recommendations, exhaust actionable checks first. Explain which external input, permission or resource prevents further progress and why another attempt would not help. For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
 
-Standalone solution runs use a run-local directory without Git. The optional manifest supplies context only. Researcher and Validator may search public sources unless offline mode is selected. Standalone runs skip collectors and target access.
+Offline disables web tools and shell networking. Live enables public research and, with a workspace, authorized checks against the explicitly selected target. Standalone solution runs use a run-local directory without Git. The optional manifest supplies context only. Researcher and Validator may search public sources unless offline mode is selected. Standalone runs skip collectors and target access.
 
 ### Summarizer
 
@@ -75,7 +81,7 @@ Terminal output shows run artifacts from `runs/<run-id>/` relative to the state 
 
 ### Handoffs and retries
 
-Every agent stage starts a fresh Codex session. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
+Every agent stage starts a fresh Codex session or private gateway conversation. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in the run folder and attempt-specific implementation, validation, and review evidence under `attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
 
 Revision limits apply to automatic attempts. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
 

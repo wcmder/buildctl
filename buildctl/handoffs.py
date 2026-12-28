@@ -13,13 +13,16 @@ def instructions(stage, run):
         lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
         lines.append(f"Read {run / 'plan.json'}.")
     if stage == "review":
-        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors, Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
+        lines.append("For BLOCKED or any revision verdict (including targeted retries) put the failure class alone on line 3 (implementation, design, vendor, environment, evidence), then explain. Use PLAN_REQUIRED for design errors. Prefer VALIDATION_REQUIRED when offered for a concrete check, including vendor or evidence gaps. Request research only for a specific new source. Use BLOCKED for unavailable prerequisites. On line 4 describe the specific next action and expected result.")
     return lines
 
 
 def save(directory, stage, outcome, **fields):
     data = dict(stage=stage, outcome=outcome, **fields)
-    (directory / f"{stage}.json").write_text(json.dumps(data, indent=2) + "\n")
+    path = directory / f"{stage}.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.replace(path)
     return data
 
 
@@ -82,10 +85,14 @@ def retry_route(data, evidence, attempt):
     if previous.exists() and not (evidence / "follow-up.json").exists():
         prior = json.loads(previous.read_text())
         same_gap = unresolved(data) == unresolved(prior)
-        if same_gap and prior["outcome"] == requested and prior.get("failure") == data["failure"]:
-            if requested == "CHANGES_REQUESTED" and data["failure"] == "implementation":
+        if same_gap and prior["outcome"] == requested:
+            targeted = requested in {"VALIDATION_REQUIRED", "EXECUTION_REQUIRED"}
+            if not targeted and prior.get("failure") != data["failure"]:
+                return requested, "Reviewer identified a different failure class."
+            implementation = requested == "CHANGES_REQUESTED" and data["failure"] == "implementation"
+            if targeted or implementation:
                 previous_route = previous.with_name("routing.json")
                 if not previous_route.exists() or json.loads(previous_route.read_text())["outcome"] != "RESEARCH_REQUIRED":
-                    return "RESEARCH_REQUIRED", "Repeated implementation failure requires root cause analysis."
+                    return "RESEARCH_REQUIRED", "The retry left the same criteria unresolved. Investigate the cause before replanning."
             return "BLOCKED", "The same revision left the same criteria unresolved. New evidence or a changed approach is required."
     return requested, "Reviewer selected this action based on the recorded criterion evidence."

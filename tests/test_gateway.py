@@ -309,3 +309,13 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("finish_reason=length", log)
         self.assertNotIn("private", log)
         self.assertFalse((self.root / "validate.md").exists())
+
+    def test_sensitive_shell_arguments_are_rejected_before_execution(self):
+        call = {"type": "function", "id": "1", "function": {
+            "name": "shell", "arguments": json.dumps({"command": "example --password fake-secret"})}}
+        with patch.object(gateway, "request", return_value={"tool_calls": [call]}), \
+                patch.object(subprocess, "run") as shell:
+            with self.assertRaisesRegex(ValueError, "Remove credentials"):
+                gateway.run("office", "model", "test", 10, self.root, [], "", io.StringIO(),
+                            runner.redact, str, network=False)
+            shell.assert_not_called()

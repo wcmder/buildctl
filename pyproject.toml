@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "buildctl"
 version = "0.1.0"
-description = "Goal-driven IaC development workflows"
+description = "Goal-driven research, solution design and implementation workflows"
 requires-python = ">=3.11"
 dependencies = ["prompt-toolkit>=3.0.43,<4"]
 

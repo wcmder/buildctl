@@ -53,7 +53,7 @@ buildctl run --solution-only --name ciscosdwan
 buildctl run --workspace ../sdn/versa --name branch-pilot
 ```
 
-The first command loads `projects/ciscosdwan.toml` for advisory research. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. If you supply a name and no manifest matches, `buildctl` prints a `[WARNING]` in red on terminals. Standalone research can continue without a manifest. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
+The first command loads `projects/ciscosdwan.toml` for advisory research. Both `ciscosdwan.toml` and `aws-vpngw.toml` require `--solution-only` because they declare no implementation checks. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. If you supply a name and no manifest matches, `buildctl` prints a `[WARNING]` in red on terminals. Standalone research can continue without a manifest. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
 
 ## Private LLM gateway
 
@@ -162,6 +162,8 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
 buildctl resume RUN_ID --debug 2>gateway-debug.log
 ```
 
+To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 3600 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The socket timeout shows the remaining budget when a request starts. Builder restarts from its saved stage with existing files and a fresh conversation.
+
 For a timeout, check the last phase logged. Connection and TLS setup happen before sending the request. A delay waiting for response headers occurs after the request was sent. Diagnostics include the hostname, port, sandbox checks, Keychain lookup status, stage, model, HTTP status and timings. They omit tokens, prompts and response bodies.
 
 ## Model setup by role
@@ -202,6 +204,8 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 | `buildctl diff RUN_ID` | Write the current attempt's captured patch to standard output. The patch becomes available after verification captures it. Use `> proposed.patch` to save a copy. |
 | `buildctl --help` | List commands and global options. Use `buildctl COMMAND --help` for options on a specific command. |
 
+For completed or blocked runs, `resume` restores missing summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again.
+
 `--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`. If the state directory is missing, `run` prints a `[WARNING]` in red on terminals and creates it.
 
 ### `run` options
@@ -217,7 +221,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 | `--skill PATH` | Optional standalone Markdown instructions. |
 | `--solution-only` | Research, plan, validate, and review a recommendation without editing the target checkout. |
 | `--interactive` | Use terminal prompts. This is the default. |
-| `--non-interactive` | Require `--goal` and a check mode on the command line. For a live check, pass `--target` and describe the operation in the goal. |
+| `--non-interactive` | Supply `--goal`. Workspace runs also require a check mode and, for live checks, `--target`. |
 | `--in-place` | Edit and verify in the source checkout at its current `HEAD`. This is the default and requires a clean working tree and index. |
 | `--isolated` | Edit and verify in a separate checkout. |
 | `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
@@ -306,7 +310,8 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | --- | --- |
 | `execute.md`, `execute.log` | Live operation and transcript. |
 | `<stage>.json` | Machine-readable outcomes. Shared research and plan outcomes live in the run folder until archived. Validation and review include per-criterion evidence. |
-| `routing.json` | Revision route and failure class. |
+| `routing.json` | Review verdict, route, failure class, unresolved criteria, reason and next action. |
+| `solution.md` | Previous recommendation archived when a follow-up starts. |
 | `research-scratch/`, `execute-scratch/`, `scratch/` | Working directories for live Research, Execute, and Validate, respectively. |
 | `build.md` | Builder’s solution draft and deliverable paths or local implementation report. |
 | `artifacts/` | Solution Builder’s deliverables, including diagrams and previews. Validator checks these files from a separate scratch directory. |
@@ -323,6 +328,8 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `scratch/` | Validator experiments and supporting artifacts, such as scripts, sanitized responses, or local reproduction results. Filenames inside this directory are chosen by the agent. |
 | `evidence/{before,after}/index.json` | Collector names, commands, UTC timestamps, outcomes, and output log paths. |
 | `evidence/{before,after}/<name>.log` | Output captured from a configured evidence collector. |
+
+If a targeted retry leaves the same criteria unresolved and Review requests the same retry, the runner returns to Research and Plan. If the same request persists after that investigation, the run blocks for new input. See [retry limits](docs/workflow.md#retry-limits-and-evidence-reuse).
 
 Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports and logs, checks, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
 
@@ -366,7 +373,7 @@ The helper accepts a target and a remote command with arguments. It supports inv
 
 Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
 
-The Versa manifest includes `schema-inventory` for local schema versions and `director-health` for the existing read-only doctor report. The health collector uses the selected checkout's code with the original source workspace's lab configuration. Select a lab directory name such as `test`, `dev`, or `prod` through the prompt or `--target`. Live runs require a target. Project manifests can declare a top-level `target_aliases` mapping. The Versa project sets `target_label_suffix = "lab"`, so labels such as `prod lab` resolve to `prod`. It accepts any valid lab identifier and loads `env/<target>/versa.json` from the source workspace. Adding a lab requires its workspace configuration only. The saved target and connection placeholders use the canonical identifier. The optional top-level manifest list `live_targets` restricts valid identifiers before a run starts. Offline mode skips it. These collectors provide schema and connectivity evidence. Deployment errors, generated JSON, and vendor renderer files still require environment-specific collection commands or staged reference files.
+The Versa manifest includes `schema-inventory` for local schema versions and `director-health` for the existing read-only doctor report. The health collector uses the selected checkout's code with the original source workspace's lab configuration. Select a lab directory name such as `test`, `dev`, or `prod` through the prompt or `--target`. Live workspace runs require a target. Project manifests can declare a top-level `target_aliases` mapping. The Versa project sets `target_label_suffix = "lab"`, so labels such as `prod lab` resolve to `prod`. It accepts any valid lab identifier and loads `env/<target>/versa.json` from the source workspace. Adding a lab requires its workspace configuration only. The saved target and connection placeholders use the canonical identifier. The optional top-level manifest list `live_targets` restricts valid identifiers before a run starts. Offline mode skips it. These collectors provide schema and connectivity evidence. Deployment errors, generated JSON, and vendor renderer files still require environment-specific collection commands or staged reference files.
 
 ```toml
 [[evidence_sources]]

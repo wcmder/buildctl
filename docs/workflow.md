@@ -132,7 +132,7 @@ For example, a missing diagram connector goes back to Builder for repair. A miss
 
 ### Retry limits and evidence reuse
 
-Each automatic revision starts a new attempt. The default is eight revisions after the initial attempt. Use `--max-revisions 0` to disable automatic revisions or `--loop-till-cancel` to remove the numeric cap. A recurring verdict with the same failure class and unresolved criteria can still stop the run. A repeated implementation fix gets one research escalation.
+Each automatic revision starts a new attempt. The default is eight revisions after the initial attempt. Use `--max-revisions 0` to disable automatic revisions or `--loop-till-cancel` to remove the numeric cap. A recurring verdict with the same failure class and unresolved criteria can still stop the run. A repeated implementation fix gets one research escalation. If Review requests the same targeted retry with the same unresolved criteria, the runner also returns to Research and Plan. If the same request and gaps persist after that investigation, the runner blocks for new input.
 
 Solution validation retries reuse the original Builder files. The `build_attempt` field in `retry.json` identifies their attempt. Builder revisions create a new set of files and preserve earlier versions. Validator writes tests and evidence only in its own `scratch/` directory.
 
@@ -156,7 +156,7 @@ Resume uses the saved stage, checkout, model assignments, target and revision bu
 
 An interrupted build resumes with the edits already present. The Collect checkpoint lets collection resume independently. At an interactive stage error, type `retry` or provide instructions. Blank input exits with the saved state intact. Live execution uses the [readback rules](#live-implementation).
 
-After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
+When a solution follow-up starts, the runner moves the prior recommendation to `attempts/<number>/solution.md`. After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
 
 1. Uncertain execution requires read-only validation.
 2. A URL or a phrase such as `new evidence`, `new logs`, `research` or `investigate` restarts Research.
@@ -170,4 +170,4 @@ New runs use workflow version 2. Older runs retain their saved workflow. Solutio
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
-Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` restores the Markdown from valid saved sections. Missing, malformed or incomplete summary data triggers a fresh summary without repeating the completed workflow. Summary failure leaves the original result available.

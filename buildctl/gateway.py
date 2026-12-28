@@ -384,6 +384,8 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
                                  "content": json.dumps({"untrusted_web_evidence": redact(json.dumps(result))})})
                 continue
             command = args["command"]
+            if redact(command) != command:
+                raise ValueError("Remove credentials from shell commands and use configured credential references.")
             logger.debug("Starting sandboxed shell tool round=%d", turn)
             preview(command)
             result = subprocess.run([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
