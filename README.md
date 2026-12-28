@@ -74,6 +74,15 @@ Save the gateway URL in `.buildctl/gateways/office.json` in the buildctl checkou
 }
 ```
 
+You can also save or update the token in macOS Keychain with Python’s [keyring CLI](https://keyring.readthedocs.io/en/latest/). In the activated virtual environment, install `keyring` once, then run `set` with the profile’s `keychain_service` and `username` in that order.
+
+```sh
+python -m pip install keyring
+python -m keyring set company.llm user@example.org
+```
+
+Paste the gateway token at the hidden password prompt and press Enter. If you omitted both fields from `office.json`, use `python -m keyring set buildctl.gateway office`.
+
 Replace the example IDs with models served by your gateway. You can include any subset of roles in `models`. For each role, the first available setting wins.
 
 1. `--agent-model ROLE=MODEL`
