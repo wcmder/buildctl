@@ -188,6 +188,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         git_wrapper.chmod(0o500)
         agent_path = os.pathsep.join([bin_dir, os.environ.get("PATH", os.defpath)])
         if backend_gw:
+            gateway.logger.debug("Stage=%s attempt=%d sandbox=%s network=%s", stage, attempt, sandbox, network_access)
             network = network_access == "true"
             prefix = gateway.sandbox_command(workspace, writable=sandbox == "workspace-write", network=network)
             label = stage_label(stage, attempt, bracketed=True, run_id=run_id)

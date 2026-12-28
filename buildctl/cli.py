@@ -904,7 +904,27 @@ def main():
             interaction.add_argument("--non-interactive", dest="interactive", action="store_false")
             subcommand.set_defaults(interactive=sys.stdin.isatty() and sys.stdout.isatty())
             subcommand.add_argument("--target", help="supply a missing target for an older live run")
+    gateway_parser = commands.add_parser("gateway", help="inspect a private LLM gateway")
+    gateway_commands = gateway_parser.add_subparsers(required=True)
+    models_parser = gateway_commands.add_parser("models", help="list available model IDs")
+    models_parser.add_argument("name", help="gateway profile name")
+    models_parser.add_argument("--json", action="store_true", help="print a JSON array of model IDs")
+    for subparser in (start, commands.choices["resume"], models_parser):
+        subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
     args = parser.parse_args()
+    gateway.configure_debug(getattr(args, "debug", False))
+    if args.command == "gateway":
+        try:
+            models = gateway.list_models(args.name)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"buildctl: {error}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(models))
+        else:
+            for model in models:
+                print(model)
+        return 0
     if args.command == "run":
         args.gateway_models = {}
         if args.backend_gw is not None:

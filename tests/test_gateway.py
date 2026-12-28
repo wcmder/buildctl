@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -149,3 +150,47 @@ class GatewayTest(unittest.TestCase):
                 self.assertNotIn("fixture-secret", str(caught.exception))
                 self.assertIn("Errno 60", str(caught.exception))
                 connection.close.assert_called_once()
+
+    def test_debug_reports_timeout_without_payload(self):
+        stream = io.StringIO()
+        url = gateway.urlsplit("https://example.invalid/v1")
+        self.addCleanup(gateway.configure_debug, False)
+        with patch.object(sys, "stderr", stream), patch.object(gateway, "HTTPSConnection") as https, \
+                patch.object(gateway, "connect", return_value=(url, None, "fixture-token")):
+            gateway.configure_debug(True)
+            https.return_value.getresponse.side_effect = TimeoutError(60, "Operation timed out")
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                gateway.request("office", {"messages": ["fixture-prompt"]}, 30)
+        diagnostics = stream.getvalue()
+        self.assertIn("waiting for response headers", diagnostics)
+        self.assertIn("elapsed=", diagnostics)
+        self.assertNotIn("fixture-token", diagnostics)
+        self.assertNotIn("fixture-prompt", diagnostics)
+
+    def test_model_listing(self):
+        url = gateway.urlsplit("https://example.invalid/v1/")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-secret")), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"data":[{"id":"z"},{"id":"a"},{"id":"a"}]}'
+            for flags, expected in [([], "a\nz\n"), (["--json", "--debug"], '["a", "z"]\n')]:
+                argv = ["buildctl", "gateway", "models", "office", *flags]
+                with patch.object(sys, "argv", argv), patch.object(sys, "stdout", io.StringIO()) as output, \
+                        patch.object(sys, "stderr", io.StringIO()) as errors:
+                    self.assertEqual(cli.main(), 0)
+                    self.assertEqual(output.getvalue(), expected)
+                    self.assertNotIn("fixture-secret", errors.getvalue())
+                self.assertEqual(connection.request.call_args.args, ("GET", "/v1/models"))
+                self.assertIsNone(connection.request.call_args.kwargs["body"])
+                self.assertEqual(connection.request.call_args.kwargs["headers"]["Authorization"],
+                                 "Bearer fixture-secret")
+            gateway.configure_debug(False)
+            response.status = 401
+            with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                gateway.list_models("office")
+            response.status = 200
+            response.read.return_value = b'{"data":[{"id":null}]}'
+            with self.assertRaisesRegex(ValueError, "invalid model ID"):
+                gateway.list_models("office")

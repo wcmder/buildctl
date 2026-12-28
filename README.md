@@ -98,6 +98,29 @@ Use the API base URL. The client appends `/chat/completions`. For a private cert
 
 Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, allowed and denied writes, protection of Git and state directories, and allowed and denied loopback connections. A failed check stops the run before any model request. Standalone gateway research has no built-in web search tool. Provide references for claims requiring external verification.
 
+### List available gateway models
+
+Use the profile name to query `GET /models` with its Keychain token and TLS settings. This works before you choose a model and does not start a run.
+
+```sh
+buildctl gateway models office
+buildctl gateway models office --json
+buildctl gateway models office --debug
+```
+
+The command prints sorted, unique model IDs, one per line. Use `--json` for a JSON array. You can combine it with `--debug` because diagnostics go to stderr.
+
+### Troubleshoot gateway connections
+
+Add `--debug` to a run or resume command to show timestamped diagnostics on stderr. To save them alongside other errors, redirect stderr to a file.
+
+```sh
+buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
+buildctl resume RUN_ID --debug 2>gateway-debug.log
+```
+
+For a timeout, check the last phase logged. Connection and TLS setup happen before sending the request. A delay waiting for response headers occurs after the request was sent. Diagnostics include the hostname, port, sandbox checks, Keychain lookup status, stage, model, HTTP status and timings. They omit tokens, prompts and response bodies.
+
 ## Model setup by role
 
 Use a `[models]` table in the project TOML to assign a model to each agent. This example matches `projects/ciscosdwan.toml`.

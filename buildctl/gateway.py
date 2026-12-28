@@ -3,6 +3,7 @@
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,9 +19,23 @@ from urllib.parse import urlsplit
 GATEWAYS = Path(__file__).resolve().parents[1] / ".buildctl/gateways"
 
 
+logger = logging.getLogger("buildctl.gateway")
+
+
+def configure_debug(enabled):
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG if enabled else logging.WARNING)
+    if enabled:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s [gateway] %(message)s"))
+        logger.addHandler(handler)
+
+
 def profile(name):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
         raise ValueError("invalid --backend-gw name")
+    logger.debug("Loading profile %s", name)
     path = GATEWAYS / f"{name}.json"
     if not path.is_file():
         raise ValueError(f"gateway profile not found: {path}")
@@ -36,6 +51,7 @@ def profile(name):
     ca = config.get("ca_pem")
     if ca is not None and (not isinstance(ca, str) or len(ca) > 32768):
         raise ValueError("invalid gateway CA")
+    logger.debug("Endpoint %s:%d custom_ca=%s", url.hostname, url.port or 443, bool(ca))
     context = ssl.create_default_context()
     if ca:
         context.load_verify_locations(cadata=ca)
@@ -59,6 +75,7 @@ def profile(name):
 @lru_cache(maxsize=1)
 def connect(name):
     service, username, url, context, *_ = profile(name)
+    logger.debug("Reading Keychain credential for profile %s", name)
     result = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", service, "-a", username, "-w"],
         capture_output=True, timeout=30,
@@ -66,6 +83,7 @@ def connect(name):
     token = result.stdout.removesuffix(b"\n")
     if result.returncode or not re.fullmatch(rb"[!-~]{1,16384}", token):
         raise ValueError(f"cannot read gateway token from Keychain service {service}, account {username}")
+    logger.debug("Keychain lookup succeeded")
     return url, context, token.decode("ascii")
 
 
@@ -77,38 +95,74 @@ def contains_token(value, token):
     return isinstance(value, str) and token in value
 
 
-def request(name, payload, timeout):
+def _request_json(name, method, endpoint, timeout, payload=None):
     url, context, token = connect(name)
     connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
+    started = monotonic()
     phase = "connecting to the gateway or negotiating TLS"
     try:
+        logger.debug("%s:%d %s timeout=%.1fs", url.hostname, url.port or 443, phase, timeout)
         connection.connect()
         phase = "sending the model request"
-        connection.request("POST", url.path.rstrip("/") + "/chat/completions",
-                           body=json.dumps(payload).encode(),
-                           headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode()
+        connection.request(method, url.path.rstrip("/") + endpoint, body=body, headers=headers)
         phase = "waiting for response headers"
+        logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
         response = connection.getresponse()
+        logger.debug("HTTP %s elapsed=%.3fs", response.status, monotonic() - started)
         if response.status != 200:
             raise ValueError(f"gateway {name} returned HTTP {response.status}")
         phase = "reading the response body"
+        logger.debug("%s", phase)
         body = response.read(8 * 1024 * 1024 + 1)
         if len(body) > 8 * 1024 * 1024:
             raise ValueError("gateway response too large")
-        choice = json.loads(body)["choices"][0]
-        message = choice["message"]
-        if not isinstance(message, dict) or choice.get("finish_reason") not in ("stop", "tool_calls"):
-            raise ValueError("incomplete gateway response")
-        if contains_token(message, token):
+        phase = "parsing the response"
+        logger.debug("Received %d bytes elapsed=%.3fs", len(body), monotonic() - started)
+        data = json.loads(body)
+        if contains_token(data, token):
             raise ValueError("gateway echoed credentials")
-        return message
+        return data
     except TimeoutError as error:
+        logger.debug("Timeout during %s elapsed=%.3fs", phase, monotonic() - started)
         raise ValueError(f"gateway {name} ({url.hostname}:{url.port or 443}) timed out while {phase} "
                          f"(socket timeout {timeout:.1f}s): {error}") from None
-    except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError):
+    except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+        logger.debug("%s during %s errno=%s elapsed=%.3fs", type(error).__name__, phase,
+                     getattr(error, "errno", None), monotonic() - started)
         raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
     finally:
         connection.close()
+
+
+def request(name, payload, timeout):
+    data = _request_json(name, "POST", "/chat/completions", timeout, payload)
+    try:
+        choice = data["choices"][0]
+        message = choice["message"]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("invalid gateway response") from None
+    if not isinstance(message, dict) or choice.get("finish_reason") not in ("stop", "tool_calls"):
+        raise ValueError("incomplete gateway response")
+    return message
+
+
+def list_models(name):
+    response = _request_json(name, "GET", "/models", 30)
+    if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+        raise ValueError("gateway returned an invalid model list")
+    models = set()
+    for item in response["data"]:
+        model = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(model, str) or not model.strip() or not model.isprintable():
+            raise ValueError("gateway returned an invalid model ID")
+        models.add(model)
+    return sorted(models)
 
 
 SHELL = {"type": "function", "function": {
@@ -144,6 +198,7 @@ def sandbox_command(workspace, *, writable, network):
 def check_sandbox():
     try:
         _probe_sandbox()
+        logger.debug("Sandbox preflight passed")
     except TimeoutError as error:
         raise ValueError(f"gateway sandbox preflight timed out: {error}") from None
 
@@ -162,6 +217,7 @@ def _probe_sandbox():
         port = str(listener.getsockname()[1])
         for writable in (False, True):
             for network in (False, True):
+                logger.debug("Sandbox probe writable=%s network=%s", writable, network)
                 policy = sandbox_command(workspace, writable=writable, network=network)
                 command = [*policy, sys.executable, "-I", "-B", str(probe),
                            "yes" if writable else "no", "yes" if network else "no", port]
@@ -187,7 +243,8 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
     env = {"PATH": path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
     if network:
         env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
-    for _ in range(100):
+    for turn in range(1, 101):
+        logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
         message = request(name, {"model": model, "messages": messages, "tools": [SHELL]}, remaining())
         content = message.get("content") or ""
         calls = message.get("tool_calls") or []
