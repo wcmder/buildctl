@@ -1,9 +1,12 @@
+from http.client import HTTPConnection
 import io
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Timer
 import unittest
 from unittest.mock import patch
 
@@ -133,6 +136,26 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(cli.main(), 1)
             connect.assert_not_called()
         self.assertFalse((self.root / "runs").exists())
+
+    def test_gateway_interrupts_slow_body_on_detached_socket(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        client, peer = socket.socketpair()
+        with client, peer, patch.object(gateway, "HTTPSConnection") as https, \
+                patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())):
+            connection = HTTPConnection("example.invalid")
+            https.return_value = connection
+            connection.connect = lambda: setattr(connection, "sock", client)
+            # HTTP/1.0 detaches the socket. A second chunk resets the socket
+            # inactivity timeout but must not extend the request deadline.
+            peer.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            chunk = Timer(0.1, peer.sendall, args=(b" ",))
+            chunk.start()
+            try:
+                with self.assertRaisesRegex(ValueError, "response body.*budget exhausted"):
+                    gateway.request("office", {}, 0.4)
+            finally:
+                chunk.cancel()
+                chunk.join()
 
     def test_http_phases_share_one_timeout(self):
         url = gateway.urlsplit("https://example.invalid/v1")
@@ -277,6 +300,22 @@ class GatewayTest(unittest.TestCase):
             else:
                 self.assertIn("Could not save", errors.getvalue())
                 self.assertFalse((self.root / "research.log").exists())
+
+    def test_unauthorized_detached_socket_limits_error_read(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        client, peer = socket.socketpair()
+        with client, peer, patch.object(gateway, "HTTPSConnection") as https, \
+                patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
+                patch.object(gateway, "Timer", side_effect=lambda delay, *args, **kwargs:
+                             Timer(0.05 if delay == 3 else delay, *args, **kwargs)) as timers:
+            connection = HTTPConnection("example.invalid")
+            https.return_value = connection
+            connection.connect = lambda: setattr(connection, "sock", client)
+            peer.sendall(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 100\r\n\r\n{")
+            with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                gateway.request("office", {}, 5)
+            self.assertEqual(timers.call_args.args[0], 3)
+            https.assert_called_once()
 
     def test_unauthorized_stops_before_another_lookup_or_request(self):
         tokens = [subprocess.CompletedProcess([], 0, token) for token in (b"initial", b"replacement")]

@@ -1,5 +1,6 @@
 """OpenAI-compatible Chat Completions backend for named Keychain profiles."""
 
+from contextlib import suppress
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
 import json
@@ -12,6 +13,7 @@ import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Timer
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -145,6 +147,13 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         if connection.sock is not None:
             connection.sock.settimeout(timeout)
 
+    # Socket timeouts reset on each read. Interrupt even a continuously
+    # trickling response, including when HTTPConnection hands off its socket.
+    def interrupt(sock):
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    watchdog = None
     started = monotonic()
     phase = "connecting to the gateway or negotiating TLS"
     try:
@@ -159,6 +168,10 @@ def _request_json(name, method, endpoint, timeout, payload=None):
             body = json.dumps(payload).encode()
             logger.debug("POST %s request_bytes=%d", endpoint, len(body))
         refresh_timeout()
+        request_socket = connection.sock
+        watchdog = Timer(timeout, interrupt, args=(request_socket,))
+        watchdog.daemon = True
+        watchdog.start()
         connection.request(method, url.path.rstrip("/") + endpoint, body=body, headers=headers)
         phase = "waiting for response headers"
         logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
@@ -169,8 +182,13 @@ def _request_json(name, method, endpoint, timeout, payload=None):
             target = f"model {payload['model']}" if payload and "model" in payload else endpoint
             connect.cache_clear()
             remaining = deadline - monotonic()
-            if connection.sock is not None and remaining > 0:
-                connection.sock.settimeout(min(3, remaining))
+            # A connection-close response can detach the socket. Bound
+            # diagnostic reads even then, and even for trickling bodies.
+            if remaining > 3:
+                watchdog.cancel()
+                watchdog = Timer(3, interrupt, args=(request_socket,))
+                watchdog.daemon = True
+                watchdog.start()
             detail = unauthorized_message(response, token) if remaining > 0 else ""
             reason = f"gateway {name} returned HTTP 401 for {target}"
             raise ValueError(f"{reason}: {detail}" if detail else reason)
@@ -180,6 +198,9 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         logger.debug("%s", phase)
         refresh_timeout()
         body = response.read(8 * 1024 * 1024 + 1)
+        watchdog.cancel()
+        if monotonic() >= deadline:
+            raise TimeoutError("request budget exhausted")
         if len(body) > 8 * 1024 * 1024:
             raise ValueError("gateway response too large")
         phase = "parsing the response"
@@ -195,10 +216,14 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         raise ValueError(f"gateway {name} ({url.hostname}:{url.port or 443}) timed out while {phase} "
                          f"(socket timeout {timeout:.1f}s): {error}") from None
     except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+        if isinstance(error, (HTTPException, OSError)) and monotonic() >= deadline:
+            raise ValueError(f"gateway {name} timed out while {phase} (request budget exhausted)") from None
         logger.debug("%s during %s errno=%s elapsed=%.3fs", type(error).__name__, phase,
                      getattr(error, "errno", None), monotonic() - started)
         raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         try:
             connection.close()
         except TimeoutError as error:

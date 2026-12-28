@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from . import gateway
 from .handoffs import handoff, instructions, retry_route, save, unresolved
-from .runner import AGENT_ROLES, redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
+from .runner import AGENT_ROLES, archive_existing, redact, sensitive_name, agent, collect_evidence, git, snapshot, stage_label, verify
 
 
 STAGES = {
@@ -42,11 +42,32 @@ STAGE_PROGRESS = {
 }
 
 
+def validate_project_context(project):
+    for key in ("references", "constraints", "required_reading", "live_targets"):
+        values = project.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError(f"{key} must be an array of nonempty strings")
+    for key in ("skill", "target_label_suffix"):
+        if key in project and (not isinstance(project[key], str) or not project[key].strip()):
+            raise ValueError(f"{key} must be a nonempty string")
+    aliases = project.get("target_aliases", {})
+    if not isinstance(aliases, dict) or any(
+        not key.strip() or not isinstance(value, str) or not value.strip() for key, value in aliases.items()
+    ):
+        raise ValueError("target_aliases must map nonempty names to target identifiers")
+    if aliases:
+        normalized = {key.strip().casefold(): value.strip() for key, value in aliases.items()}
+        if len(normalized) != len(aliases):
+            raise ValueError("duplicate target aliases after case normalization")
+        project["target_aliases"] = normalized
+    ssh = project.get("ssh", {})
+    if not isinstance(ssh, dict) or any(not isinstance(ssh.get(k, ""), str) for k in ("config", "section")):
+        raise ValueError("ssh must be a table with string config and section settings")
+
+
 def load_project(path, *, solution_only=False):
     project = tomllib.loads(path.read_text())
-    targets = project.get("live_targets", [])
-    if not isinstance(targets, list) or any(not isinstance(t, str) or not t.strip() for t in targets):
-        raise ValueError("live_targets must be an array of nonempty target names")
+    validate_project_context(project)
     for field in ("checks", "evidence_sources"):
         entries = project.get(field, [])
         if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
@@ -72,7 +93,7 @@ def load_project(path, *, solution_only=False):
             raise ValueError(f"{name}: remove credentials from command arguments")
         names.add(name)
         timeout = check.get("timeout", 300)
-        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        if type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX:
             raise ValueError(f"invalid timeout for {name}")
     for collector in project.get("evidence_sources", []):
         if not isinstance(collector.get("live", False), bool):
@@ -146,6 +167,7 @@ def initialize(args, run):
     if standalone:
         context = tomllib.loads(manifest.read_text()) if manifest else {}
         project = {k: context[k] for k in ("name", "skill", "references", "constraints", "models") if k in context}
+        validate_project_context(project)
     else:
         project = load_project(manifest, solution_only=args.solution_only)
     models = resolve_models(project, args.model, getattr(args, "agent_model", ()),
@@ -576,6 +598,14 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
             meta["timeout"] = resume_timeout
         while True:
             stage, attempt, detail = db.execute("SELECT * FROM state").fetchone()
+            # Publish staged feedback only for the committed attempt. Rename
+            # last so a crash during cleanup can be resumed idempotently.
+            pending_goal = run / "attempts" / str(attempt) / "goal.md.pending"
+            if pending_goal.is_file():
+                if solution_only:
+                    (run / "solution.md").unlink(missing_ok=True)
+                (run / "summary.md").unlink(missing_ok=True)
+                pending_goal.replace(run / "goal.md")
             if stage in {"complete", "blocked"}:
                 try:
                     summarize(run, meta, workspace, stage, attempt, detail)
@@ -591,13 +621,17 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                 if not feedback:
                     return int(stage == "blocked")
                 if solution_only and (run / "solution.md").is_file():
-                    (run / "solution.md").replace(run / "attempts" / str(attempt) / "solution.md")
-                (run / "summary.md").unlink(missing_ok=True)
-                with (run / "goal.md").open("a") as notes:
-                    notes.write(f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n")
+                    shutil.copyfile(run / "solution.md", run / "attempts" / str(attempt) / "solution.md")
                 previous = run / "attempts" / str(attempt)
                 following = previous.parent / str(attempt + 1)
-                following.mkdir(exist_ok=True)
+                # A failed checkpoint may have staged a different retry route.
+                # Preserve its evidence without inheriting its draft or execution.
+                if following.exists():
+                    archive_existing(previous, [following])
+                following.mkdir()
+                (following / "goal.md.pending").write_text(
+                    (run / "goal.md").read_text() + f"\n## Follow-up after attempt {attempt}\n\n{redact(feedback)}\n"
+                )
                 save(following, "follow-up", "USER_INPUT", source_attempt=attempt)
                 if modern and uncertain_execution(previous):
                     retry_stage(db, meta, previous, attempt, "VALIDATION_REQUIRED")
@@ -643,9 +677,11 @@ def execute(run, *, interactive=False, resume_target=None, resume_timeout=None):
                     continue
                 if stage == "verify":
                     tree = snapshot(workspace, index)
-                    (evidence / "patch.diff").write_bytes(
-                        git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
-                    )
+                    patch = git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
+                    archive_existing(evidence, [evidence / name for name in (
+                        "patch.diff", "checks", "checks.json", "verified-tree", "verify.json",
+                    )])
+                    (evidence / "patch.diff").write_bytes(patch)
                     passed = verify(
                         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
                         attempt=attempt, run_id=run.name, offline=modern or offline, backend_gw=meta.get("backend_gw"),

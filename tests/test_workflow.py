@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ class Workflow(unittest.TestCase):
         with patch.object(cli, "collect_evidence", side_effect=interrupt_after):
             with self.assertRaises(KeyboardInterrupt):
                 self.execute("research", "READY", "built")
-        with sqlite3.connect(self.run_dir / "state.sqlite") as db:
+        with closing(sqlite3.connect(self.run_dir / "state.sqlite")) as db:
             self.assertEqual(db.execute("SELECT stage FROM state").fetchone(), ("collect",))
         self.assertEqual(self.execute("BLOCKED"), 1)
         self.assertEqual(self.roles, ["research", "plan", "build", "review"])
@@ -164,7 +165,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(len(list(self.root.glob("history/*/review.md"))), 1)
 
     def test_target_aliases(self):
-        project = {"target_aliases": {"test lab": "test"}, "live_targets": ["test"]}
+        self.args.project.write_text('target_aliases={"Test Lab"="test"}\nlive_targets=["test"]')
+        project = cli.load_project(self.args.project, solution_only=True)
         target = cli.normalize_target(project, " Test Lab ")
         self.assertEqual(target, "test")
         cli.validate_target(project, target)
@@ -232,10 +234,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             agent.assert_not_called()
 
     def test_invalid_manifest_types(self):
-        for entry in ('live_targets="lab"', 'checks="test"', 'evidence_sources=[1]',
+        for entry in ('references="file"', 'constraints="rule"', 'required_reading=[1]',
+                      'skill=true', 'target_aliases={lab=1}', 'target_label_suffix=1',
+                      'target_aliases={Lab="a", lab="b"}', 'ssh="lab"', 'ssh={config=1}',
+                      'live_targets="lab"', 'checks="test"', 'evidence_sources=[1]',
                       '[[checks]]\nname="unit"\nargv="true"',
                       '[[checks]]\nname="unit"\nargv=["true"]\ntimeout=true',
                       '[[checks]]\nname="unit"\nargv=["true"]\ntimeout=nan',
+                      '[[checks]]\nname="unit"\nargv=["true"]\ntimeout=1e50',
                       '[[evidence_sources]]\nname="unit"\nargv=["true"]\nenv=1'):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 self.args.project.write_text(entry)
@@ -485,6 +491,68 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         prompt = cli.prompt_for("research", self.run_dir, meta, 1, self.run_dir)
         self.assertIn("Offline target context: lab.", prompt)
         self.assertEqual((self.run_dir / "goal.md").read_text().strip(), self.args.goal)
+
+    def test_interrupted_follow_up_keeps_published_result(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
+        with patch.object(cli, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(cli, "checkpoint", side_effect=OSError("write failed")), \
+                self.assertRaisesRegex(OSError, "write failed"):
+            self.execute(interactive=True)
+        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "First solution")
+        self.assertTrue((self.run_dir / "summary.md").is_file())
+        self.assertEqual(self.execute(), 0)
+        self.assertNotIn("Revise plan", (self.run_dir / "goal.md").read_text())
+
+    def test_changed_follow_up_does_not_reuse_uncommitted_retry(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 0
+        cli.initialize(self.args, self.run_dir)
+        self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED")
+        with patch.object(cli, "prompt_multiline", return_value="retry"), \
+                patch.object(cli, "checkpoint", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.execute(interactive=True)
+        second = self.run_dir / "attempts/2"
+        self.assertTrue((second / "retry.json").exists())
+        with patch.object(cli, "prompt_multiline", side_effect=["New evidence", ""]):
+            self.assertEqual(self.execute("sources", "READY", "new draft", "validated",
+                                          "PASS\nUpdated solution", interactive=True), 0)
+        self.assertEqual(cli.solution_build_dir(second), second)
+        self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/2/retry.json")))
+
+    def test_follow_up_recovers_after_checkpoint(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
+        checkpoint = cli.checkpoint
+
+        def interrupt(*args):
+            checkpoint(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(cli, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(cli, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute(interactive=True)
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual((self.run_dir / "goal.md").read_text().count("Revise plan"), 1)
+        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertIn("Attempt 2", (self.run_dir / "summary.md").read_text())
+
+    def test_reverification_preserves_patch_and_check_history(self):
+        self.args.check_mode = "read-only"
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+            self.execute("research", "READY", "built", "PASS")
+        evidence = self.run_dir / "attempts/1"
+        old_patch = (evidence / "patch.diff").read_bytes()
+        (self.source / "new.txt").write_text("updated")
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        archived, = (evidence / "history").glob("*/patch.diff")
+        self.assertEqual(archived.read_bytes(), old_patch)
+        self.assertIn("new.txt", (evidence / "patch.diff").read_text())
+        for name in ("checks", "checks.json", "verified-tree", "verify.json"):
+            self.assertTrue((archived.parent / name).exists())
 
     def test_follow_up_preserves_previous_solution(self):
         self.args.solution_only = True
