@@ -95,6 +95,34 @@ def contains_token(value, token):
     return isinstance(value, str) and token in value
 
 
+def unauthorized_message(response, token):
+    from .runner import redact
+
+    try:
+        body = response.read(16385)
+    except (OSError, HTTPException):
+        return ""
+    if not isinstance(body, bytes) or len(body) > 16384:
+        return ""
+    text = body.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        if text.startswith(("<", "{", "[")):
+            return ""
+        data = text
+    if isinstance(data, dict):
+        error = data.get("error")
+        nested = error.get("message") if isinstance(error, dict) else None
+        data = next((value for value in (nested, data.get("message"), data.get("error_description"),
+                     data.get("detail"), error) if isinstance(value, str) and value.strip()), "")
+    if not isinstance(data, str):
+        return ""
+    message = redact(data.replace(token, "[REDACTED]"))
+    message = "".join(char if char.isprintable() else " " for char in message)
+    return " ".join(message.split())[:512]
+
+
 def _request_json(name, method, endpoint, timeout, payload=None):
     url, context, token = connect(name)
     connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
@@ -116,6 +144,14 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
         response = connection.getresponse()
         logger.debug("HTTP %s elapsed=%.3fs", response.status, monotonic() - started)
+        if response.status == 401:
+            target = f"model {payload['model']}" if payload and "model" in payload else endpoint
+            connect.cache_clear()
+            if connection.sock is not None:
+                connection.sock.settimeout(min(3, timeout))
+            detail = unauthorized_message(response, token)
+            reason = f"gateway {name} returned HTTP 401 for {target}"
+            raise ValueError(f"{reason}: {detail}" if detail else reason)
         if response.status != 200:
             raise ValueError(f"gateway {name} returned HTTP {response.status}")
         phase = "reading the response body"

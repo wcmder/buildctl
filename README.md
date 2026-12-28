@@ -121,6 +121,8 @@ buildctl gateway test office --model MODEL_ID --timeout 90 --debug
 
 The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
 
+On HTTP 401, buildctl displays the sanitized gateway error message when available, clears the cached credential and stops without retrying. After resolving the authentication issue, use `buildctl resume RUN_ID --debug` to resume the saved run with the current Keychain token.
+
 Add `--debug` to a run or resume command to show timestamped diagnostics on stderr. To save them alongside other errors, redirect stderr to a file.
 
 ```sh

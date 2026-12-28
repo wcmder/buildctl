@@ -256,3 +256,28 @@ class GatewayTest(unittest.TestCase):
             else:
                 self.assertIn("Could not save", errors.getvalue())
                 self.assertFalse((self.root / "research.log").exists())
+
+    def test_unauthorized_stops_before_another_lookup_or_request(self):
+        tokens = [subprocess.CompletedProcess([], 0, token) for token in (b"initial", b"replacement")]
+        with patch.object(subprocess, "run", side_effect=tokens) as lookup, \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            connection.getresponse.return_value.status = 401
+            connection.getresponse.return_value.read.return_value = b'{"error":{"message":"API key locked"}}'
+            with self.assertRaisesRegex(ValueError, "HTTP 401 for model review-model: API key locked"):
+                gateway.request("office", {"model": "review-model"}, 30)
+            lookup.assert_called_once()
+            connection.request.assert_called_once()
+            connection.close.assert_called_once()
+
+    def test_unauthorized_message_filters_credentials(self):
+        response = unittest.mock.Mock()
+        response.read.return_value = b'{"error":"unauthorized","error_description":"Locked fixture-token Bearer other-secret"}'
+        detail = gateway.unauthorized_message(response, "fixture-token")
+        self.assertIn("Locked", detail)
+        self.assertNotIn("fixture-token", detail)
+        self.assertNotIn("other-secret", detail)
+        response.read.return_value = b"Account locked"
+        self.assertEqual(gateway.unauthorized_message(response, "fixture-token"), "Account locked")
+        response.read.side_effect = TimeoutError()
+        self.assertEqual(gateway.unauthorized_message(response, "fixture-token"), "")
