@@ -20,6 +20,13 @@ from . import gateway
 from .terminal import visible, warn
 
 
+def checkout_path(staging, *, source, in_place, solution_only):
+    """Only isolated implementations produce a run-level worktree."""
+    if in_place:
+        return Path(source)
+    return (staging if solution_only else staging.parent) / "workspace"
+
+
 def sensitive_name(name):
     return bool(re.search(r"(?:^|_)(?:password|passwd|token|secret|api_key|private_key|access_key|authorization)$", name, re.I))
 

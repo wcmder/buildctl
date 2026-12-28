@@ -15,7 +15,7 @@ import tomllib
 from uuid import uuid4
 
 from . import gateway
-from .runner import AGENT_ROLES, git, redact, sensitive_name
+from .runner import AGENT_ROLES, checkout_path, git, redact, sensitive_name
 from .storage import database, read_state
 from .terminal import display, display_patch, prompt_multiline, recovery, visible, warn
 from .workflow import WORKFLOW_VERSION, execute, load_run, state_detail, terminal_paths, validate_target, workspace_has_changes
@@ -150,17 +150,17 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
-    state_dir = run.parent.parent
+    state_dir = run.parent.parent.parent
     if not state_dir.exists():
         warn(f"Run target folder {state_dir} was not found. Creating it.")
-    run.mkdir(parents=True, mode=0o700)
-    print(f"Run {run.name}", flush=True)
-    workspace = source
+    run.parent.mkdir(parents=True, mode=0o700)
+    run.mkdir(mode=0o700)
+    print(f"Run {run.parent.name}", flush=True)
+    workspace = checkout_path(run, source=source, in_place=args.in_place, solution_only=args.solution_only)
     if standalone:
         workspace.mkdir()
     elif not args.in_place:
         repository = run / "repository"
-        workspace = run / "workspace"
         git(run, "clone", "--quiet", "--no-checkout", "--no-local", "--", str(source), str(repository))
         git(repository, "worktree", "add", "--quiet", "--detach", str(workspace), revision)
     for entry in project.get("required_reading", []):
@@ -183,7 +183,7 @@ def initialize(args, run):
     (run / "goal.md").write_text(args.goal.rstrip("\n") + "\n")
     metadata = {
         "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
-        "name": getattr(args, "name", None), "run_id": run.name,
+        "name": getattr(args, "name", None), "run_id": run.parent.name,
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model or getattr(args, "gateway_default", None) or DEFAULT_MODEL, "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
@@ -443,7 +443,7 @@ def main():
         run_id = f"{args.name}-{run_id}"
     if not re.fullmatch(rf"(?:{NAME_PATTERN}-)?[0-9a-f]{{12}}", run_id):
         parser.error("invalid run ID")
-    run = args.state_dir.resolve() / "runs" / run_id
+    run = args.state_dir.resolve() / "runs" / run_id / "staging"
     try:
         if args.command == "run":
             if args.max_revisions is not None and args.max_revisions < 0:
@@ -467,14 +467,14 @@ def main():
         stage, attempt, detail = read_state(run / "state.sqlite")
         if args.command == "status":
             display(f"{run_id}  {stage}  attempt {attempt}")
-            print(f"runs/{run.name}")
-            if (run / "summary.md").is_file():
-                print(f"Summary: runs/{run.name}/summary.md")
+            print(f"runs/{run.parent.name}")
+            if (run.parent / "summary.md").is_file():
+                print(f"Summary: runs/{run.parent.name}/summary.md")
             if detail or stage in {"complete", "blocked"}:
                 display(terminal_paths(run, state_detail(run, stage, attempt, detail)))
         else:
             if json.loads((run / "run.json").read_text()).get("solution_only"):
-                raise ValueError(f"solution-only runs produce a recommendation at {run / 'solution.md'} after review passes")
+                raise ValueError(f"solution-only runs produce a recommendation at {run.parent / 'solution.md'} after review passes")
             patch = run / "attempts" / str(attempt) / "patch.diff"
             if not patch.is_file():
                 raise ValueError("current attempt has no captured patch")

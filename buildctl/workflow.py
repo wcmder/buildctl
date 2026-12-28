@@ -7,11 +7,11 @@ import re
 import sqlite3
 import subprocess
 
-from . import attempts, gateway, routing
+from . import attempts, gateway, publication, routing
 from .evidence import ReviewEvidence, execution, record, requires_readback
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, git, redact, snapshot, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, checkout_path, collect_evidence, git, redact, snapshot, stage_label, verify
 from .storage import check_state_writable, database, read_state
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import checkout_digest, matches_verification, solution_digest
@@ -80,7 +80,7 @@ def state_detail(run, stage, attempt, detail):
 
 
 def terminal_paths(run, text):
-    return text.replace(str(run) + "/", f"runs/{run.name}/")
+    return text.replace(str(run.parent) + "/", f"runs/{run.parent.name}/")
 
 
 def valid_summary(sections):
@@ -97,7 +97,7 @@ def publish_summary(run, stage, attempt, status, sections):
 
 
 def summary_text(run, attempt, status, sections):
-    text = f"# Run {run.name} · Attempt {attempt}\n\n**Status — {status}**\n"
+    text = f"# Run {run.parent.name} · Attempt {attempt}\n\n**Status — {status}**\n"
     for key in SUMMARY_FIELDS:
         text += f"\n## {key}\n\n{sections[key].strip()}\n"
     return text
@@ -113,7 +113,7 @@ def publish_markdown(path, text):
 def summarize(run, meta, workspace, stage, attempt, detail):
     evidence = run / "attempts" / str(attempt)
     report = evidence / "summary.md"
-    latest = run / "summary.md"
+    latest = run.parent / "summary.md"
     marker = evidence / "summary.json"
     status = stage.upper()
     if stage == "complete" and validation_incomplete(evidence):
@@ -128,13 +128,17 @@ def summarize(run, meta, workspace, stage, attempt, detail):
         print(stage_label("summary", attempt), f"[{visible(agent_model(meta, 'summary'))}]", flush=True)
         prompt = summary_prompt(run, meta, evidence, stage, attempt, status, state_detail(run, stage, attempt, detail))
         response = agent(workspace, evidence, "summary", prompt, agent_model(meta, "summary"), meta["timeout"],
-              attempt=attempt, run_id=run.name, standalone=meta["standalone"],
+              attempt=attempt, run_id=run.parent.name, standalone=meta["standalone"],
               offline=True, allow_network=False, backend_gw=meta.get("backend_gw"))
         data = publish_summary(run, stage, attempt, status, json.loads(response))
     original = summary_text(run, attempt, status, data["sections"])
+    if stage == "complete":
+        build = attempts.solution_build_dir(evidence) if meta["solution_only"] else None
+        files = publication.destinations(run, evidence, build)
+        original = publication.public_links(original, files)
     # Compare bytes so a damaged Markdown file can be repaired from valid JSON.
-    for path, prefix in ((report, "../../"), (latest, "")):
-        expected = original.replace(str(run) + "/", prefix)
+    for path, prefix in ((report, "../../../"), (latest, "")):
+        expected = original.replace(str(run.parent) + "/", prefix)
         if not path.is_file() or path.read_bytes() != expected.encode("utf-8"):
             publish_markdown(path, expected)
     display(terminal_paths(run, f"{original}Summary: {latest}"))
@@ -190,7 +194,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
     solution_only = meta["solution_only"]
     offline = meta.get("check_mode") == "read-only"
     live = not offline and not solution_only
-    workspace = Path(meta["source"]) if meta.get("in_place") else run / "workspace"
+    workspace = checkout_path(run, source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
     lock_path = run / "lock"
     if meta.get("in_place") and not solution_only:
         lock_path = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "buildctl.lock").decode().strip())
@@ -210,11 +214,18 @@ def execute(run, *, interactive=False, resume_timeout=None):
             stage, attempt, detail = read_state(state_path)
             evidence = run / "attempts" / str(attempt)
             attempts.publish_goal(run, evidence, solution_only)
+            if stage == "complete" and solution_only:
+                if not solution_is_current(evidence, record(evidence, "validate")):
+                    raise ValueError("Restore the validated Builder files before publishing final artifacts")
+            if stage == "complete":
+                publication.publish(run, evidence, attempts.solution_build_dir(evidence) if solution_only else None)
             if stage in {"complete", "blocked"}:
                 try:
                     summarize(run, meta, workspace, stage, attempt, detail)
                 except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {run.name}.")
+                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {run.parent.name}.")
+                if stage == "complete" and solution_only:
+                    display(terminal_paths(run, f"Final files: {run.parent}/"))
                 display(terminal_paths(run, f"{stage}: {state_detail(run, stage, attempt, detail)}"))
                 feedback = ""
                 if interactive:
@@ -251,7 +262,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     continue
                 if stage == "collect":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.parent.name,
                                      offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"), phase="after")
                     checkpoint(state_path, routing.next_stage(meta, stage), attempt)
                     continue
@@ -262,7 +273,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     (evidence / "patch.diff").write_bytes(patch)
                     passed = verify(
                         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
-                        attempt=attempt, run_id=run.name, offline=True, backend_gw=meta.get("backend_gw"),
+                        attempt=attempt, run_id=run.parent.name, offline=True, backend_gw=meta.get("backend_gw"),
                     )
                     if snapshot(workspace, index) != tree or checkout_digest(workspace) != runtime:
                         raise ValueError("validation changed the checkout, including ignored files")
@@ -277,7 +288,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if not meta["standalone"] and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.parent.name, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"}
                 if solution_only and stage == "build":
@@ -310,7 +321,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     checkpoint(state_path, "validate", attempt, "execution requires independent readback")
                 report = agent(
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
-                    agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=run.name,
+                    agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=run.parent.name,
                     standalone=meta["standalone"], backend_gw=meta.get("backend_gw"),
                     artifact_build=solution_only and stage == "build",
                     allow_network=network and not meta["standalone"],
@@ -359,7 +370,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                             if result == "VALIDATION_INCOMPLETE":
                                 recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
                             publish_markdown(result_path, recommendation + "\n")
-                        checkpoint(state_path, "complete", attempt, str(result_path))
+                        checkpoint(state_path, "complete", attempt, str(run.parent / result_path.name))
                     else:
                         advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"])
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:

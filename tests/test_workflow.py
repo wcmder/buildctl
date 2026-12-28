@@ -23,7 +23,7 @@ class Workflow(unittest.TestCase):
         for args in (["init", "-q"], ["-c", "user.name=Test", "-c", "user.email=test@example.org",
                                       "commit", "-qm", "base", "--allow-empty"]):
             subprocess.run(["git", *args], cwd=self.source, check=True)
-        self.run_dir = self.root / "run"
+        self.run_dir = self.root / "run/staging"
         manifest = self.root / "project.toml"
         manifest.write_text('skill="skill.md"\nlive_targets=["lab"]\n[[checks]]\nname="unit"\nargv=["false"]\n')
         (self.root / "skill.md").write_text("test")
@@ -238,7 +238,7 @@ class Workflow(unittest.TestCase):
                 return original(*args, **kwargs)
             with patch.object(self, "fake_agent", resume):
                 self.assertEqual(self.execute("BLOCKED"), 1)
-        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 1))
         archived, = folder.glob("history/*/validate.json")
         self.assertEqual(json.loads(archived.read_text())["outcome"], "PASS")
@@ -261,7 +261,7 @@ class Workflow(unittest.TestCase):
             self.assertEqual(self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
                                           "UNVERIFIED", "VALIDATION_INCOMPLETE\nStale", "PASS", "PASS\nFresh"), 0)
         self.assertEqual(self.roles[-4:], ["validate", "review", "validate", "review"])
-        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "Fresh")
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(), "Fresh")
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("complete", 2))
 
     def test_bad_summary_never_publishes_raw_output(self):
@@ -283,7 +283,7 @@ class Workflow(unittest.TestCase):
             for name in ("summary.md", "attempts/1/summary.md", "attempts/1/summary.json"):
                 self.assertFalse((self.run_dir / name).exists())
         self.assertEqual(self.execute(), 1)
-        self.assertIn("## Impact", (self.run_dir / "summary.md").read_text())
+        self.assertIn("## Impact", (self.run_dir.parent / "summary.md").read_text())
 
     def test_snapshots_and_redaction(self):
         sandbox = self.root / "mock-codex"
@@ -404,7 +404,7 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
             self.execute("sources", "READY", "draft", "PASS", "PASS\nFirst answer")
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
         self.assertFalse((folder / "review.md").exists())
-        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertEqual(self.execute("BLOCKED"), 1)
         self.assertEqual(self.roles[-2:], ["review", "review"])
         self.assertEqual((folder / "review.md").read_text().splitlines()[0], "BLOCKED")
@@ -487,7 +487,51 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         route = json.loads((self.run_dir / "attempts/1/routing.json").read_text())
         self.assertEqual(route["requested"], "VALIDATION_INCOMPLETE")
         self.assertEqual(route["outcome"], "VALIDATION_REQUIRED")
-        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "Confirmed")
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(), "Confirmed")
+        final = self.run_dir.parent / "solution.md"
+        final.unlink()
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(final.read_text().strip(), "Confirmed")
+
+    def test_final_documents_and_links_survive_publication_retry(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        root = self.run_dir.parent
+        source = self.run_dir / "attempts/1/artifacts"
+        source.mkdir(parents=True)
+        (source / "solution.md").write_text("Detailed comparison")
+        (source / "diagram.svg").write_text("<svg/>")
+        (source / "assets").mkdir()
+        (source / "assets/data.json").write_text("{}")
+        with patch("buildctl.publication.shutil.copy2", side_effect=OSError("interrupted copy")):
+            with self.assertRaisesRegex(OSError, "interrupted copy"):
+                self.execute("sources", "READY", "draft", "validated",
+                             f"PASS\n[Design]({source / 'solution.md'})")
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual({p.name for p in root.iterdir()},
+                         {"solution.md", "summary.md", "design.md", "diagram.svg", "assets", "staging"})
+        self.assertEqual((root / "solution.md").read_text().strip(), f"[Design]({root / 'design.md'})")
+        self.assertEqual((root / "design.md").read_text(), "Detailed comparison")
+        self.assertEqual((root / "assets/data.json").read_text(), "{}")
+        (root / "diagram.svg").write_text("edited")
+        with patch.object(workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
+            self.assertEqual(self.execute("BLOCKED", interactive=True), 1)
+        self.assertEqual({p.name for p in root.iterdir()}, {"summary.md", "staging"})
+        self.assertEqual((source.parent / "published/diagram.svg").read_text(), "edited")
+        self.assertEqual((source / "diagram.svg").read_text(), "<svg/>")
+
+    def test_publication_preserves_existing_directory(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir.parent / "solution.md"
+        folder.mkdir()
+        (folder / "notes").write_text("keep")
+        with self.assertRaisesRegex(ValueError, "Move the existing"):
+            self.execute("research", "READY", "draft", "PASS", "PASS\nSolution")
+        self.assertEqual((folder / "notes").read_text(), "keep")
+        folder.rename(self.run_dir.parent / "notes-backup")
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(folder.read_text().strip(), "Solution")
 
     def test_recoverable_gap_uses_existing_loop_and_budget(self):
         meta = {"max_revisions": 8, "solution_only": True}
@@ -513,7 +557,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED",
                                      "VALIDATION_INCOMPLETE\nOption A requires a pilot."), 0)
-        solution = (self.run_dir / "solution.md").read_text()
+        solution = (self.run_dir.parent / "solution.md").read_text()
         self.assertIn("Validation incomplete", solution)
         self.assertIn("Option A", solution)
         self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review"])
@@ -529,7 +573,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertIn("validation incomplete", workflow.state_detail(self.run_dir, stage, attempt, detail))
         with patch.object(workflow, "agent", side_effect=AssertionError("unexpected dispatch")):
             self.assertEqual(workflow.execute(self.run_dir), 0)
-        self.assertIn("VALIDATION_INCOMPLETE", (self.run_dir / "summary.md").read_text())
+        self.assertIn("VALIDATION_INCOMPLETE", (self.run_dir.parent / "summary.md").read_text())
 
     def test_uncertain_review_prompt_only_offers_blocked(self):
         self.live_run()
@@ -574,7 +618,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "validated",
                                       "VALIDATION_INCOMPLETE\nResearch passed. Pilot pending."), 0)
-        self.assertIn("Pilot pending", (self.run_dir / "solution.md").read_text())
+        self.assertIn("Pilot pending", (self.run_dir.parent / "solution.md").read_text())
 
     def test_summary_displays_safe_text_on_first_run_and_resume(self):
         cli.initialize(self.args, self.run_dir)
@@ -594,7 +638,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_summary_cached_across_resume(self):
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "BLOCKED"), 1)
-        summary = self.run_dir / "summary.md"
+        summary = self.run_dir.parent / "summary.md"
         self.assertIn("Status — BLOCKED", summary.read_text())
         with patch.object(workflow, "agent") as agent:
             self.assertEqual(workflow.execute(self.run_dir), 1)
@@ -635,7 +679,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_resume_repairs_invalid_utf8_in_both_summary_copies(self):
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("sources", "BLOCKED"), 1)
-        files = (self.run_dir / "summary.md", self.run_dir / "attempts/1/summary.md")
+        files = (self.run_dir.parent / "summary.md", self.run_dir / "attempts/1/summary.md")
         saved = [path.read_bytes() for path in files]
         for path in files:
             path.write_bytes(b"\xff")
@@ -649,7 +693,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         with patch.object(workflow, "summarize", side_effect=ValueError("empty summary")):
             self.assertEqual(self.execute("research", "BLOCKED"), 1)
         self.assertEqual(self.execute(), 1)
-        self.assertTrue((self.run_dir / "summary.md").exists())
+        self.assertTrue((self.run_dir.parent / "summary.md").exists())
 
     def test_unicode_separator_in_json_does_not_shift_readback(self):
         from buildctl.handoffs import handoff, reconcile_readback
@@ -716,10 +760,10 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
 
         with patch.object(Path, "write_text", interrupt), self.assertRaisesRegex(OSError, "short write"):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nAnswer")
-        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
         self.assertEqual(self.execute("PASS\nRecovered"), 0)
-        self.assertEqual((self.run_dir / "solution.md").read_text(), "Recovered\n")
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text(), "Recovered\n")
         partial, = (self.run_dir / "attempts/1/history").glob("*/solution.md.tmp")
         self.assertEqual(partial.read_text(), "Ans")
         self.assertEqual(self.roles[-2:], ["review", "review"])
@@ -737,7 +781,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nOld result")
         self.assertEqual(self.execute("BLOCKED"), 1)
-        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/solution.md")))
 
     def test_repeated_review_discards_uncommitted_validation_route(self):
@@ -1001,9 +1045,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_resume_inherits_and_overrides_run_flags(self):
         self.args.interactive = False
         self.args.debug = True
-        run = self.root / "runs/0123456789ab"
+        run = self.root / "runs/0123456789ab/staging"
         cli.initialize(self.args, run)
-        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.name]
+        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.parent.name]
         for flags, interactive, debug in [([], False, True), (["--interactive", "--no-debug"], True, False)]:
             with patch.object(sys, "argv", argv + flags), patch.object(sys.stdin, "isatty", return_value=True), \
                     patch.object(sys.stdout, "isatty", return_value=True), patch.object(cli, "execute") as execute, \
@@ -1034,9 +1078,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 probe.assert_called_once_with("office", "demo", seconds)
 
     def test_resume_timeout_is_temporary(self):
-        run = self.root / "runs/0123456789ab"
+        run = self.root / "runs/0123456789ab/staging"
         cli.initialize(self.args, run)
-        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.name, "--timeout"]
+        argv = ["buildctl", "--state-dir", str(self.root), "resume", run.parent.name, "--timeout"]
         with patch.object(sys, "argv", argv + ["0"]), self.assertRaises(SystemExit):
             cli.main()
         for flags, seconds in [(["--timeout", "60"], 3600), ([], 10)]:
@@ -1076,6 +1120,12 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual((attempts / "1/artifacts/diagram.drawio").read_text(), "version 1")
         self.assertEqual((attempts / "2/artifacts/diagram.drawio").read_text(), "version 2")
         self.assertFalse((self.source / "diagram.drawio").exists())
+        final = self.run_dir.parent / "diagram.drawio"
+        self.assertEqual(final.read_text(), "version 2")
+        final.write_text("user edit")
+        self.assertEqual((attempts / "2/artifacts/diagram.drawio").read_text(), "version 2")
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(final.read_text(), "user edit")
 
     def test_unsupported_workflows_cannot_dispatch_agents(self):
         cli.initialize(self.args, self.run_dir)
@@ -1118,8 +1168,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 patch.object(workflow, "checkpoint", side_effect=OSError("write failed")), \
                 self.assertRaisesRegex(OSError, "write failed"):
             self.execute(interactive=True)
-        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "First solution")
-        self.assertTrue((self.run_dir / "summary.md").is_file())
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(), "First solution")
+        self.assertTrue((self.run_dir.parent / "summary.md").is_file())
         self.assertEqual(self.execute(), 0)
         self.assertNotIn("Revise plan", (self.run_dir / "goal.md").read_text())
 
@@ -1154,8 +1204,8 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.execute(interactive=True)
         self.assertEqual(self.execute("BLOCKED"), 1)
         self.assertEqual((self.run_dir / "goal.md").read_text().count("Revise plan"), 1)
-        self.assertFalse((self.run_dir / "solution.md").exists())
-        self.assertIn("Attempt 2", (self.run_dir / "summary.md").read_text())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+        self.assertIn("Attempt 2", (self.run_dir.parent / "summary.md").read_text())
 
     def test_reverification_preserves_patch_and_check_history(self):
         self.args.check_mode = "read-only"
@@ -1179,7 +1229,17 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution",
                          "BLOCKED", interactive=True)
         self.assertEqual((self.run_dir / "attempts/1/solution.md").read_text().strip(), "First solution")
-        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertFalse((self.run_dir / "artifacts").is_symlink())
+        self.assertTrue((self.run_dir / "attempts/1/artifacts").is_dir())
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+
+    def test_isolated_solution_checkout_stays_in_staging(self):
+        self.args.in_place = False
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "PASS", "PASS\nAdvice"), 0)
+        self.assertTrue((self.run_dir / "workspace/.git").is_file())
+        self.assertFalse((self.run_dir.parent / "workspace").exists())
 
     def test_isolated_checks_use_committed_code_and_source_configuration(self):
         self.args.in_place = False
@@ -1196,7 +1256,28 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.project.write_text('required_reading=["example.py"]\n[[checks]]\nname="local"\nargv='
                                      + json.dumps(command))
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("sources", "READY", "built", "PASS"), 0)
+        checkout = self.run_dir.parent / "workspace"
+        original = self.fake_agent
+
+        def edit(workspace, directory, stage, prompt, *args, **kwargs):
+            if stage == "build":
+                self.assertEqual(workspace, checkout)
+                self.assertIn(f"Checkout: {checkout}.", prompt)
+                (workspace / "result.txt").write_text("isolated edit")
+            return original(workspace, directory, stage, prompt, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", edit):
+            self.assertEqual(self.execute("sources", "READY", "built", "PASS"), 0)
+        self.assertEqual({p.name for p in self.run_dir.parent.iterdir()}, {"staging", "workspace", "patch.diff", "summary.md"})
+        self.assertFalse((self.run_dir / "workspace").exists())
+        self.assertEqual(Path(runner.git(checkout, "rev-parse", "--show-toplevel").decode().strip()), checkout)
+        self.assertEqual((checkout / "example.py").read_text(), "value = 'committed'")
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual((checkout / "result.txt").read_text(), "isolated edit")
+        self.assertFalse((self.source / "result.txt").exists())
+        self.assertIn("result.txt", (self.run_dir.parent / "patch.diff").read_text())
+        self.assertEqual((self.run_dir.parent / "patch.diff").read_bytes(),
+                         (self.run_dir / "attempts/1/patch.diff").read_bytes())
         log = self.run_dir / "attempts/1/checks/local.log"
         self.assertEqual(log.read_text().strip(), "committed local configuration")
         self.assertEqual(code.read_text(), "value = 'uncommitted'")

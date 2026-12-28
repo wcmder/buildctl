@@ -15,7 +15,7 @@ Choose a workflow based on whether you want advice or code changes, then choose 
 | Implement a change · Offline | `buildctl run --workspace PATH --read-only-check` | Checkout edits, `patch.diff`, local check results and review findings. |
 | Implement a change · Live | `buildctl run --workspace PATH --live-check --target NAME` | Checkout edits, `patch.diff`, local checks, an execution report and independent target validation. |
 
-**Which files can change?** Solution-only runs leave the project checkout unchanged and save requested deliverables under the run’s `attempts/<number>/artifacts/` directory. Implementation runs can edit the checkout even with `--read-only-check`. Workspace runs default to `--in-place`. Use `--isolated` to work from a separate checkout of a committed revision.
+**Which files can change?** Solution-only runs leave the project checkout unchanged and publish independent copies of final deliverables directly in `.buildctl/runs/RUN_ID/`. The original evidence stays under `staging/`. Implementation runs can edit the checkout even with `--read-only-check`. Workspace runs default to `--in-place`. Use `--isolated` to work from a separate checkout of a committed revision.
 
 **Which systems can agents reach?** Offline disables agent web and target access. The selected model backend still receives requests. Live enables web research and, with a workspace, checks against `--target NAME`. Only the Executor can make remote changes, and the goal must explicitly authorize them.
 
@@ -67,7 +67,7 @@ buildctl run --solution-only --project projects/versa.toml
 buildctl run --solution-only --read-only-check --skill path/to/SKILL.md
 ```
 
-Standalone runs use an empty directory inside the run folder. Builder prepares the draft and files in the run directory. Validator independently checks them and reports defects for Builder to correct. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
+Standalone runs use an empty workspace under `staging/`. Builder prepares the draft and files inside the current attempt. Validator independently checks them and reports defects for Builder to correct. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
 
 ### Named runs
 
@@ -167,7 +167,7 @@ The command prints sorted, unique model IDs, one per line. Use `--json` for a JS
 
 ### Troubleshoot SQLite errors
 
-If you see `attempt to write a readonly database`, check the operation, SQLite error code and file path in the message. The run checkpoint is `PATH/runs/RUN_ID/state.sqlite` under the selected state directory. Gateway accounting uses `.buildctl/gateways/NAME.usage.sqlite` in the buildctl checkout even when `--state-dir` points elsewhere.
+If you see `attempt to write a readonly database`, check the operation, SQLite error code and file path in the message. The run checkpoint is `PATH/runs/RUN_ID/staging/state.sqlite` under the selected state directory. Gateway accounting uses `.buildctl/gateways/NAME.usage.sqlite` in the buildctl checkout even when `--state-dir` points elsewhere.
 
 The user running buildctl needs write access to the database and its parent directory for SQLite journal files. Keep both on writable local storage. Avoid moving or syncing active database files. After correcting access, use `buildctl status RUN_ID` and `buildctl resume RUN_ID --debug` with the original state directory. Preserve both databases.
 
@@ -341,7 +341,20 @@ When an interactive run completes or is blocked, it asks for follow-up feedback 
 
 Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status RUN_ID` for the committed state. In the latest attempt, read `routing.json` for the effective decision and `review.md` for the accepted Reviewer report. See `build.md` and `validate.md` for supporting evidence. Execution logs contain the commands and responses behind those reports. Available files depend on the workflow and how far the run progressed.
 
-### Shared files in the run folder
+### Final files in the run folder
+
+| File or folder | Purpose |
+| --- | --- |
+| `summary.md` | Latest completion or blocker summary. |
+| `solution.md` | Reviewed recommendation for a completed advisory run. |
+| Diagrams, documents and supporting files | Published from the accepted Builder attempt. Nested folders stay together. A Builder file named `solution.md` becomes `design.md`. |
+| `workspace/` | Complete edited Git worktree for isolated implementation runs. Keep `staging/repository/` with it so Git continues to work. |
+| `patch.diff` | Final patch for a completed implementation run. |
+| `staging/` | Working files, original evidence and recovery state. |
+
+Resume restores missing published files. A committed follow-up archives prior deliverables under `staging/attempts/<number>/published/`, including edits to those copies. The staging layout applies to new runs. Earlier folders are not migrated.
+
+### Working files under `staging/`
 
 | File or folder | Purpose |
 | --- | --- |
@@ -350,16 +363,17 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status 
 | `research.md` | Latest research findings, sources, and open questions. |
 | `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
 | `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
-| `solution.md` | Final recommendation published atomically after review passes in `--solution-only` mode. |
+| `solution.md` | Original reviewed recommendation used to publish the final copy. |
 | `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |
 | `attempts/` | Reports and evidence grouped by attempt number. |
-| `repository/`, `workspace/` | The clone and detached worktree created by an isolated run. In-place runs use the source checkout. |
+| `repository/` | Backing Git clone for an isolated worktree. |
+| `workspace/` | Temporary workspace for standalone research or an isolated advisory checkout. |
 | `patch.index` | Temporary Git index the runner uses to capture proposed changes. |
 | `lock` | Run execution lock for isolated and solution-only runs. In-place implementation runs use a lock in the source repository's Git directory. |
 
-### Files under `attempts/<number>/`
+### Files under `staging/attempts/<number>/`
 
 | File or folder | Purpose |
 | --- | --- |
@@ -396,16 +410,16 @@ Planner follow-ups archive the prior reports and logs under the old attempt and 
 
 Keep secrets in credential stores or inherited environment variables. The runner rejects recognized credential arguments and sensitive manifest environment keys. It filters common credential patterns and known secret environment values from displayed agent commands, retained text logs, and agent reports. This is best-effort. Collectors must sanitize output at the source. Git patches, copied references, and agent-created scratch files are outside this filter.
 
-For example, `attempts/9/scratch/validate_local.py` might reproduce a suspected rendering defect, while `attempts/9/validate.md` explains its result. Inspect the report to determine what a scratch artifact establishes.
+For example, `staging/attempts/9/scratch/validate_local.py` might reproduce a suspected rendering defect, while `staging/attempts/9/validate.md` explains its result. Inspect the report to determine what a scratch artifact establishes.
 
-Implementation runs finish with a path to the successful attempt's `patch.diff`. Solution-only runs finish with a path to the run folder's `solution.md`. A blocked run prints the relevant planner report, check results, or review report. Existing files in a blocked attempt remain available for investigation.
+Implementation runs finish with a path to the run folder's `patch.diff`. Solution-only runs finish with a path to the run folder's `solution.md`. A blocked run prints the relevant planner report, check results, or review report. Existing files in a blocked attempt remain available for investigation.
 
 ### Where to find the final files
 
 | Run mode | Location of the complete final files |
 | --- | --- |
 | `--in-place` (default) | In the original target workspace. For example, an edited Versa guide is at `../sdn/versa/docs/tool-flow-guide.md`. |
-| `--isolated` | In `.buildctl/runs/RUN_ID/workspace/`. For example, the edited guide is at `.buildctl/runs/RUN_ID/workspace/docs/tool-flow-guide.md`. |
+| `--isolated` implementation | In `.buildctl/runs/RUN_ID/workspace/`. For example, the edited guide is at `.buildctl/runs/RUN_ID/workspace/docs/tool-flow-guide.md`. |
 | `--solution-only` | The final recommendation is `.buildctl/runs/RUN_ID/solution.md` after review passes. |
 
 `patch.diff` records the implementation changes relative to the starting commit. The complete edited files remain in the applicable checkout. These example run paths use the default state directory. `--state-dir PATH` places run artifacts under `PATH/runs/RUN_ID/`.
@@ -432,7 +446,7 @@ Live researchers, executors and validators can use a general SSH investigation h
 
 The helper accepts a target and a remote command with arguments. It supports investigating source, logs, generated artifacts, and system status. SSH uses existing keys, strict known-host verification, no agent forwarding, and a 60-second timeout. Arguments are shell-quoted before transmission. The helper executes the supplied command, so use a restricted remote account to enforce read-only access. Validators must always use read-only remote operations. Only an implementation Executor can make changes explicitly authorized in the goal. Commands and output appear in the agent log, and agents save sanitized supporting evidence under the attempt folder. Offline agent shells cannot connect through this helper. A target is mapped through `BUILDCTL_SSH_<TARGET>`, with hyphens converted to underscores.
 
-Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. If a collector uses `{target}` in an argument or environment value without a selected target, its index entry records the skip. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
+Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `staging/attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. If a collector uses `{target}` in an argument or environment value without a selected target, its index entry records the skip. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
 
 The Versa manifest includes `schema-inventory` for local schema versions and `director-health` for the existing read-only doctor report. The health collector uses the selected checkout's code with the original source workspace's lab configuration. Select a lab directory name such as `test`, `dev`, or `prod` through the prompt or `--target`. Live workspace runs require a target. Project manifests can declare a top-level `target_aliases` mapping. Alias names are case-insensitive and must be unique after trimming whitespace and ignoring case. The Versa project sets `target_label_suffix = "lab"`, so labels such as `prod lab` resolve to `prod`. It accepts any valid lab identifier and loads `env/<target>/versa.json` from the source workspace. Adding a lab requires its workspace configuration only. The saved target and connection placeholders use the canonical identifier. The optional top-level manifest list `live_targets` restricts valid identifiers before a run starts. Offline mode skips it. These collectors provide schema and connectivity evidence. Deployment errors, generated JSON, and vendor renderer files still require environment-specific collection commands or staged reference files.
 

@@ -83,7 +83,7 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer " + token)
                 self.assertEqual(json.loads(request.kwargs["body"])["model"], model)
             run = next((self.root / "runs").iterdir())
-            self.assertEqual(json.loads((run / "run.json").read_text())["backend_gw"], "office")
+            self.assertEqual(json.loads((run / "staging/run.json").read_text())["backend_gw"], "office")
             self.assertIn("Recommendation", (run / "solution.md").read_text())
             for file in run.rglob("*"):
                 if file.is_file():

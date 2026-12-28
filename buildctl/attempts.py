@@ -2,7 +2,7 @@
 
 import shutil
 
-from . import routing
+from . import publication, routing
 from .evidence import record
 from .handoffs import save
 from .runner import archive_existing, redact
@@ -73,9 +73,10 @@ def publish_goal(run, evidence, solution_only):
     """Publish only after checkpoint. Rename last so cleanup can be repeated."""
     pending = evidence / "goal.md.pending"
     if pending.is_file():
+        publication.archive(run, evidence.parent / str(int(evidence.name) - 1))
         if solution_only:
             (run / "solution.md").unlink(missing_ok=True)
-        (run / "summary.md").unlink(missing_ok=True)
+        (run.parent / "summary.md").unlink(missing_ok=True)
         pending.replace(run / "goal.md")
 
 

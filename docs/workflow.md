@@ -100,7 +100,7 @@ Before Executor starts, the runner checkpoints Validate so resuming an interrupt
 
 ## How agents share work
 
-At initialization, `buildctl` records the starting Git commit, goal, project settings, model, and check mode in `run.json`. It copies the configured skill and reference files into the run directory and saves the stage and attempt number in `state.sqlite`.
+Working paths in this section are relative to `staging/`. At initialization, `buildctl` records the starting Git commit, goal, project settings, model, and check mode in `run.json`. It copies the configured skill and reference files into the staging directory and saves the stage and attempt number in `state.sqlite`.
 
 The single-line goal in `run.json` is for display. Agents read the formatted goal and follow-ups in `goal.md`. The runner saves agent responses as reports, so a read-only Planner can produce a persistent plan.
 
@@ -156,6 +156,8 @@ For a live readback escalation, unchanged criteria and checkout allow the runner
 
 Validator fingerprints the original `build.md` and `artifacts/` tree before and after its checks. If the files change during validation, resume to validate the current files. Review checks the saved fingerprint before and after dispatch. If it is missing or the contents differ, the runner repeats validation in the same attempt without using a revision. Restore a missing draft or artifact directory before resuming.
 
+Keep workflow state, research, plans, logs, references, the backing Git repository and all attempts under `runs/RUN_ID/staging/`. Create the isolated implementation worktree directly at `runs/RUN_ID/workspace/` and use that path for every stage and resume. In-place implementation edits the source checkout. Advisory checkouts stay under `staging/workspace/`. After the completion checkpoint, publish independent files directly in `runs/RUN_ID/`. For advisory runs, check the accepted Builder fingerprint and follow `retry.json` to the source attempt. Publish the reviewed `solution.md` and the deliverables, naming the Builder’s own `solution.md` copy `design.md` when available. For implementation runs publish `patch.diff`. Record published names in the attempt’s `publication.json`. Resume restores missing copies. A committed follow-up archives previous copies in the previous attempt’s `published/` directory. Only the summary is published for blocked runs.
+
 Solution validation retries reuse the original Builder files. The `build_attempt` field in `retry.json` identifies their attempt. Builder revisions create a new set of files and preserve earlier versions. Validator writes tests and evidence only in its own `scratch/` directory.
 
 Direct validation and execution retries record the source attempt in `retry.json`. Live retries reuse the verified patch and check evidence. Validation retries also carry forward execution evidence. A changed checkout stops these retries. When returning to Research or Plan, the runner archives the previous reports in the prior attempt directory.
@@ -182,7 +184,7 @@ Resume uses the saved stage, checkout, model assignments, target and revision bu
 
 An interrupted build resumes with the edits already present. The Collect checkpoint lets collection resume independently. At an interactive stage error, type `retry` or provide instructions. Blank input exits with the saved state intact. Live execution uses the [readback rules](#live-implementation).
 
-When a solution follow-up starts, the runner moves the prior recommendation to `attempts/<number>/solution.md`. After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
+When a solution follow-up starts, the runner moves the prior recommendation to `staging/attempts/<number>/solution.md`. After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
 
 1. Unresolved or partial execution requires read-only validation.
 2. Negated instructions go to Planner for clarification. Otherwise, new evidence, documentation, investigation requests or URLs go to Researcher.
