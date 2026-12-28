@@ -91,11 +91,13 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
 
         cases = [
             (["--solution-only"], ["1"], "read-only"),
-            (["--solution-only"], [""], "research"),
+            (["--solution-only"], ["", ""], "live"),
+            (["--solution-only"], ["2", ""], "live"),
+            (["--solution-only", "--live-check"], [], "live"),
             (["--solution-only"], ["2", ".", "lab"], "live"),
             (["--solution-only", "--workspace", "."], ["2", "lab"], "live"),
             (["--solution-only", "--read-only-check"], [], "read-only"),
-            (["--research-only"], [], "research"),
+            (["--research-only"], [], "live"),
         ]
         for flags, answers, mode in cases:
             argv = ["buildctl", "run", "--interactive", "--goal", "inspect", "--name", "aws-vpngw", *flags]
@@ -106,9 +108,10 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 args = initialize.call_args.args[0]
                 self.assertEqual(args.check_mode, mode)
                 self.assertEqual(prompt.call_count, len(answers))
-                if mode == "live":
+                if "lab" in answers:
                     self.assertEqual(args.workspace, ".")
                     self.assertEqual(args.target, "lab")
                     self.assertTrue(args.in_place)
                 else:
                     self.assertIsNone(args.workspace)
+                    self.assertIsNone(args.target)

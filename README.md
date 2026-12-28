@@ -29,13 +29,12 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 
 ## Standalone research
 
-Run `buildctl run --solution-only` to choose a check mode. Without a workspace, interactive setup offers three options.
+Run `buildctl run --solution-only` to choose a check mode.
 
-1. **Read-only offline** uses the goal and staged references.
-2. **Live target** asks for a Git workspace and then a target for read-only checks. The workspace needs a matching or explicit project manifest.
-3. **Public web research** is the default when you press Enter.
+1. **Offline** uses local files, staged references and simulated checks.
+2. **Live** enables public web research for Researcher and Validator. Supply a Git workspace to include read-only target checks, or press Enter at the workspace prompt for web research alone.
 
-Use `--research-only` to skip the choice and start public research, or `--solution-only --read-only-check` to select offline mode directly. With `--workspace`, the existing two-option prompt defaults to offline. Non-interactive standalone runs default to public research.
+Standalone runs default to Live. Workspace runs default to Offline and ask for a target in Live mode. Use `--read-only-check` or `--live-check` to skip mode selection. For an explicit live target, supply `--workspace PATH --live-check --target NAME`. The `--research-only` shortcut runs standalone Live web research.
 
 The default backend requires an authenticated Codex CLI. On macOS, you can instead use `--backend-gw NAME --model MODEL`. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
 
@@ -223,7 +222,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 | `--isolated` | Edit and verify in a separate checkout. |
 | `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
 | `--read-only-check` | Use local tests and simulated responses with agent web tools and command network access disabled. The builder can still edit project files. |
-| `--live-check` | Enable live research and validation, plus authorized execution in implementation runs. Interactive setup prompts for the target. |
+| `--live-check` | Enable public web research. Workspace runs also include target checks and, for implementation runs, authorized execution. |
 | `--backend-gw NAME` | Select a named private gateway for every role. Set `model` or `models` in the gateway JSON or pass `--model MODEL`. |
 | `--model MODEL` | Override all manifest models. The fallback is `gpt-6.2-sol`. |
 | `--agent-model ROLE=MODEL` | Override one role, even with `--model`. Repeat for multiple roles. |

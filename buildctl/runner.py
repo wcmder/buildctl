@@ -241,8 +241,10 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
                             "skill_mcp_dependency_install"):
                 command.extend(["-c", f"features.{feature}=false"])
+        if stage in {"research", "validate"} and not offline and (standalone or build_network):
+            command.extend(["-c", 'web_search="live"'])
         if standalone and not offline:
-            command.extend(["-c", 'web_search="live"', "-c", "mcp_servers={}"])
+            command.extend(["-c", "mcp_servers={}"])
         if standalone or artifact_build or stage in {"validate", "execute", "research"}:
             command.extend([
                 "--skip-git-repo-check",
