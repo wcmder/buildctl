@@ -276,7 +276,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
             if not content.strip():
                 raise ValueError("empty gateway report")
             answer = redact(content)
-            logger.debug("Writing agent response to stage log")
+            logger.debug("Buffering agent response for stage log")
             print(json.dumps({"type": "agent_message", "text": answer}), file=log, flush=True)
             return answer
         messages.append({"role": "assistant", "content": content, "tool_calls": calls})

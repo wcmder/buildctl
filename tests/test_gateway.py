@@ -226,3 +226,33 @@ class GatewayTest(unittest.TestCase):
             response.status = 503
             with self.assertRaisesRegex(ValueError, "HTTP 503"):
                 gateway.request("office", {}, 30)
+
+    def test_stage_log_close_timeout_does_not_replay_request(self):
+        from contextlib import contextmanager
+        original = runner.NamedTemporaryFile
+        report = "a" * 20845
+        for failures in (1, 2):
+            saves = []
+
+            @contextmanager
+            def temporary(**kwargs):
+                with original(**kwargs) as output:
+                    yield output
+                saves.append(output.name)
+                if 1 < len(saves) <= 1 + failures:
+                    raise TimeoutError(60, "Operation timed out")
+
+            with patch.object(runner, "NamedTemporaryFile", temporary), \
+                    patch.object(gateway, "sandbox_command", return_value=[]), \
+                    patch.object(gateway, "request", return_value={"content": report}) as request, \
+                    patch.object(sys, "stderr", io.StringIO()) as errors:
+                result = runner.agent(self.root, self.root, "research", "test", "private", 10,
+                                      attempt=1, standalone=True, backend_gw="office")
+            request.assert_called_once()
+            self.assertEqual(result, report)
+            self.assertEqual((self.root / "research.md").read_text(), report)
+            if failures == 1:
+                self.assertEqual(json.loads((self.root / "research.log").read_text())["text"], report)
+            else:
+                self.assertIn("Could not save", errors.getvalue())
+                self.assertFalse((self.root / "research.log").exists())

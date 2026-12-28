@@ -1,6 +1,7 @@
 """Subprocess boundaries for Git and the Codex agent runner."""
 
 from contextlib import contextmanager
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirectory, TemporaryFile
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -169,6 +170,27 @@ def show_command_events(events, stage, attempt, run_id=None):
             print(f"    Command finished ({status}).", flush=True)
 
 
+def save_gateway_artifact(path, stream):
+    """Retry only local I/O, publishing a complete file after close succeeds."""
+    for attempt in range(2):
+        temporary = None
+        try:
+            stream.seek(0)
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                shutil.copyfileobj(stream, output)
+            temporary.replace(path)
+            temporary = None
+            return
+        except TimeoutError as error:
+            if attempt:
+                raise TimeoutError(error.errno, f"timed out saving {path.name}", str(path)) from error
+            gateway.logger.debug("Local timeout saving %s, retrying file write", path.name)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
 def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False, backend_gw=None):
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
@@ -192,12 +214,21 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             network = network_access == "true"
             prefix = gateway.sandbox_command(workspace, writable=sandbox == "workspace-write", network=network)
             label = stage_label(stage, attempt, bracketed=True, run_id=run_id)
-            with log_path.open("w") as log:
-                report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
-                                     prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label), network=network)
-            gateway.logger.debug("Writing %s report", stage)
-            answer.write_text(report)
-            gateway.logger.debug("Saved %s report", stage)
+            # Keep the run directory's log file closed during the network request.
+            with SpooledTemporaryFile(mode="w+", encoding="utf-8", max_size=1024 * 1024) as log:
+                try:
+                    report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
+                                         prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label),
+                                         network=network)
+                    gateway.logger.debug("Writing %s report", stage)
+                    save_gateway_artifact(answer, StringIO(report))
+                    gateway.logger.debug("Saved %s report", stage)
+                finally:
+                    try:
+                        gateway.logger.debug("Saving %s stage log", stage)
+                        save_gateway_artifact(log_path, log)
+                    except OSError as error:
+                        print(f"[WARNING] Could not save {log_path}: {error}", file=sys.stderr)
             return report.strip()
         command = [
             codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
