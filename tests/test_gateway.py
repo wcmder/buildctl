@@ -1,0 +1,134 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from buildctl import cli, gateway, runner
+
+
+class GatewayTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = root
+        self.enterContext(patch.object(gateway, "GATEWAYS", root / ".buildctl/gateways"))
+        self.profile = root / ".buildctl/gateways/office.json"
+        self.profile.parent.mkdir(parents=True)
+        self.profile.write_text('{"base_url":"https://example.invalid/v1"}')
+        gateway.connect.cache_clear()
+        self.addCleanup(gateway.connect.cache_clear)
+
+    def test_private_workflow(self):
+        self.profile.write_text('{"base_url":"https://example.invalid/v1","model":"private","models":{"planner":"reasoning","summarizer":"fast"}}')
+        manifest = self.root / "project.toml"
+        manifest.write_text('[models]\nresearcher="project-model"\n')
+        token = "fixture-gateway-token"
+        real_run = subprocess.run
+        def keychain(argv, **kwargs):
+            if argv[0] == "/usr/bin/security":
+                self.assertEqual(argv[2:], ["-s", "buildctl.gateway", "-a", "office", "-w"])
+                return subprocess.CompletedProcess(argv, 0, (token + "\n").encode())
+            self.assertNotIn(token, str((argv, kwargs)))
+            return real_run(argv, **kwargs)
+
+        result = 'PASS\n{"design":{"status":"PASS","evidence":"source"}}\nRecommendation'
+        summary = json.dumps(dict.fromkeys(cli.SUMMARY_FIELDS, "done"))
+        responses = [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "tool1", "type": "function", "function": {"name": "shell",
+             "arguments": json.dumps({"command": "pwd"})}}]}}]
+        responses.extend({"finish_reason": "stop", "message": {"content": text}}
+                         for text in ["sources", 'READY\n["design"]', result, result, summary])
+        argv = ["buildctl", "--state-dir", str(self.root), "run", "--solution-only",
+                "--backend-gw", "office", "--project", str(manifest), "--goal", "design", "--non-interactive"]
+        with patch.object(sys, "argv", argv), patch.object(subprocess, "run", keychain), \
+                patch("buildctl.runner.codex_executable", side_effect=AssertionError("Codex unavailable")), \
+                patch.object(gateway, "check_sandbox") as preflight, \
+                patch.object(gateway, "sandbox_command", return_value=[]), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [json.dumps({"choices": [choice]}).encode() for choice in responses]
+            self.assertEqual(cli.main(), 0)
+            preflight.assert_called_once_with()
+            self.assertEqual(connection.request.call_count, 6)
+            expected = ["private", "private", "reasoning", "private", "private", "fast"]
+            for request, model in zip(connection.request.call_args_list, expected, strict=True):
+                self.assertEqual(request.args, ("POST", "/v1/chat/completions"))
+                self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer " + token)
+                self.assertEqual(json.loads(request.kwargs["body"])["model"], model)
+            run = next((self.root / "runs").iterdir())
+            self.assertEqual(json.loads((run / "run.json").read_text())["backend_gw"], "office")
+            self.assertIn("Recommendation", (run / "solution.md").read_text())
+            for file in run.rglob("*"):
+                if file.is_file():
+                    self.assertNotIn(token.encode(), file.read_bytes())
+
+    def test_reject_unsafe_profiles(self):
+        with self.assertRaises(ValueError):
+            gateway.profile("../office")
+        self.profile.write_text('{"base_url":"http://example.invalid"}')
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            gateway.profile("office")
+
+    def test_no_fallback_on_auth_error(self):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"")):
+            with self.assertRaisesRegex(ValueError, "Keychain"):
+                gateway.connect("office")
+
+    def test_missing_workspace_profile(self):
+        with self.assertRaisesRegex(ValueError, r"\.buildctl/gateways/missing\.json"):
+            gateway.profile("missing")
+
+    def test_custom_keychain_lookup(self):
+        config = {"base_url": "https://example.invalid/v1", "keychain_service": "company.llm",
+                  "username": "user@example.org"}
+        self.profile.write_text(json.dumps(config))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"fixture")) as lookup:
+            gateway.connect("office")
+        self.assertEqual(lookup.call_args.args[0][2:], ["-s", "company.llm", "-a", "user@example.org", "-w"])
+
+    def test_invalid_keychain_fields(self):
+        for field in ("keychain_service", "username", "model"):
+            for value in (None, " ", 42, "bad\nvalue"):
+                self.profile.write_text(json.dumps({"base_url": "https://example.invalid", field: value}))
+                with self.assertRaisesRegex(ValueError, field):
+                    gateway.profile("office")
+
+    def test_checks_and_collectors_without_codex(self):
+        checks = [{"name": "local", "argv": [sys.executable, "-c", "print(1)"]}]
+        with patch.object(runner, "codex_executable", side_effect=AssertionError("Codex unavailable")), \
+                patch.object(gateway, "sandbox_command", return_value=[]) as sandbox:
+            self.assertTrue(runner.verify(self.root, self.root, self.root, checks,
+                                          attempt=1, offline=True, backend_gw="office"))
+            sandbox.assert_called_once_with(self.root, writable=True, network=False)
+            runner.collect_evidence(self.root, self.root, self.root, checks,
+                                    attempt=1, offline=False, backend_gw="office")
+            sandbox.assert_called_with(self.root, writable=False, network=True)
+            index = json.loads((self.root / "evidence/before/index.json").read_text())
+            self.assertEqual(index[0]["status"], "complete")
+
+    def test_gateway_model_precedence(self):
+        project = {"models": {"planner": "project", "builder": "build"}}
+        roles = {"planner": "gateway"}
+        selected = cli.resolve_models(project, gateway_models=roles)
+        self.assertEqual(selected["planner"], "gateway")
+        self.assertEqual(selected["builder"], "build")
+        selected = cli.resolve_models(project, "global", ["reviewer=custom"], roles)
+        self.assertEqual(selected["planner"], "global")
+        self.assertEqual(selected["reviewer"], "custom")
+        full = dict.fromkeys(cli.AGENT_ROLES.values(), "private")
+        self.assertEqual(cli.resolve_models(project, gateway_models=full), full)
+        with self.assertRaisesRegex(ValueError, "unknown gateway role"):
+            cli.resolve_models(project, gateway_models={"plan": "invalid"})
+
+    def test_unrestricted_sandbox_stops_before_run_creation(self):
+        argv = ["buildctl", "--state-dir", str(self.root), "run", "--solution-only",
+                "--backend-gw", "office", "--model", "private", "--goal", "test", "--non-interactive"]
+        with patch.object(sys, "argv", argv), patch.object(gateway, "sandbox_command", return_value=[]), \
+                patch.object(gateway, "connect") as connect:
+            self.assertEqual(cli.main(), 1)
+            connect.assert_not_called()
+        self.assertFalse((self.root / "runs").exists())

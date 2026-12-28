@@ -1,6 +1,6 @@
 # buildctl
 
-`buildctl` runs a goal-driven IaC development workflow in your existing Git checkout by default. The Python CLI orchestrates individual Codex sessions for research, planning, building, and review. The verification stage runs the project's declared commands and records their results.
+`buildctl` runs a goal-driven IaC development workflow in your existing Git checkout by default. The Python CLI orchestrates individual Codex or private gateway sessions for research, planning, building, and review. The verification stage runs the project's declared commands and records their results.
 
 ## Install the local CLI
 
@@ -17,7 +17,7 @@ In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/build
 
 ## Standalone research
 
-Run `buildctl run --solution-only` or `buildctl run --research-only` and enter a goal. You need an authenticated Codex CLI. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
+Run `buildctl run --solution-only` or `buildctl run --research-only` and enter a goal. The default backend requires an authenticated Codex CLI. On macOS, you can instead use `--backend-gw NAME --model MODEL`. Git, a checkout, project, skill, lab and lab credentials are optional. Researcher and Validator use public web search by default. Shell networking stays disabled. Planner and Reviewer work from collected reports.
 
 ```sh
 buildctl run --research-only --non-interactive --goal "Compare branch enrollment options"
@@ -35,6 +35,77 @@ buildctl run --workspace ../sdn/versa --name branch-pilot
 ```
 
 The first command loads `projects/ciscosdwan.toml` for advisory research. The second prefers `projects/versa.toml` over `projects/branch-pilot.toml`. If you supply a name and no manifest matches, `buildctl` prints a `[WARNING]` in red on terminals. Standalone research can continue without a manifest. Workspace runs require a manifest. Use the complete printed identifier, such as `ciscosdwan-a1b2c3d4e5f6`, for status, resume and diff. Without `--name`, the run prefix defaults to the manifest’s `name` or, if missing or unsuitable, its filename without `.toml`. For example, `buildctl run --workspace ../sdn/versa` produces `versa-a1b2c3d4e5f6`. Standalone runs without a name or project keep plain 12-character IDs.
+
+## Private LLM gateway
+
+Use an OpenAI-compatible Chat Completions gateway with function calling. For a workspace profile named `office`, run the following with a model ID available on that gateway.
+
+```sh
+buildctl run --solution-only --name ciscosdwan --backend-gw office
+```
+
+Save the gateway URL in `.buildctl/gateways/office.json` in the buildctl checkout. This directory is ignored by Git and stays in the checkout even when you specify a different `--state-dir`. In macOS Keychain Access, create a generic password with the service and account specified by `keychain_service` and `username`. Store the gateway token as the password. If omitted, the service defaults to `buildctl.gateway` and the username defaults to the profile name (`office` here).
+
+```json
+{
+  "base_url": "https://gateway.example.org/v1",
+  "model": "PRIVATE_MODEL",
+  "models": {
+    "researcher": "research-model",
+    "planner": "reasoning-model",
+    "builder": "coding-model",
+    "executor": "coding-model",
+    "validator": "reasoning-model",
+    "reviewer": "reasoning-model",
+    "summarizer": "fast-model"
+  },
+  "keychain_service": "company.llm",
+  "username": "user@example.org"
+}
+```
+
+Replace the example IDs with models served by your gateway. You can include any subset of roles in `models`. For each role, the first available setting wins.
+
+1. `--agent-model ROLE=MODEL`
+2. `--model MODEL`
+3. Gateway JSON `models` entry for the role
+4. Gateway JSON `model`
+5. Project TOML `[models]` entry for the role
+6. Built-in default `gpt-6.2-sol`
+
+All requests still go to the selected gateway. Set `model` to a private fallback for omitted roles.
+
+Use the API base URL. The client appends `/chat/completions`. For a private certificate authority, add `ca_pem` containing the PEM certificate. Keep the token in Keychain. Run metadata stores the profile name and model choices. Resume reads credentials from Keychain again. Authentication or gateway errors stop the stage without switching providers.
+
+Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, allowed and denied writes, protection of Git and state directories, and allowed and denied loopback connections. A failed check stops the run before any model request. Standalone gateway research has no built-in web search tool. Provide references for claims requiring external verification.
+
+## Model setup by role
+
+Use a `[models]` table in the project TOML to assign a model to each agent. This example matches `projects/ciscosdwan.toml`.
+
+```toml
+[models]
+researcher = "gpt-6.1-sol"
+planner = "gpt-6.3-astra"
+builder = "gpt-6.2-sol"
+executor = "gpt-6.2-sol"
+validator = "gpt-6.3-astra"
+reviewer = "gpt-6.3-astra"
+summarizer = "gpt-6.3-astra"
+```
+
+With the default Codex backend, omitted roles use `gpt-6.2-sol`. To change just the Planner for one run, use the role name `planner`.
+
+```sh
+buildctl run --solution-only --name ciscosdwan --agent-model planner=gpt-6.2-sol
+```
+
+With `--backend-gw`, configure `model` or `models` in the gateway JSON or supply `--model`. In this example, the Planner uses `PRIVATE_PLANNER_MODEL` and all other agents use their assignments configured in `office.json`. Replace the placeholder with a model ID served by that gateway.
+
+```sh
+buildctl run --solution-only --name ciscosdwan --backend-gw office \
+  --agent-model planner=PRIVATE_PLANNER_MODEL
+```
 
 ## CLI reference
 
@@ -67,6 +138,7 @@ The first command loads `projects/ciscosdwan.toml` for advisory research. The se
 | `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
 | `--read-only-check` | Use local tests and simulated responses with agent web tools and command network access disabled. The builder can still edit project files. |
 | `--live-check` | Enable live research and validation, plus authorized execution in implementation runs. Interactive setup prompts for the target. |
+| `--backend-gw NAME` | Select a named private gateway for every role. Set `model` or `models` in the gateway JSON or pass `--model MODEL`. |
 | `--model MODEL` | Override all manifest models. The fallback is `gpt-6.2-sol`. |
 | `--agent-model ROLE=MODEL` | Override one role, even with `--model`. Repeat for multiple roles. |
 | `--timeout SECONDS` | Set the timeout for each agent session. Defaults to 1200 seconds. Manifest checks have their own timeouts. |
@@ -77,7 +149,7 @@ Choose one option from each pair if you specify it explicitly: `--interactive` o
 
 ## Run the Versa project
 
-You need Git and an authenticated Codex CLI. `buildctl` looks for `codex` on `PATH` first. On macOS, it can also use the CLI bundled with the Codex extension in the standard VS Code extensions directory. The example assumes that the Versa Git repository is at `../sdn/versa` and already has an executable `.venv/bin/python`. The manifest uses Versa's virtual environment for validation dependencies and imports Versa source from the run checkout.
+Workspace runs require Git. The default backend also requires an authenticated Codex CLI. `buildctl` looks for `codex` on `PATH` first. On macOS, it can also use the CLI bundled with the Codex extension in the standard VS Code extensions directory. The example assumes that the Versa Git repository is at `../sdn/versa` and already has an executable `.venv/bin/python`. The manifest uses Versa's virtual environment for validation dependencies and imports Versa source from the run checkout.
 
 From this repository:
 
@@ -109,7 +181,7 @@ Add `--isolated` to build and verify in a separate checkout of a committed revis
 
 If the source checkout has uncommitted changes, interactive setup offers an isolated checkout before asking for the goal or check mode. Choose it to continue from the committed revision, or decline to exit without creating a run. For a noninteractive run with local changes, specify `--isolated` explicitly.
 
-Each workspace run requires a check mode. Offline mode disables agent shell networking, web search and external integrations. Codex still connects to its service. Live mode enables targeted investigation and validation. Only Executor may make live changes explicitly authorized in the goal. Automated checks always run offline for new runs.
+Each workspace run requires a check mode. Offline mode disables agent shell networking, web search and external integrations. The selected backend still connects to its model service. Live mode enables targeted investigation and validation. Only Executor may make live changes explicitly authorized in the goal. Automated checks always run offline for new runs.
 
 Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
 
@@ -134,7 +206,7 @@ At initialization, `buildctl` records the starting Git commit, goal, project set
 | Offline solution | Research → Plan → Validate with local evidence → Review |
 | Live solution | Research → Plan → Validate with read-only live evidence → Review |
 
-`buildctl` launches a fresh `codex exec` session for each agent stage. All agents receive the goal, project constraints, skill, and paths to required reading and staged references. The agents share context through the checkout, written reports, and verification evidence. Each session starts with its own prompt and receives the relevant files from earlier stages instead of the earlier sessions' conversations.
+By default, `buildctl` launches a fresh `codex exec` session for each agent stage. With `--backend-gw`, each stage starts a fresh gateway conversation. All agents receive the goal, project constraints, skill, and paths to required reading and staged references. The agents share context through the checkout, written reports, and verification evidence. Each session starts with its own prompt and receives the relevant files from earlier stages instead of the earlier sessions' conversations.
 
 Agent shells get a read-only `git` command. Inspection commands such as `git status`, `git diff`, and `git log` remain available. Staging, commits, checkout changes, and remote operations are outside that command's allowlist. The builder still edits project files directly, and `buildctl` uses Git separately to manage its checkouts and capture patches.
 

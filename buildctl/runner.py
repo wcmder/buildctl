@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Thread
 from uuid import uuid4
 
+from . import gateway
+
 
 def sensitive_name(name):
     return bool(re.search(r"(?:^|_)(?:password|passwd|token|secret|api_key|private_key|access_key|authorization)$", name, re.I))
@@ -167,45 +169,53 @@ def show_command_events(events, stage, attempt, run_id=None):
             print(f"    Command finished ({status}).", flush=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False, backend_gw=None):
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
     archive_existing(evidence, [answer, log_path])
     sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and build_network and not offline) else "read-only"
     network_access = "true" if stage in {"build", "validate", "execute", "research"} and build_network and not offline else "false"
-    command = [
-        codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
-        "--ephemeral", "--sandbox", sandbox, "--output-last-message", str(answer),
-        "-c", f"sandbox_workspace_write.network_access={network_access}", "-C", str(workspace),
-    ]
-    if offline:
-        command.extend(["-c", 'web_search="disabled"', "-c", "mcp_servers={}"])
-        for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
-                        "skill_mcp_dependency_install"):
-            command.extend(["-c", f"features.{feature}=false"])
-    if standalone and not offline:
-        command.extend(["-c", 'web_search="live"', "-c", "mcp_servers={}"])
-    if standalone or stage in {"validate", "execute", "research"}:
-        command.extend([
-            "--skip-git-repo-check",
-            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-        ])
-    if model:
-        command.extend(["--model", model])
     git_executable = shutil.which("git")
     if not git_executable and not standalone:
         raise FileNotFoundError("Git executable not found on PATH")
     with TemporaryDirectory(prefix="buildctl-agent-") as bin_dir:
         raw_path = Path(bin_dir) / "events"
         raw_answer = Path(bin_dir) / "answer"
-        command[command.index("--output-last-message") + 1] = str(raw_answer)
         git_wrapper = Path(bin_dir) / "git"
         policy = Path(__file__).with_name("git_read_only.py").resolve()
         invocation = "false" if standalone else shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
         git_wrapper.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
         git_wrapper.chmod(0o500)
         agent_path = os.pathsep.join([bin_dir, os.environ.get("PATH", os.defpath)])
+        if backend_gw:
+            network = network_access == "true"
+            prefix = gateway.sandbox_command(workspace, writable=sandbox == "workspace-write", network=network)
+            label = stage_label(stage, attempt, bracketed=True, run_id=run_id)
+            with log_path.open("w") as log:
+                report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
+                                     prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label), network=network)
+            answer.write_text(report)
+            return report.strip()
+        command = [
+            codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
+            "--ephemeral", "--sandbox", sandbox, "--output-last-message", str(raw_answer),
+            "-c", f"sandbox_workspace_write.network_access={network_access}", "-C", str(workspace),
+        ]
+        if offline:
+            command.extend(["-c", 'web_search="disabled"', "-c", "mcp_servers={}"])
+            for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
+                            "skill_mcp_dependency_install"):
+                command.extend(["-c", f"features.{feature}=false"])
+        if standalone and not offline:
+            command.extend(["-c", 'web_search="live"', "-c", "mcp_servers={}"])
+        if standalone or stage in {"validate", "execute", "research"}:
+            command.extend([
+                "--skip-git-repo-check",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            ])
+        if model:
+            command.extend(["--model", model])
         command.extend(["-c", f"shell_environment_policy.set.PATH={json.dumps(agent_path)}", "--json", "-"])
         finished = Event()
 
@@ -238,13 +248,13 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
     return result
 
 
-def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False):
+def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False, backend_gw=None):
     logs = evidence / "checks"
     archive_existing(evidence, [logs, evidence / "checks.json"])
     logs.mkdir(exist_ok=True)
     sandbox = []
     if offline:
-        sandbox = [
+        sandbox = gateway.sandbox_command(workspace, writable=True, network=False) if backend_gw else [
             codex_executable(), "sandbox", "-P", "buildctl-offline",
             "-c", 'permissions.buildctl-offline.extends=":workspace"',
             "-c", "permissions.buildctl-offline.network.enabled=false", "--",
@@ -282,7 +292,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
     return all(result.get("exit_code") == 0 for result in results)
 
 
-def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=None, offline, target=None, phase="before"):
+def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=None, offline, target=None, phase="before", backend_gw=None):
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
         return
@@ -290,7 +300,7 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
     archive_existing(destination.parent, [destination])
     destination.mkdir(parents=True, exist_ok=True)
     results = []
-    sandbox = [
+    sandbox = gateway.sandbox_command(workspace, writable=False, network=not offline) if backend_gw else [
         codex_executable(), "sandbox", "-P", "buildctl-evidence",
         "-c", 'permissions.buildctl-evidence.filesystem= { ":root" = "read" }',
         "-c", f"permissions.buildctl-evidence.network.enabled={str(not offline).lower()}", "--",

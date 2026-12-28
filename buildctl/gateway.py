@@ -1,0 +1,207 @@
+"""OpenAI-compatible Chat Completions backend for named Keychain profiles."""
+
+from functools import lru_cache
+from http.client import HTTPSConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+from urllib.parse import urlsplit
+
+
+GATEWAYS = Path(__file__).resolve().parents[1] / ".buildctl/gateways"
+
+
+def profile(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        raise ValueError("invalid --backend-gw name")
+    path = GATEWAYS / f"{name}.json"
+    if not path.is_file():
+        raise ValueError(f"gateway profile not found: {path}")
+    config = json.loads(path.read_text())
+    if not isinstance(config, dict) or not isinstance(config.get("base_url"), str):
+        raise ValueError("gateway profile requires base_url")
+    url = urlsplit(config["base_url"])
+    if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment or url.port == 0:
+        raise ValueError("gateway requires HTTPS without credentials, query or fragment")
+    ca = config.get("ca_pem")
+    if ca is not None and (not isinstance(ca, str) or len(ca) > 32768):
+        raise ValueError("invalid gateway CA")
+    context = ssl.create_default_context()
+    if ca:
+        context.load_verify_locations(cadata=ca)
+    service = config.get("keychain_service", "buildctl.gateway")
+    username = config.get("username", name)
+    for field, value in (("keychain_service", service), ("username", username)):
+        if not isinstance(value, str) or not value.strip() or not value.isprintable():
+            raise ValueError(f"gateway {field} must be a nonempty printable string")
+    model = config.get("model")
+    if "model" in config and (not isinstance(model, str) or not model.strip() or not model.isprintable()):
+        raise ValueError("gateway model must be a nonempty printable string")
+    models = config.get("models", {})
+    if not isinstance(models, dict):
+        raise ValueError("gateway models must be a JSON object")
+    for role, value in models.items():
+        if not isinstance(value, str) or not value.strip() or not value.isprintable():
+            raise ValueError(f"invalid gateway model for {role}")
+    return service, username, url, context, model, models
+
+
+@lru_cache(maxsize=1)
+def connect(name):
+    service, username, url, context, *_ = profile(name)
+    result = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", username, "-w"],
+        capture_output=True, timeout=30,
+    )
+    token = result.stdout.removesuffix(b"\n")
+    if result.returncode or not re.fullmatch(rb"[!-~]{1,16384}", token):
+        raise ValueError(f"cannot read gateway token from Keychain service {service}, account {username}")
+    return url, context, token.decode("ascii")
+
+
+def contains_token(value, token):
+    if isinstance(value, dict):
+        return any(token in key or contains_token(item, token) for key, item in value.items())
+    if isinstance(value, list):
+        return any(contains_token(item, token) for item in value)
+    return isinstance(value, str) and token in value
+
+
+def request(name, payload, timeout):
+    url, context, token = connect(name)
+    connection = HTTPSConnection(url.hostname, url.port, context=context, timeout=timeout)
+    try:
+        connection.request("POST", url.path.rstrip("/") + "/chat/completions",
+                           body=json.dumps(payload).encode(),
+                           headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"gateway {name} returned HTTP {response.status}")
+        body = response.read(8 * 1024 * 1024 + 1)
+        if len(body) > 8 * 1024 * 1024:
+            raise ValueError("gateway response too large")
+        choice = json.loads(body)["choices"][0]
+        message = choice["message"]
+        if not isinstance(message, dict) or choice.get("finish_reason") not in ("stop", "tool_calls"):
+            raise ValueError("incomplete gateway response")
+        if contains_token(message, token):
+            raise ValueError("gateway echoed credentials")
+        return message
+    except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError):
+        raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
+    finally:
+        connection.close()
+
+
+SHELL = {"type": "function", "function": {
+    "name": "shell", "description": "Run a shell command in the current stage sandbox.",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                   "required": ["command"], "additionalProperties": False},
+}}
+
+
+def sandbox_command(workspace, *, writable, network):
+    """Apply the stage restrictions to tool processes, independently of model transport."""
+    executable = "/usr/bin/sandbox-exec"
+    if not os.access(executable, os.X_OK):
+        raise FileNotFoundError("gateway tools require macOS sandbox-exec")
+    rules = [
+        "(version 1)", "(deny default)",
+        "(allow process-exec process-fork file-read* sysctl-read mach-lookup)",
+        '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc"))',
+        '(allow file-write* (literal "/dev/null"))',
+    ]
+    if writable:
+        rules.extend([
+            '(allow file-write* (subpath (param "WORKSPACE")))',
+            '(deny file-write* (subpath (param "GIT")) (subpath (param "STATE")))',
+        ])
+    if network:
+        rules.append("(allow network*)")
+    root = workspace.resolve()
+    return [executable, "-D", f"WORKSPACE={root}", "-D", f"GIT={root / '.git'}",
+            "-D", f"STATE={root / '.buildctl'}", "-p", "\n".join(rules)]
+
+
+def check_sandbox():
+    """Exercise each gateway policy before creating or resuming a run."""
+    probe = Path(__file__).with_name("sandbox_probe.py").resolve()
+    with TemporaryDirectory(prefix="buildctl-preflight-") as temp, socket.socket() as listener:
+        workspace = Path(temp) / "workspace"
+        workspace.mkdir()
+        (workspace / "input").write_text("test")
+        for directory in (".git", ".buildctl"):
+            (workspace / directory).mkdir()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        port = str(listener.getsockname()[1])
+        for writable in (False, True):
+            for network in (False, True):
+                policy = sandbox_command(workspace, writable=writable, network=network)
+                command = [*policy, sys.executable, "-I", "-B", str(probe),
+                           "yes" if writable else "no", "yes" if network else "no", port]
+                try:
+                    result = subprocess.run(command, cwd=workspace, capture_output=True, text=True, timeout=10)
+                except subprocess.TimeoutExpired:
+                    raise ValueError("gateway sandbox check timed out") from None
+                if result.returncode or result.stdout.strip() != "passed":
+                    error = result.stderr.strip() or "probe did not confirm enforcement"
+                    raise ValueError(f"gateway sandbox check failed ({writable=}, {network=}): {error}")
+
+
+def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network):
+    deadline = monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise ValueError("gateway stage timed out")
+        return seconds
+
+    messages = [{"role": "user", "content": prompt}]
+    env = {"PATH": path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
+    if network:
+        env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
+    for _ in range(100):
+        message = request(name, {"model": model, "messages": messages, "tools": [SHELL]}, remaining())
+        content = message.get("content") or ""
+        calls = message.get("tool_calls") or []
+        if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:
+            raise ValueError("invalid gateway message")
+        if not calls:
+            if not content.strip():
+                raise ValueError("empty gateway report")
+            answer = redact(content)
+            print(json.dumps({"type": "agent_message", "text": answer}), file=log)
+            return answer
+        messages.append({"role": "assistant", "content": content, "tool_calls": calls})
+        for call in calls:
+            try:
+                function = call["function"]
+                args = json.loads(function["arguments"])
+                if (call["type"] != "function" or function["name"] != "shell"
+                        or not isinstance(call["id"], str) or not isinstance(args, dict)
+                        or set(args) != {"command"} or not isinstance(args["command"], str)):
+                    raise ValueError("invalid gateway tool call")
+            except (KeyError, TypeError, json.JSONDecodeError):
+                raise ValueError("invalid gateway tool arguments") from None
+            command = args["command"]
+            preview(command)
+            result = subprocess.run([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
+                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=remaining())
+            output = redact(result.stdout[:65536].decode(errors="replace"))
+            print(f"    Command finished (exit {result.returncode})", flush=True)
+            if len(result.stdout) > 65536:
+                output += "\n[truncated]"
+            event = {"command": redact(command), "exit_code": result.returncode, "output": output}
+            print(json.dumps(event), file=log, flush=True)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(event)})
+    raise ValueError("gateway exceeded 100 tool rounds")
