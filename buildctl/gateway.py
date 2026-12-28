@@ -184,15 +184,40 @@ def _request_json(name, method, endpoint, timeout, payload=None):
             logger.debug("Gateway connection closed")
 
 
+class CompletionError(ValueError):
+    """A safe diagnostic for a response that cannot be used as a completion."""
+
+
 def request(name, payload, timeout):
     data = _request_json(name, "POST", "/chat/completions", timeout, {**payload, "stream": False})
-    try:
-        choice = data["choices"][0]
-        message = choice["message"]
-    except (KeyError, IndexError, TypeError):
-        raise ValueError("invalid gateway response") from None
-    if not isinstance(message, dict) or choice.get("finish_reason") not in ("stop", "tool_calls"):
-        raise ValueError("incomplete gateway response")
+    if not isinstance(data, dict):
+        raise CompletionError("invalid gateway response: expected a JSON object")
+    if data.get("error"):
+        raise CompletionError("gateway returned an error object despite HTTP 200")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise CompletionError("invalid gateway response: missing or malformed choices[0]")
+    choice = choices[0]
+    message = choice.get("message")
+    reason = choice.get("finish_reason")
+    if reason is None:
+        reason = "null" if "finish_reason" in choice else "missing"
+    elif not isinstance(reason, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", reason):
+        reason = "invalid"
+    diagnostic = f"finish_reason={reason}, message_type={type(message).__name__}"
+    logger.debug("Gateway completion %s", diagnostic)
+    if reason == "length":
+        raise CompletionError(f"gateway reached a generation limit ({diagnostic}). Partial output discarded.")
+    if reason == "content_filter":
+        raise CompletionError(f"gateway filtered the completion ({diagnostic})")
+    if not isinstance(message, dict):
+        raise CompletionError(f"gateway expected a message object ({diagnostic})")
+    if message.get("refusal"):
+        raise CompletionError(f"model declined the request ({diagnostic})")
+    if reason not in ("stop", "tool_calls"):
+        raise CompletionError(f"incomplete gateway response ({diagnostic})")
+    if reason == "tool_calls" and not message.get("tool_calls"):
+        raise CompletionError(f"gateway omitted the requested tool calls ({diagnostic})")
     return message
 
 
@@ -302,7 +327,12 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
         env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
     for turn in range(1, 101):
         logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
-        message = request(name, {"model": model, "messages": messages, "tools": [SHELL]}, remaining())
+        try:
+            message = request(name, {"model": model, "messages": messages, "tools": [SHELL]}, remaining())
+        except CompletionError as error:
+            print(json.dumps({"type": "completion_error", "round": turn, "error": str(error)}),
+                  file=log, flush=True)
+            raise
         content = message.get("content") or ""
         calls = message.get("tool_calls") or []
         if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:

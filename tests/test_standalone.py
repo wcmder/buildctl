@@ -20,7 +20,7 @@ prompt = sys.stdin.read()
 stage = prompt.splitlines()[0].split()[-1]
 if "ciscosdwan-" in str(Path.cwd()):
     import os, json
-    role = {"research":"researcher", "plan":"planner", "validate":"validator", "review":"reviewer"}.get(stage, stage)
+    role = {"research":"researcher", "plan":"planner", "build":"builder", "validate":"validator", "review":"reviewer"}.get(stage, stage)
     expected = json.loads(os.environ["TEST_PROJECT_MODELS"])[role]
     assert sys.argv[sys.argv.index("--model")+1] == expected
 assert "--skip-git-repo-check" in sys.argv

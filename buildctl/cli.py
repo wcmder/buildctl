@@ -189,6 +189,7 @@ def initialize(args, run):
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model or getattr(args, "gateway_default", None) or DEFAULT_MODEL, "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
+        "solution_builder": args.solution_only,
         "target": args.target, "workflow_version": 2, "standalone": standalone,
     }
     if getattr(args, "backend_gw", None):
@@ -211,13 +212,27 @@ def verdict(report, allowed):
     return first_line
 
 
+def solution_build_dir(evidence):
+    retry = evidence / "retry.json"
+    if retry.exists():
+        source = json.loads(retry.read_text()).get("build_attempt")
+        if source is not None:
+            return evidence.parent / str(source)
+    return evidence
+
+
 def prompt_for(stage, run, meta, attempt, evidence):
     project = meta["project"]
     solution_only = meta.get("solution_only", False)
     modern = meta.get("workflow_version") == 2
     role = STAGES[stage]
+    if solution_only and stage == "build":
+        role = "Draft the complete proposed solution in your response. Create all requested deliverables in your current directory. List their absolute paths. Work offline and preserve the source checkout."
     if solution_only and stage == "review":
         role = "Independently assess the recommendation and validation evidence. Start with PASS, VALIDATION_INCOMPLETE, BLOCKED, PLAN_REQUIRED, or RESEARCH_REQUIRED alone on the first line. On PASS or VALIDATION_INCOMPLETE, write the complete user-facing recommendation below the verdict, with evidence, limitations, and next steps. Use PLAN_REQUIRED to correct the proposed solution and RESEARCH_REQUIRED to gather new evidence. Explain the unresolved findings. Clearly distinguish verified prerequisites from future implementation steps."
+    if meta.get("solution_builder") and stage == "review":
+        role = role.replace("PASS, VALIDATION_INCOMPLETE", "PASS, CHANGES_REQUESTED, VALIDATION_INCOMPLETE")
+        role += " Use CHANGES_REQUESTED for missing or defective deliverables or corrections to the draft within the accepted plan. Classify these as implementation failures. Use VALIDATION_REQUIRED only for an additional check of existing work."
     if stage == "review" and not solution_only and checks_failed(evidence):
         role = ("Automated checks failed. PASS is forbidden. Begin with CHANGES_REQUESTED for a known "
                 "implementation fix, RESEARCH_REQUIRED for unexplained failures or invalid assumptions, "
@@ -233,6 +248,13 @@ def prompt_for(stage, run, meta, attempt, evidence):
         f"Optional staged references: {run / 'references'}",
         *(("Skill instructions:", (run / "skill.md").read_text()) if (run / "skill.md").is_file() else ()),
     ]
+    if meta.get("solution_builder"):
+        lines.append("Builder owns the draft and all deliverables. Validator only checks them and records evidence. Never create or repair deliverables during validation.")
+        if stage in {"validate", "review"}:
+            build = solution_build_dir(evidence)
+            lines.append(f"Read the Builder draft at {build / 'build.md'} and inspect the original files in {build / 'artifacts'}. Mark criteria for missing or incorrect deliverables as FAIL.")
+        if stage == "build":
+            lines.append(f"Write all deliverable files under {evidence / 'artifacts'}. Include a complete set even on revisions.")
     if meta.get("standalone"):
         lines.append("Standalone advisory research. The workspace is empty. Ignore any project instructions requiring a checkout, lab, SSH or credentials. Do not contact private systems. Cite sources and distinguish supported findings from assumptions.")
         if meta["check_mode"] == "research" and stage in {"research", "validate"}:
@@ -298,7 +320,7 @@ def prompt_for(stage, run, meta, attempt, evidence):
         lines.extend(instructions(stage, run))
         checkout = Path(meta["source"]) if meta["in_place"] else run / "workspace"
         lines.append(f"Checkout: {checkout}. Source configuration root: {meta['source']}. Attempt: {evidence}. Read existing stage reports and JSON outcomes there. Inspect earlier attempts in {run / 'attempts'} for recurring failures.")
-        if stage == "build":
+        if stage == "build" and not solution_only:
             lines.append("Implement and test locally only. Leave all remote operations to Executor.")
         if stage == "validate" and not solution_only:
             lines.append("Independently read back actual target state using read-only operations. Require fresh target evidence for PASS. Executor output alone is insufficient.")
@@ -482,7 +504,10 @@ def retry_stage(db, meta, evidence, attempt, route):
         for name in names:
             shutil.copyfile(evidence / name, following / name)
         shutil.copytree(evidence / "checks", following / "checks", dirs_exist_ok=True)
-    save(following, "retry", route, source_attempt=attempt)
+    fields = {}
+    if meta.get("solution_builder"):
+        fields["build_attempt"] = int(solution_build_dir(evidence).name)
+    save(following, "retry", route, source_attempt=attempt, **fields)
     checkpoint(db, stage, attempt + 1, f"review requested {stage} retry")
 
 
@@ -562,6 +587,8 @@ def execute(run, *, interactive=False, resume_target=None):
             if stage in AGENT_ROLES:
                 heading += f" [{agent_model(meta, stage)}]"
             progress = STAGE_PROGRESS[stage]
+            if solution_only and stage == "build":
+                progress = "Drafting the recommendation and creating deliverables."
             if solution_only and stage == "review":
                 progress = "Reviewing the recommendation and validation evidence."
             print(f"{heading}\n  {progress}", flush=True)
@@ -605,7 +632,10 @@ def execute(run, *, interactive=False, resume_target=None):
                                      meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.name, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"} if modern else stage in {"build", "validate"} and (meta.get("check_mode") == "live" or meta.get("build_network", False))
-                if stage in {"validate", "execute"} or (modern and network and stage == "research"):
+                if solution_only and stage == "build":
+                    agent_workspace = evidence / "artifacts"
+                    agent_workspace.mkdir(exist_ok=True)
+                elif stage in {"validate", "execute"} or (modern and network and stage == "research"):
                     agent_workspace = evidence / ("scratch" if stage == "validate" else stage + "-scratch")
                     agent_workspace.mkdir(exist_ok=True)
                 if meta.get("backend_gw"):
@@ -618,6 +648,7 @@ def execute(run, *, interactive=False, resume_target=None):
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
                     agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=run.name,
                     standalone=meta.get("standalone", False), backend_gw=meta.get("backend_gw"),
+                    artifact_build=solution_only and stage == "build",
                     build_network=network and not meta.get("standalone"),
                     offline=offline or (modern and not network),
                 )
@@ -634,11 +665,14 @@ def execute(run, *, interactive=False, resume_target=None):
                     checkpoint(db, "plan", attempt)
                 elif stage == "plan":
                     if verdict(report, ("READY", "BLOCKED")) == "READY":
-                        checkpoint(db, "validate" if solution_only else "build", attempt)
+                        legacy_solution = solution_only and not meta.get("solution_builder")
+                        checkpoint(db, "validate" if legacy_solution else "build", attempt)
                     else:
                         checkpoint(db, "blocked", attempt, "planner reported a blocker in plan.md")
                 elif stage == "execute":
                     checkpoint(db, "validate" if outcome in {"SUCCEEDED", "UNKNOWN"} else "collect", attempt)
+                elif stage == "build" and solution_only:
+                    checkpoint(db, "validate", attempt)
                 elif stage == "build" and live:
                     checkpoint(db, "verify", attempt)
                 elif stage in {"build", "validate"}:
@@ -656,7 +690,7 @@ def execute(run, *, interactive=False, resume_target=None):
                             failed |= not path.exists() or json.loads(path.read_text())["outcome"] != expected
                     allowed = ["BLOCKED", "PLAN_REQUIRED", "RESEARCH_REQUIRED"]
                     allowed.extend(direct_routes(meta, evidence))
-                    if not solution_only:
+                    if not solution_only or meta.get("solution_builder"):
                         allowed.append("CHANGES_REQUESTED")
                     validation = evidence / "validate.json"
                     if solution_only and (not modern or (validation.exists() and json.loads(validation.read_text())["outcome"] in {"PASS", "UNVERIFIED"})):
@@ -1026,7 +1060,7 @@ def main():
                 models = resolve_models(config, args.model, args.agent_model, args.gateway_models)
                 groups = {}
                 for role, model in models.items():
-                    if args.solution_only and role in {"builder", "executor"}:
+                    if args.solution_only and role == "executor":
                         continue
                     groups.setdefault(model, []).append(role)
                 for model, roles in groups.items():

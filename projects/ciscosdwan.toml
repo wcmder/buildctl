@@ -7,7 +7,7 @@ constraints = [
   "Prefer primary Cisco design guides, release notes, compatibility matrices, ordering guides and data sheets. Cite the URL, relevant section and release for material claims. Flag conflicting or unavailable evidence.",
   "For design requests, compare viable alternatives and recommend one. Explain the management, control and data planes, WAN transports, routing, segmentation, internet breakout, redundancy and behavior during failures as relevant to the goal.",
   "For sizing, show site, edge, circuit and tunnel counts with assumptions. Distinguish per-device and aggregate capacity. Consider failover load, encrypted throughput, enabled services, interface types, licensing and growth. Identify missing inputs before selecting a model.",
-  "For a requested draw.io diagram, Validator should create editable uncompressed .drawio XML and a matching SVG preview in its scratch directory. Generate both from the same topology. Check XML, labels, link endpoints and node counts without launching desktop applications, including draw.io. State any visual checks that remain incomplete.",
+  "For a requested draw.io diagram, Builder should create editable uncompressed .drawio XML and a matching SVG preview in its artifacts directory. Generate both from the same topology. Validator must independently check XML, labels, link endpoints and node counts without launching desktop applications, including draw.io. State any visual checks that remain incomplete.",
   "Reviewer should link both requested diagram files by absolute path in the final recommendation after verifying they exist. Identify what repeats per site and what is shared across the deployment.",
 ]
 

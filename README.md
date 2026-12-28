@@ -12,6 +12,8 @@ Choose a workflow based on what you want to produce.
 
 Use the default Codex backend or connect to a [private LLM gateway](#private-llm-gateway) on macOS. Workspace runs can use local checks or inspect a live target. Only the Executor can make remote changes, and the goal must explicitly authorize them.
 
+See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in each mode, what each agent produces, and how validation findings trigger retries.
+
 ## Install the local CLI
 
 From the `buildctl` workspace root on macOS or Linux, use Python 3.11 or newer to create a virtual environment and install the CLI in editable mode.
@@ -35,7 +37,7 @@ buildctl run --solution-only --project projects/versa.toml
 buildctl run --solution-only --read-only-check --skill path/to/SKILL.md
 ```
 
-Standalone runs use an empty directory inside the run folder. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
+Standalone runs use an empty directory inside the run folder. Builder prepares the draft and files in the run directory. Validator independently checks them and reports defects for Builder to correct. Optional manifests supply constraints, references and a skill. An explicit skill overrides the manifest skill. Checkout reading, checks, SSH settings and collectors are skipped. Use `--solution-only --read-only-check` to disable web search. The result is `.buildctl/runs/RUN_ID/solution.md`. Follow-ups, status and resume use the same run ID.
 
 ### Named runs
 
@@ -244,86 +246,7 @@ buildctl run --workspace ../sdn/versa
 
 Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For an offline check, you can enter an optional target such as `test` or `dev` to identify the local configuration the agents should consult. In an isolated checkout, that configuration needs to be present at the selected commit or available as a staged reference. For live verification, describe the operation in the goal and enter the required target when prompted. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. For a noninteractive live check, pass `--target test` or another configured identifier and describe the operation in the goal.
 
-When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The run can return to Research, Plan, or Build depending on the previous outcome. Follow-up attempts are available even after the automatic revision budget is exhausted. Press Enter on a blank follow-up to exit.
-
-## Workflow and agent handoffs
-
-The `goal` field in `run.json` displays a single line. Every run stores the original formatted goal and subsequent instructions in `goal.md`.
-
-At initialization, `buildctl` records the starting Git commit, goal, project settings, model, and check mode in `run.json`. It copies the configured skill and reference files into the run directory and saves the stage and attempt number in `state.sqlite`.
-
-| Workflow | Stage order |
-| --- | --- |
-| Offline implementation | Research → Plan → Build → Verify → Review |
-| Live implementation | Research → Plan → Build → Verify → Execute → Validate → Review |
-| Offline solution | Research → Plan → Validate with local evidence → Review |
-| Live solution | Research → Plan → Validate with read-only live evidence → Review |
-
-By default, `buildctl` launches a fresh `codex exec` session for each agent stage. With `--backend-gw`, each stage starts a fresh gateway conversation. All agents receive the goal, project constraints, skill, and paths to required reading and staged references. The agents share context through the checkout, written reports, and verification evidence. Each session starts with its own prompt and receives the relevant files from earlier stages instead of the earlier sessions' conversations.
-
-Agent shells get a read-only `git` command. Inspection commands such as `git status`, `git diff`, and `git log` remain available. Staging, commits, checkout changes, and remote operations are outside that command's allowlist. The builder still edits project files directly, and `buildctl` uses Git separately to manage its checkouts and capture patches.
-
-| Stage | Role | What it reads and does | What it hands off |
-| --- | --- | --- | --- |
-| **Research** | Researcher | Inspects the checkout and references for relevant source files, API versions, and open questions. With `--live-check`, it can gather evidence through authorized read-only API calls, public web sources, SSH, and other available tools. It can save sanitized findings in a local scratch directory. With `--read-only-check`, it works offline. | `research.md` gives the later agents the source evidence and questions to resolve. |
-| **Plan** | Planner | Reads the checkout, `research.md`, and staged evidence in a read-only sandbox. Defines requirements, acceptance criteria, and verification steps. | `plan.md` starts with `READY` to proceed to Build or, for a solution-only run, Validate. `BLOCKED` identifies a missing prerequisite. `plan.json` stores the acceptance criteria for a ready plan. |
-| **Build** | Builder | Uses workspace-write access to implement and test the accepted plan locally and leaves changes unstaged. On retries, reads prior check logs or review findings. | The modified checkout and `attempts/<number>/build.md` record the implementation. |
-| **Collect** | Runner | The runner invokes configured evidence collectors when the workflow calls for a collection step. Collectors have read-only filesystem access, with network access disabled in offline mode. | Collector results and failures are available under the attempt's `evidence/` directory. |
-| **Verify** | Runner | The runner captures the implementation patch and runs manifest checks offline. | Records `patch.diff`, `checks.json`, and `verify.json`. Passing live runs proceed to Execute. Offline runs and failed live checks proceed to Review. |
-| **Execute** | Executor | In a live implementation run, works from a scratch directory and runs the verified code against the configured target. Checks current state and pending tasks first. Remote changes require explicit authorization in the goal. Stops when an operation's outcome is uncertain. | Records sanitized requests, responses, and task status in `execute.md`. Success proceeds to Validate. Failure proceeds to evidence collection and Review. |
-| **Validate** | Validator | Works from a scratch directory and evaluates each acceptance criterion independently. In live implementation runs, obtains fresh target evidence through read-only operations. In solution-only runs, checks the recommendation against available evidence. | Records `PASS`, `FAIL`, or `UNVERIFIED` and the supporting evidence in `validate.md` and `validate.json`. |
-| **Review** | Reviewer | Reads the plan and available evidence in a read-only sandbox. Reviews the patch and checks for implementation runs, or the recommendation and validation for solution-only runs. | Records a verdict in `review.md` and `review.json`. Can approve, route a revision, or identify a blocker. A solution-only run can also return a recommendation with incomplete validation. |
-
-Terminal stage headings are green. Blue command prefixes include the role, attempt and run ID, for example `[researcher (attempt 1) - 967efa2dfa2e]`. Evidence collectors and automated checks use the same format. `verify` identifies the automated check stage. The terminal shows commands as single-line previews sized to the current terminal width, including the stage prefix and their exit status when they finish. Full agent commands remain in the stage logs, with credential filtering applied. Full automated check and collector arguments are recorded in their JSON indexes. Command output stays in the stage logs next to the corresponding reports. The verification stage captures the patch using a temporary Git index, so it leaves the checkout's staging area alone. If the patch changes before or during review, the runner sends it back through verification. `buildctl diff RUN_ID` exports the current attempt's captured patch once it exists.
-
-### How check mode affects the handoff
-
-Live Researcher, Executor and Validator sessions work in separate scratch directories and read the selected checkout. For SSH research, select the configured host with `--target` or at the interactive prompt and describe the authorized reads in the goal. Researcher and Validator must use read-only remote operations. Enforce that limit with remote account permissions. The Builder works offline in the checkout. Planner and Reviewer use local evidence.
-
-The Planner records acceptance criteria in `plan.json`. Validator and Reviewer report PASS, FAIL or UNVERIFIED with evidence for each criterion. A failed check, failed execution, missing required validation or unresolved criterion prevents approval. The runner checks the recorded outcomes. Reviewer assesses whether the cited observations actually prove the result.
-
-### Research a solution without implementing it
-
-```sh
-buildctl run --workspace ../sdn/versa --solution-only --read-only-check
-```
-
-This mode runs Research → Plan → Validate → Review. It can read an in-place checkout with uncommitted changes. Use `--isolated` to base the recommendation on a committed revision instead. In the offline example above, Research, Plan, and Review have read-only access, and Validate uses a separate scratch directory for experiments. It checks the proposed solution against local evidence and any targeted tests it can run from scratch. This mode skips Build, patch capture, and automatic `[[checks]]` execution.
-
-With `--live-check`, Research and Validate get network access for the read-only operation specified in the goal. Its commands and findings go into `attempts/<number>/validate.log` and `validate.md`. Review can request more research or a revised plan. When review passes, `buildctl status` prints the state-relative path to the final `solution.md` in the run folder.
-
-### Targeted retries
-
-Reviewer should request another attempt when a specific check can still resolve a gap. Use the following routes across projects and checkout modes.
-
-| Verdict | Condition | Next stage |
-| --- | --- | --- |
-| `VALIDATION_REQUIRED` | A solution needs another check, or successful live execution needs independent readback | Validator, then Review |
-| `EXECUTION_REQUIRED` | Live checks passed locally and Executor reported `RETRYABLE` for a transient failure with no change applied and no pending operation | Executor, then Validator on success |
-| `RESEARCH_REQUIRED` | A specific new source could resolve the issue, or a repeated implementation fix needs root cause analysis | Researcher, then Planner |
-| `BLOCKED` | A required prerequisite is unavailable, execution remains uncertain, or the same retry stalls | Await user input |
-
-Each targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
-
-For design recommendations, keep future deployment checks separate from acceptance criteria unless explicitly required by the goal. For incomplete validation, Reviewer must provide `Prerequisite:` and `Retry limitation:` on lines 3 and 4 before the recommendation. Explain which external input, permission or resource prevents further progress and why another attempt would not help. For advisory solution-only goals, a supported recommendation can finish with `VALIDATION_INCOMPLETE` when a check remains unverified, including when all research criteria pass but live confirmation is pending. The terminal and `solution.md` flag incomplete validation. This completes the research and exits successfully. The report must identify assumptions, evidence gaps and next checks. If Reviewer completes a pending check, `review.json` records the updated assessment alongside the original `validator_unverified` evidence. The overall outcome stays incomplete. Confirmed failures cannot use this outcome in structured runs. If the goal explicitly requires unavailable proof, Review should return `BLOCKED`. Request more research only when another source could resolve the question. Implementation runs still require full verification.
-
-### Revisions, follow-ups, and resuming
-
-New runs use workflow version 2. Existing runs retain their saved stage sequence and access model. Start a new run to use Executor. Review can return design errors to Plan with `PLAN_REQUIRED`. For vendor or evidence gaps, request Validation when a specific check is available. The runner compares consecutive verdicts, failure classes and unresolved criteria. A repeated implementation failure gets one research escalation. Repeated requests with the same gaps then stop for new input. Each structured review records the requested verdict, effective route, reason, unresolved criteria and next action in `routing.json`.
-
-Before starting Executor, the runner checkpoints Validate. After an interruption, resume performs independent read-only reconciliation. An unknown or partial execution result requires readback and a blocked review. Follow-ups on that attempt repeat readback only.
-
-- **Automatic revision.** After a failed check, Review must choose `CHANGES_REQUESTED` for a known implementation fix, `RESEARCH_REQUIRED` for missing evidence or an invalid assumption, or `BLOCKED` for a confirmed external prerequisite. The runner rejects `PASS` while checks fail. Only `CHANGES_REQUESTED` automatically returns directly to Build. When a review finding needs new evidence or invalidates an assumption, `RESEARCH_REQUIRED` starts another Research → Plan → Build cycle with the prior review, evidence, and checkout edits available. The runner archives the previous research and plan under their attempt number. Either route consumes one automatic revision. The default budget is eight after the initial build. Set `--max-revisions 0` to disable automatic revisions or use `--loop-till-cancel` to remove the revision cap. Without a cap, the run can still finish successfully, stop on a planner blocker or runner error, or be interrupted with Ctrl+C. `resume` keeps the saved revision setting.
-- **Interactive follow-up.** After `complete` or `blocked`, the interactive prompt can append your feedback to `goal.md`. Later agents receive the accumulated instructions. A URL or a phrase such as `new evidence`, `new logs`, `research` or `investigate` routes feedback to Research. Otherwise, exhausted targeted retries return to their requested stage, planner blockers and solution-only follow-ups return to Plan, and implementation changes return to Build. Uncertain executions take precedence. The checkout and run ID stay the same, and earlier reports and patches remain available under their attempt numbers.
-- **Resume after interruption.** `buildctl resume RUN_ID` retries the saved stage with the original goal and settings. A separate `collect` checkpoint after offline Build, failed Execute or Validate lets interrupted evidence collection resume without repeating the completed agent. An interrupted build starts from the edits already in the checkout. `resume` remembers `--non-interactive` and `--debug` from the original run. Override them for one invocation with `--interactive`, `--non-interactive`, `--debug` or `--no-debug`. Redirected input or output disables prompts by default. Older runs without saved flags default to prompts in a terminal and diagnostics off. After a stage error, type `retry` or enter instructions to retry that stage. Blank input exits with the saved state intact. Ctrl+C still interrupts a running stage.
-
-Older live runs without a recorded target can use `buildctl resume RUN_ID --target NAME` once. A saved target cannot be changed. Keep the state directory outside the source checkout.
-
-### Summarizer
-
-After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
-
-Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available.
+When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The [follow-up rules](docs/workflow.md#follow-ups-and-resume) determine which stage runs next. Follow-up attempts are available even after the automatic revision budget is exhausted. Press Enter on a blank follow-up to exit.
 
 ## Run files and attempt evidence
 
@@ -355,7 +278,8 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Start with the latest
 | `<stage>.json` | Machine-readable outcomes. Shared research and plan outcomes live in the run folder until archived. Validation and review include per-criterion evidence. |
 | `routing.json` | Revision route and failure class. |
 | `research-scratch/`, `execute-scratch/`, `scratch/` | Working directories for live Research, Execute, and Validate, respectively. |
-| `build.md` | Builder's local implementation report. |
+| `build.md` | Builder’s solution draft and deliverable paths or local implementation report. |
+| `artifacts/` | Solution Builder’s deliverables, including diagrams and previews. Validator checks these files from a separate scratch directory. |
 | `build.log` | Builder's execution transcript and command output. |
 | `validate.md` | Validator's findings, checks, outcomes, and remaining uncertainties for live implementation or solution-only runs. |
 | `validate.log` | Validator's execution transcript and command output. |

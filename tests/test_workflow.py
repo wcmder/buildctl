@@ -114,7 +114,7 @@ class Workflow(unittest.TestCase):
         prompt = cli.prompt_for("validate", self.run_dir, meta, 1, self.run_dir)
         self.assertIn("lab -- COMMAND", prompt)
         self.assertNotIn("unless the goal", prompt)
-        self.assertEqual(self.execute("research", "READY", "validated", "PASS\nsolution"), 0)
+        self.assertEqual(self.execute("research", "READY", "draft", "validated", "PASS\nsolution"), 0)
 
     def test_snapshots_and_redaction(self):
         sandbox = self.root / "mock-codex"
@@ -202,23 +202,23 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_advisory_solution_with_missing_access(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("research", "READY", "UNVERIFIED",
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED",
                                      "VALIDATION_INCOMPLETE\nOption A requires a pilot."), 0)
         solution = (self.run_dir / "solution.md").read_text()
         self.assertIn("Validation incomplete", solution)
         self.assertIn("Option A", solution)
-        self.assertEqual(self.roles, ["research", "plan", "validate", "review"])
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review"])
 
     def test_failed_solution_cannot_use_incomplete(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         with self.assertRaisesRegex(ValueError, "BLOCKED"):
-            self.execute("research", "READY", "FAIL", "VALIDATION_INCOMPLETE\nOption A")
+            self.execute("research", "READY", "draft", "FAIL", "VALIDATION_INCOMPLETE\nOption A")
 
     def test_reviewer_flags_live_gap_after_research_passes(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("research", "READY", "validated",
+        self.assertEqual(self.execute("research", "READY", "draft", "validated",
                                       "VALIDATION_INCOMPLETE\nResearch passed. Pilot pending."), 0)
         self.assertIn("Pilot pending", (self.run_dir / "solution.md").read_text())
 
@@ -260,9 +260,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         with patch.object(cli, "prompt_multiline", side_effect=["correct verdict", ""]):
-            self.assertEqual(self.execute("research", "READY", "validated", "INVALID",
+            self.assertEqual(self.execute("research", "READY", "draft", "validated", "INVALID",
                                           "PASS\nRecommendation", interactive=True), 0)
-        self.assertEqual(self.roles, ["research", "plan", "validate", "review", "review"])
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "review"])
         self.assertIn("correct verdict", (self.run_dir / "goal.md").read_text())
 
     def test_goal_history(self):
@@ -307,15 +307,15 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_solution_retries_validation(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED",
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
                                       "validated", "PASS\nAnswer"), 0)
-        self.assertEqual(self.roles, ["research", "plan", "validate", "review", "validate", "review"])
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "validate", "review"])
 
     def test_targeted_retry_budget(self):
         self.args.solution_only = True
         self.args.max_revisions = 0
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         self.assertFalse((self.run_dir / "attempts/2").exists())
 
     def test_interrupted_execution_resumes_with_readback(self):
@@ -342,7 +342,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.solution_only = True
         self.args.max_revisions = 5
         cli.initialize(self.args, self.run_dir)
-        self.assertEqual(self.execute("research", "READY", "UNVERIFIED", "VALIDATION_REQUIRED",
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
                                       "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         route = json.loads((self.run_dir / "attempts/2/routing.json").read_text())
         self.assertEqual(route["outcome"], "BLOCKED")
@@ -368,3 +368,45 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 cli.main()
                 execute.assert_called_once_with(run, resume_target=None, interactive=interactive)
                 configure.assert_called_with(debug)
+
+    def test_solution_artifact_repair_and_readback(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 2
+        cli.initialize(self.args, self.run_dir)
+        attempts = self.run_dir / "attempts"
+        original_agent = self.fake_agent
+
+        def inspect(workspace, directory, stage, prompt, *args, **kwargs):
+            attempt = kwargs["attempt"]
+            if stage == "build":
+                self.assertEqual(workspace, directory / "artifacts")
+                self.assertTrue(kwargs["offline"])
+                self.assertTrue(kwargs["artifact_build"])
+                (workspace / "diagram.drawio").write_text(f"version {attempt}")
+            if stage in {"validate", "review"}:
+                source = attempts / str(min(attempt, 2))
+                self.assertIn(str(source / "build.md"), prompt)
+                self.assertIn(str(source / "artifacts"), prompt)
+                if stage == "validate":
+                    self.assertEqual(workspace, directory / "scratch")
+            return original_agent(workspace, directory, stage, prompt, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", inspect):
+            result = self.execute("sources", "READY", "draft", "FAIL", "CHANGES_REQUESTED",
+                                  "fixed", "UNVERIFIED", "VALIDATION_REQUIRED", "validated", "PASS\nDesign")
+        self.assertEqual(result, 0)
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review",
+                                      "build", "validate", "review", "validate", "review"])
+        self.assertEqual((attempts / "1/artifacts/diagram.drawio").read_text(), "version 1")
+        self.assertEqual((attempts / "2/artifacts/diagram.drawio").read_text(), "version 2")
+        self.assertFalse((self.source / "diagram.drawio").exists())
+
+    def test_existing_solution_preserves_stage_order(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        path = self.run_dir / "run.json"
+        meta = json.loads(path.read_text())
+        del meta["solution_builder"]
+        path.write_text(json.dumps(meta))
+        self.assertEqual(self.execute("research", "READY", "validated", "PASS\nDesign"), 0)
+        self.assertEqual(self.roles, ["research", "plan", "validate", "review"])

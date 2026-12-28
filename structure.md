@@ -46,9 +46,9 @@ Builder edits the checkout offline. Verify always runs offline. Only Executor ma
 
 ### Solution-only
 
-Researcher → Planner → Validator → Reviewer.
+Researcher → Planner → Builder → Validator → Reviewer.
 
-The target checkout supplies evidence. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
+The target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. The validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
 ### Targeted retries
 

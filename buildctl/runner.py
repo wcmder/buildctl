@@ -191,7 +191,7 @@ def save_gateway_artifact(path, stream):
                 temporary.unlink(missing_ok=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False, backend_gw=None):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, build_network=False, offline=False, backend_gw=None, artifact_build=False):
     answer = evidence / f"{stage}.md"
     log_path = evidence / f"{stage}.log"
     archive_existing(evidence, [answer, log_path])
@@ -242,7 +242,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                 command.extend(["-c", f"features.{feature}=false"])
         if standalone and not offline:
             command.extend(["-c", 'web_search="live"', "-c", "mcp_servers={}"])
-        if standalone or stage in {"validate", "execute", "research"}:
+        if standalone or artifact_build or stage in {"validate", "execute", "research"}:
             command.extend([
                 "--skip-git-repo-check",
                 "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
