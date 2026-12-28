@@ -245,7 +245,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
-For completed or blocked runs, `resume` restores missing summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again. Both summary Markdown files are published only after all seven sections pass validation.
+For completed or blocked runs, `resume` restores missing or damaged summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again. Both summary Markdown files are published only after all seven sections pass validation.
 
 `--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`. If the state directory is missing, `run` prints a `[WARNING]` in red on terminals and creates it.
 
@@ -346,7 +346,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status 
 | `research.md` | Latest research findings, sources, and open questions. |
 | `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
 | `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
-| `solution.md` | Final recommendation written when review passes in `--solution-only` mode. |
+| `solution.md` | Final recommendation published atomically after review passes in `--solution-only` mode. |
 | `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |

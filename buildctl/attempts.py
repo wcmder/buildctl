@@ -82,7 +82,8 @@ def publish_goal(run, evidence, solution_only):
 def publish_review(evidence, report):
     """Promote only the response accepted by the workflow under the run lock."""
     pending = evidence / "review.pending.md"
-    if pending.is_symlink() or pending.read_text().strip() != report.strip():
+    # Text-mode reads translate CRLF, but the gateway returns the original text.
+    if pending.is_symlink() or pending.read_bytes().decode("utf-8").strip() != report.strip():
         raise ValueError("Staged review changed before publication. Resume to repeat Review.")
     pending.replace(evidence / "review.md")
 
@@ -94,7 +95,7 @@ def prepare_stage(meta, evidence, stage):
         pending = [evidence.parent / str(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
                    evidence / "review.md", evidence / "review.pending.md", evidence / "review.log"]
         if meta["solution_only"]:
-            pending.append(evidence.parent.parent / "solution.md")
+            pending.extend(evidence.parent.parent / name for name in ("solution.md", "solution.md.tmp"))
     if stage == "verify":
         pending.extend(evidence / name for name in VERIFICATION_FILES)
     if not meta["solution_only"] and meta["check_mode"] == "live" and stage in {"plan", "verify"}:

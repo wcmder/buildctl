@@ -103,6 +103,13 @@ def summary_text(run, attempt, status, sections):
     return text
 
 
+def publish_markdown(path, text):
+    """Replace the destination only after the full UTF-8 document is written."""
+    temporary = path.with_suffix(".md.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
 def summarize(run, meta, workspace, stage, attempt, detail):
     evidence = run / "attempts" / str(attempt)
     report = evidence / "summary.md"
@@ -125,16 +132,11 @@ def summarize(run, meta, workspace, stage, attempt, detail):
               offline=True, allow_network=False, backend_gw=meta.get("backend_gw"))
         data = publish_summary(run, stage, attempt, status, json.loads(response))
     original = summary_text(run, attempt, status, data["sections"])
-    expected = original.replace(str(run) + "/", "../../")
-    if not report.is_file() or report.read_bytes() != expected.encode():
-        temporary = report.with_suffix(".md.tmp")
-        temporary.write_text(expected)
-        temporary.replace(report)
-    text = original.replace(str(run) + "/", "").strip()
-    if not latest.exists() or latest.read_text().strip() != text:
-        temporary = run / "summary.md.tmp"
-        temporary.write_text(text + "\n")
-        temporary.replace(latest)
+    # Compare bytes so a damaged Markdown file can be repaired from valid JSON.
+    for path, prefix in ((report, "../../"), (latest, "")):
+        expected = original.replace(str(run) + "/", prefix)
+        if not path.is_file() or path.read_bytes() != expected.encode("utf-8"):
+            publish_markdown(path, expected)
     display(terminal_paths(run, f"{original}Summary: {latest}"))
 
 
@@ -356,7 +358,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                             recommendation = "\n".join(report.splitlines()[2:]).strip()
                             if result == "VALIDATION_INCOMPLETE":
                                 recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
-                            result_path.write_text(recommendation + "\n")
+                            publish_markdown(result_path, recommendation + "\n")
                         checkpoint(state_path, "complete", attempt, str(result_path))
                     else:
                         advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"])

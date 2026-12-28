@@ -323,6 +323,15 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
     def test_gateway_review_publication(self):
         self.check_review_publication("fixture")
 
+    def test_gateway_review_preserves_crlf_during_publication(self):
+        report = 'BLOCKED\r\n{"resource":{"status":"FAIL","evidence":"missing"}}\r\nevidence\r\nNeed data'
+        with patch.object(runner.gateway, "sandbox_command", return_value=[]), \
+                patch.object(runner.gateway, "run", return_value=report):
+            returned = runner.agent(self.source, self.root, "review", "inspect", "model", 10,
+                                    attempt=1, backend_gw="fixture")
+        attempts.publish_review(self.root, returned)
+        self.assertEqual((self.root / "review.md").read_bytes(), report.encode())
+
     def test_changed_staged_report_cannot_replace_accepted_verdict(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
@@ -543,6 +552,18 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             agent.assert_not_called()
         self.assertIn("Status — BLOCKED", report.read_text())
 
+    def test_resume_repairs_invalid_utf8_in_both_summary_copies(self):
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        files = (self.run_dir / "summary.md", self.run_dir / "attempts/1/summary.md")
+        saved = [path.read_bytes() for path in files]
+        for path in files:
+            path.write_bytes(b"\xff")
+        with patch.object(workflow, "agent") as agent:
+            self.assertEqual(workflow.execute(self.run_dir), 1)
+            agent.assert_not_called()
+        self.assertEqual([path.read_bytes() for path in files], saved)
+
     def test_summary_failure_preserves_result(self):
         cli.initialize(self.args, self.run_dir)
         with patch.object(workflow, "summarize", side_effect=ValueError("empty summary")):
@@ -590,6 +611,27 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
         self.args.max_revisions = limit
         cli.initialize(self.args, self.run_dir)
+
+    def test_partial_solution_write_never_publishes_truncated_result(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        original = Path.write_text
+
+        def interrupt(path, text, *args, **kwargs):
+            if path.name in {"solution.md", "solution.md.tmp"}:
+                original(path, text[:3])
+                raise OSError("short write")
+            return original(path, text, *args, **kwargs)
+
+        with patch.object(Path, "write_text", interrupt), self.assertRaisesRegex(OSError, "short write"):
+            self.execute("sources", "READY", "draft", "PASS", "PASS\nAnswer")
+        self.assertFalse((self.run_dir / "solution.md").exists())
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
+        self.assertEqual(self.execute("PASS\nRecovered"), 0)
+        self.assertEqual((self.run_dir / "solution.md").read_text(), "Recovered\n")
+        partial, = (self.run_dir / "attempts/1/history").glob("*/solution.md.tmp")
+        self.assertEqual(partial.read_text(), "Ans")
+        self.assertEqual(self.roles[-2:], ["review", "review"])
 
     def test_interrupted_publication_does_not_leave_a_blocked_solution(self):
         self.args.solution_only = True
