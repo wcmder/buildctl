@@ -110,6 +110,7 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
+            logger.debug("POST %s request_bytes=%d", endpoint, len(body))
         connection.request(method, url.path.rstrip("/") + endpoint, body=body, headers=headers)
         phase = "waiting for response headers"
         logger.debug("%s elapsed=%.3fs", phase, monotonic() - started)
@@ -127,6 +128,7 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         data = json.loads(body)
         if contains_token(data, token):
             raise ValueError("gateway echoed credentials")
+        logger.debug("Parsed gateway JSON")
         return data
     except TimeoutError as error:
         logger.debug("Timeout during %s elapsed=%.3fs", phase, monotonic() - started)
@@ -137,11 +139,17 @@ def _request_json(name, method, endpoint, timeout, payload=None):
                      getattr(error, "errno", None), monotonic() - started)
         raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
     finally:
-        connection.close()
+        try:
+            connection.close()
+        except TimeoutError as error:
+            # Cleanup must not discard a parsed response or mask the request error.
+            logger.debug("Gateway connection close timed out errno=%s", error.errno)
+        else:
+            logger.debug("Gateway connection closed")
 
 
 def request(name, payload, timeout):
-    data = _request_json(name, "POST", "/chat/completions", timeout, payload)
+    data = _request_json(name, "POST", "/chat/completions", timeout, {**payload, "stream": False})
     try:
         choice = data["choices"][0]
         message = choice["message"]
@@ -170,6 +178,19 @@ SHELL = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
                    "required": ["command"], "additionalProperties": False},
 }}
+
+
+def test_model(name, model, timeout):
+    """Compare basic inference with the tool schema used by real stages."""
+    payload = {"model": model, "messages": [{"role": "user", "content": "Reply with OK only."}]}
+    for label in ("plain chat", "chat with shell tool advertised"):
+        started = monotonic()
+        print(f"Testing {model} ({label}, timeout {timeout}s)", flush=True)
+        message = request(name, payload, timeout)
+        if not message.get("content") and not message.get("tool_calls"):
+            raise ValueError(f"{label} returned an empty message")
+        print(f"Received a response in {monotonic() - started:.2f}s", flush=True)
+        payload["tools"] = [SHELL]
 
 
 def sandbox_command(workspace, *, writable, network):
@@ -250,11 +271,13 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
         calls = message.get("tool_calls") or []
         if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:
             raise ValueError("invalid gateway message")
+        logger.debug("Validated message characters=%d tool_calls=%d", len(content), len(calls))
         if not calls:
             if not content.strip():
                 raise ValueError("empty gateway report")
             answer = redact(content)
-            print(json.dumps({"type": "agent_message", "text": answer}), file=log)
+            logger.debug("Writing agent response to stage log")
+            print(json.dumps({"type": "agent_message", "text": answer}), file=log, flush=True)
             return answer
         messages.append({"role": "assistant", "content": content, "tool_calls": calls})
         for call in calls:
@@ -268,6 +291,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
             except (KeyError, TypeError, json.JSONDecodeError):
                 raise ValueError("invalid gateway tool arguments") from None
             command = args["command"]
+            logger.debug("Starting sandboxed shell tool round=%d", turn)
             preview(command)
             result = subprocess.run([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
                                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

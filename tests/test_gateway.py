@@ -194,3 +194,35 @@ class GatewayTest(unittest.TestCase):
             response.read.return_value = b'{"data":[{"id":null}]}'
             with self.assertRaisesRegex(ValueError, "invalid model ID"):
                 gateway.list_models("office")
+
+    def test_chat_probe_uses_researcher_without_executing_tools(self):
+        self.profile.write_text(json.dumps({"base_url": "https://example.invalid/v1",
+                                            "model": "base", "models": {"researcher": "private"}}))
+        replies = [{"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]},
+                   {"choices": [{"message": {"tool_calls": [{"id": "ignored"}]}, "finish_reason": "tool_calls"}]}]
+        with patch.object(sys, "argv", ["buildctl", "gateway", "test", "office"]), \
+                patch.object(gateway, "_request_json", side_effect=replies) as send, \
+                patch.object(subprocess, "run") as shell:
+            self.assertEqual(cli.main(), 0)
+            shell.assert_not_called()
+            first, second = send.call_args_list
+            self.assertEqual(first.args[:4], ("office", "POST", "/chat/completions", 60))
+            self.assertEqual(first.args[4]["model"], "private")
+            self.assertFalse(first.args[4]["stream"])
+            self.assertNotIn("tools", first.args[4])
+            self.assertEqual(second.args[4]["tools"], [gateway.SHELL])
+
+    def test_close_timeout_preserves_completed_response(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token")), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            connection = https.return_value
+            connection.close.side_effect = TimeoutError(60, "Operation timed out")
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}'
+            self.assertEqual(gateway.request("office", {}, 30)["content"], "done")
+            connection.request.assert_called_once()
+            response.status = 503
+            with self.assertRaisesRegex(ValueError, "HTTP 503"):
+                gateway.request("office", {}, 30)

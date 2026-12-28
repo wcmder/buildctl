@@ -195,7 +195,9 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             with log_path.open("w") as log:
                 report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
                                      prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label), network=network)
+            gateway.logger.debug("Writing %s report", stage)
             answer.write_text(report)
+            gateway.logger.debug("Saved %s report", stage)
             return report.strip()
         command = [
             codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",

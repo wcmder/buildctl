@@ -720,6 +720,13 @@ def execute(run, *, interactive=False, resume_target=None):
                     else:
                         revise(db, meta, attempt, "review requested changes")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+                if meta.get("backend_gw") and isinstance(error, OSError):
+                    frame = error.__traceback__
+                    while frame:
+                        code = frame.tb_frame.f_code
+                        gateway.logger.debug("Stage=%s errno=%s at %s:%d in %s", stage, error.errno,
+                                             Path(code.co_filename).name, frame.tb_lineno, code.co_name)
+                        frame = frame.tb_next
                 # An interrupt after a committed transition must not rewind the stage.
                 with db:
                     db.execute("UPDATE state SET detail = ? WHERE stage = ? AND attempt = ?",
@@ -905,16 +912,27 @@ def main():
             subcommand.set_defaults(interactive=sys.stdin.isatty() and sys.stdout.isatty())
             subcommand.add_argument("--target", help="supply a missing target for an older live run")
     gateway_parser = commands.add_parser("gateway", help="inspect a private LLM gateway")
-    gateway_commands = gateway_parser.add_subparsers(required=True)
+    gateway_commands = gateway_parser.add_subparsers(dest="gateway_command", required=True)
     models_parser = gateway_commands.add_parser("models", help="list available model IDs")
     models_parser.add_argument("name", help="gateway profile name")
     models_parser.add_argument("--json", action="store_true", help="print a JSON array of model IDs")
-    for subparser in (start, commands.choices["resume"], models_parser):
+    test_parser = gateway_commands.add_parser("test", help="test chat responses with and without tools")
+    test_parser.add_argument("name", help="gateway profile name")
+    test_parser.add_argument("--model", help="model ID (defaults to gateway researcher or model)")
+    test_parser.add_argument("--timeout", type=int, default=60, help="socket timeout per probe in seconds")
+    for subparser in (start, commands.choices["resume"], models_parser, test_parser):
         subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
     args = parser.parse_args()
     gateway.configure_debug(getattr(args, "debug", False))
     if args.command == "gateway":
         try:
+            if args.gateway_command == "test":
+                *_, default, roles = gateway.profile(args.name)
+                model = args.model or roles.get("researcher", default)
+                if not model or not model.strip() or args.timeout < 1:
+                    test_parser.error("provide a model ID and a positive timeout")
+                gateway.test_model(args.name, model.strip(), args.timeout)
+                return 0
             models = gateway.list_models(args.name)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             print(f"buildctl: {error}", file=sys.stderr)

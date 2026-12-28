@@ -112,6 +112,15 @@ The command prints sorted, unique model IDs, one per line. Use `--json` for a JS
 
 ### Troubleshoot gateway connections
 
+If model listing succeeds but a run times out waiting for response headers, test the exact model shown in the failing stage. By default the probe uses the gateway’s Researcher model, then its default model.
+
+```sh
+buildctl gateway test office --debug
+buildctl gateway test office --model MODEL_ID --timeout 90 --debug
+```
+
+The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
+
 Add `--debug` to a run or resume command to show timestamped diagnostics on stderr. To save them alongside other errors, redirect stderr to a file.
 
 ```sh
