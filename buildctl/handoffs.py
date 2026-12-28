@@ -61,6 +61,9 @@ def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_
                 raise ValueError("invalid criterion status")
             if outcome == "PASS" and value["status"] != "PASS":
                 raise ValueError("unresolved criterion prevents PASS")
+            if "retry_check" in value and (value["status"] != "UNVERIFIED"
+                    or not isinstance(value["retry_check"], str) or not value["retry_check"].strip()):
+                raise ValueError("retry_check requires an unverified criterion and a concrete check")
             if not isinstance(value.get("evidence"), str) or not value["evidence"].strip():
                 raise ValueError("each criterion needs evidence or an explanation")
         fields["criteria"] = results

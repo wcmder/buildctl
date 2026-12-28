@@ -162,6 +162,10 @@ Direct validation and execution retries record the source attempt in `retry.json
 
 ### Incomplete validation
 
+For each recoverable advisory gap, Validator or Reviewer includes a nonempty `retry_check` string on the `UNVERIFIED` criterion describing a permitted check available now. Reviewer requests `VALIDATION_REQUIRED` for these gaps and for any criterion it changes from Validator’s `UNVERIFIED` to `PASS`. If Reviewer submits `VALIDATION_INCOMPLETE` with either signal, routing automatically sends the existing deliverables back to Validator for independent confirmation. The original verdict stays in `requested`. Loop detection uses `route_request` so automatic and explicit retries share the same history and revision budget.
+
+When no actionable check remains, document unavailable capabilities and their impact. Useful advisory work can finish with limitations. Explicitly prohibited checks are outside the validation scope. Planner excludes them from acceptance criteria. Validator and Reviewer still verify required outcomes using permitted methods. Skipping a prohibited check alone never warrants a retry or incomplete validation. Missing access alone does not waive required evidence. Summarizer omits excluded checks from outstanding work. For example, the AWS VPN project checks editable XML and SVG structure without requiring a draw.io import or visual inspection.
+
 For design work, separate future deployment prerequisites from acceptance criteria unless the goal explicitly requires deployment proof. Use `VALIDATION_INCOMPLETE` only for solution-only advice after achievable checks are exhausted. Confirmed failures rule it out. If missing proof prevents answering the goal, use `BLOCKED`.
 
 Reviewer supplies `Prerequisite:` and `Retry limitation:` on lines 3 and 4, then explains the recommendation, assumptions, evidence gaps and next checks. If Reviewer independently completes a pending check, `review.json` preserves the original `validator_unverified` evidence. The overall verdict stays incomplete. The CLI flags the limitation and exits successfully.

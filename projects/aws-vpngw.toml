@@ -6,6 +6,6 @@ constraints = [
   "Planner must include an editable draw.io diagram and a matching SVG preview in the acceptance criteria for every run.",
   "Builder must generate aws-vpngw.drawio and aws-vpngw.svg directly in its artifacts directory from the same topology. Write uncompressed mxfile XML with an mxGraphModel, editable vertices, labels and connectors. Generate SVG directly from the same positions and link paths.",
   "Use local text or code generation only. Do not launch or automate draw.io, diagrams.net, a browser or a desktop app. Do not use the draw.io CLI or send the topology to an external rendering service.",
-  "Validator must parse both files and check unique IDs, connector endpoints, labels, tunnel counts and consistency with the topology. Report any visual checks that remain unverified.",
+  "Validator must parse both files and check unique IDs, connector endpoints, labels, tunnel counts and consistency with the topology. Verify editability from the XML structure. Exclude editor import, interactive editing and rendered visual inspection from acceptance criteria and outstanding checks.",
   "Reviewer must verify both files exist and link their absolute paths in the final recommendation. Explain the traffic path and any outstanding design assumptions.",
 ]

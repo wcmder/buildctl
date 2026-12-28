@@ -155,6 +155,22 @@ class Workflow(unittest.TestCase):
         for ext in ("log", "md"):
             self.assertIn("old", (self.run_dir / f"attempts/1/plan.{ext}").read_text())
 
+    def test_prohibited_checks_are_excluded_from_validation_scope(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        meta = workflow.load_run(self.run_dir)
+        meta["project"]["constraints"] = ["Do not launch an editor.", "Check XML structure."]
+        evidence = self.run_dir / "attempts/1"
+        evidence.mkdir(parents=True, exist_ok=True)
+        for stage in ("plan", "validate", "review"):
+            prompt = prompts.prompt_for(stage, self.run_dir, meta, 1, evidence)
+            self.assertIn("Do not launch an editor.", prompt)
+            self.assertIn("Explicitly prohibited checks are out of scope", prompt)
+            self.assertIn("Check XML structure.", prompt)
+            self.assertIn("Missing access", prompt)
+        summary = prompts.summary_prompt(self.run_dir, meta, evidence, "complete", 1, "PASS", "")
+        self.assertIn("Exclude prohibited checks from Outstanding", summary)
+
     def test_target_and_validator(self):
         self.args.solution_only = True
         for target in (None, "  ", "unknown"):
@@ -449,6 +465,48 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.execute("research", "READY", "built", "CHANGES_REQUESTED", "retry",
                      "CHANGES_REQUESTED", "investigate", "BLOCKED")
         self.assertEqual(self.roles[-2:], ["research", "plan"])
+
+    def test_incomplete_review_routes_actionable_checks_to_validator(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.answers = iter(["research", "READY", "draft", "UNVERIFIED",
+                             "VALIDATION_INCOMPLETE\nStale", "PASS", "PASS\nConfirmed"])
+
+        def agent(workspace, directory, stage, prompt, *args, **kwargs):
+            report = self.fake_agent(workspace, directory, stage, prompt, *args, **kwargs)
+            if stage == "review" and kwargs["attempt"] == 1:
+                report = report.replace('"status": "UNVERIFIED"', '"status": "PASS"')
+                (directory / "review.pending.md").write_text(report)
+            if stage == "validate" and kwargs["attempt"] == 2:
+                self.assertIn("routing.json", prompt)
+            return report
+
+        with patch.object(workflow, "agent", agent):
+            self.assertEqual(workflow.execute(self.run_dir), 0)
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "validate", "review"])
+        route = json.loads((self.run_dir / "attempts/1/routing.json").read_text())
+        self.assertEqual(route["requested"], "VALIDATION_INCOMPLETE")
+        self.assertEqual(route["outcome"], "VALIDATION_REQUIRED")
+        self.assertEqual((self.run_dir / "solution.md").read_text().strip(), "Confirmed")
+
+    def test_recoverable_gap_uses_existing_loop_and_budget(self):
+        meta = {"max_revisions": 8, "solution_only": True}
+        item = {"status": "UNVERIFIED", "evidence": "pending", "retry_check": "parse XML"}
+        data = {"outcome": "VALIDATION_INCOMPLETE", "criteria": {"x": {"status": "UNVERIFIED", "evidence": "pending"}},
+                "prerequisite": "lab", "retry_limitation": "no access"}
+        for number, expected in enumerate(("VALIDATION_REQUIRED", "RESEARCH_REQUIRED", "BLOCKED"), 1):
+            directory = self.root / str(number)
+            directory.mkdir()
+            (directory / "validate.json").write_text(json.dumps({"outcome": "UNVERIFIED", "criteria": {"x": item}}))
+            facts = routing.ReviewEvidence(directory)
+            route = routing.decide(meta, facts, data, "")
+            self.assertEqual(route["outcome"], expected)
+            if number == 1:
+                self.assertIn("parse XML", route["next_action"])
+                limited = routing.decide(dict(meta, max_revisions=0), facts, data, "")
+                self.assertTrue(limited["budget_exhausted"])
+                self.assertEqual(limited["outcome"], "BLOCKED")
+                routing.decide(meta, facts, data, "")
 
     def test_advisory_solution_with_missing_access(self):
         self.args.solution_only = True

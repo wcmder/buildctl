@@ -52,6 +52,18 @@ class Routing(unittest.TestCase):
             result = routing.decide(self.live, ReviewEvidence(folder), data, "")
             self.assertEqual(result["outcome"], "CHANGES_REQUESTED")
 
+    def test_retry_instructions_are_not_new_validation_observations(self):
+        meta = dict(self.live, solution_only=True)
+        item = {"status": "UNVERIFIED", "evidence": "same file, missing result"}
+        for folder, check, verdict, expected in (
+            (self.first, "parse the file", "VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"),
+            (self.second, "inspect the same file", "VALIDATION_REQUIRED", "RESEARCH_REQUIRED"),
+        ):
+            save(folder, "validate", "UNVERIFIED", criteria={"x": dict(item, retry_check=check)})
+            data = dict(outcome=verdict, criteria={"x": item}, failure="evidence")
+            result = routing.decide(meta, ReviewEvidence(folder), data, "")
+            self.assertEqual(result["outcome"], expected)
+
     def test_rewording_alone_does_not_allow_unbounded_retries(self):
         for n in range(1, 5):
             folder = self.run / "attempts" / str(n)

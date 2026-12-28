@@ -245,6 +245,10 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
+Recoverable validation gaps and Reviewer findings that resolve previously unverified criteria go back to Validator for independent confirmation. Retries share the revision budget and loop detection. Advisory work can finish with documented limitations when a capability is unavailable.
+
+Checks explicitly prohibited by the goal or project are excluded from validation. Required outcomes still need evidence from permitted checks. See the [workflow guide](docs/workflow.md).
+
 For completed or blocked runs, `resume` restores missing or damaged summary Markdown from valid `summary.json`. If the saved data is missing, incomplete or inconsistent with the verdict, only the Summarizer runs again. Both summary Markdown files are published only after all seven sections pass validation.
 
 `--state-dir PATH` is a global option. Put it before the command and reuse it with `status`, `resume`, and `diff` for the same run. The default is `.buildctl` relative to the current directory. Run data goes in `PATH/runs/RUN_ID`. If the state directory is missing, `run` prints a `[WARNING]` in red on terminals and creates it.

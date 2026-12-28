@@ -36,17 +36,16 @@ def instructions(stage, run):
 
 REVIEW_GUIDANCE = {
     "BLOCKED": "Use BLOCKED for unavailable prerequisites. Explain what would unblock the run.",
-    "PLAN_REQUIRED": "Use PLAN_REQUIRED for design or acceptance criteria changes.",
+    "PLAN_REQUIRED": "Use PLAN_REQUIRED for design or acceptance criteria changes, including removal of explicitly prohibited checks.",
     "RESEARCH_REQUIRED": "Use RESEARCH_REQUIRED when a specific new source can explain the failure.",
     "CHANGES_REQUESTED": "Use CHANGES_REQUESTED for implementation fixes or deliverable repairs within the accepted plan. Classify these as implementation failures.",
-    "VALIDATION_REQUIRED": "Use VALIDATION_REQUIRED for a concrete additional check of existing work. Identify the specific new test.",
+    "VALIDATION_REQUIRED": "Use VALIDATION_REQUIRED for any recoverable validation gap or when you resolve a previously UNVERIFIED criterion. Cite the new evidence and identify the specific independent check for Validator.",
     "EXECUTION_REQUIRED": "Use EXECUTION_REQUIRED only for a transient no-effect failure within existing authorization. Cite evidence that nothing is pending.",
     "VALIDATION_INCOMPLETE": (
         "Use VALIDATION_INCOMPLETE only for useful advice after achievable checks are exhausted. "
         "Write Prerequisite: <missing external input or authorization> on line 3 and "
         "Retry limitation: <why another attempt cannot resolve it> on line 4, then the recommendation. "
-        "Keep unresolved criteria UNVERIFIED. If you independently complete a pending check, "
-        "cite the new evidence and retain the incomplete verdict. If missing proof prevents "
+        "Keep unresolved criteria UNVERIFIED. Document unavailable capabilities and any explicit exclusions separately. If missing proof prevents "
         "answering the actual goal, use BLOCKED."
     ),
 }
@@ -94,6 +93,10 @@ def prompt_for(stage, run, meta, attempt, evidence):
         "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
         "Use Git only to inspect files and history. Do not use Git to change files, stage changes, commit, switch revisions, change configuration, or contact remotes. Use the provided git command and leave changes unstaged.",
         "Project constraints:", *project.get("constraints", []),
+        "Explicitly prohibited checks are out of scope. Omit them from acceptance criteria and verification steps. "
+        "Never perform them, claim they passed, or use their omission to justify an evidence gap, a retry or incomplete validation. "
+        "Still verify required outcomes using permitted methods. Missing access or unavailable tools alone do not waive required proof. "
+        "If an accepted criterion requires a prohibited action, report the conflict for replanning.",
         f"Required reading in the checkout: {', '.join(project.get('required_reading', []))}",
         f"Optional staged references: {run / 'references'}",
         *(("Skill instructions:", (run / "skill.md").read_text()) if (run / "skill.md").is_file() else ()),
@@ -158,6 +161,11 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if stage in {"research", "plan"} and attempt > 1:
         prior = run / "attempts" / str(attempt - 1)
         lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
+    if stage in {"validate", "review"} and solution_only:
+        lines.append('For each recoverable UNVERIFIED criterion include "retry_check" in its JSON value with a concrete, permitted check Validator can perform now. Omit the field for unavailable capabilities. Document limitations without treating prohibited checks as outstanding.')
+    if stage == "validate" and (evidence / "retry.json").is_file():
+        prior = evidence.parent / str(attempt - 1)
+        lines.append(f"Read next_action in {prior / 'routing.json'} and the findings in {prior / 'review.json'} when present. Independently verify the cited evidence against the original sources and deliverables.")
     if stage == "validate" and (evidence / "execute.json").is_file():
         lines.append(f"Read {evidence / 'execute.json'} and any execute.md, retry.json, reuse.json or reconciliation.json. Check current target state independently.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
@@ -190,6 +198,7 @@ Keep it concise. The authoritative status is {status}.
 Completed lists work and artifacts produced. Verified lists evidence, distinguishing
 simulation, reviewer checks and live observations. Reconcile pending Validator checks
 with later Reviewer evidence. Outstanding lists remaining gaps and required checks.
+Exclude prohibited checks from Outstanding and recommended next steps. Never count them as verified.
 Reason explains precisely why this verdict applies. Impact states what is usable now
 and whether gaps block the recommendation itself or only deployment.
 Recommendation gives the preferred approach and next action. Deliverables lists

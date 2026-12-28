@@ -114,8 +114,11 @@ def after_verify(meta, evidence, passed):
 
 
 def progress_key(data, facts):
-    # Stable observations matter more than changes in the reviewer's prose.
-    observations = facts.validation.get("criteria", data["criteria"])
+    # A proposed next check is not a new observation.
+    observations = {
+        name: {key: value for key, value in item.items() if key != "retry_check"}
+        for name, item in facts.validation.get("criteria", data["criteria"]).items()
+    }
     state = [observations, facts.checkout, facts.execution]
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
@@ -138,7 +141,7 @@ def analyze_history(facts, data, key, gap):
         eligible = compare
         if follow_up:
             compare = False
-        if not eligible or prior.get("requested") != requested or prior.get("unresolved") != gap:
+        if not eligible or prior.get("route_request", prior.get("requested")) != requested or prior.get("unresolved") != gap:
             continue
         if not targeted and data.get("failure") != prior.get("failure"):
             continue
@@ -162,11 +165,28 @@ def analyze_history(facts, data, key, gap):
     return outcome, reason, counts
 
 
+def validation_actions(facts, data):
+    """Find permitted checks and reviewer findings still needing independent proof."""
+    actions = {}
+    for name, review in data["criteria"].items():
+        validation = facts.validation.get("criteria", {}).get(name, {})
+        if validation.get("status") == "UNVERIFIED" and review["status"] == "PASS":
+            actions[name] = "Independently confirm the Reviewer evidence in review.json"
+        elif check := review.get("retry_check") or validation.get("retry_check"):
+            actions[name] = check
+    return actions
+
+
 def decide(meta, facts, data, report):
     requested = data["outcome"]
     key = progress_key(data, facts)
     gap = unresolved(data)
-    outcome, reason, counts = analyze_history(facts, data, key, gap)
+    actions = validation_actions(facts, data) if requested in {"VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"} else {}
+    route_request = requested
+    if actions:
+        route_request = "VALIDATION_REQUIRED"
+        gap = sorted(set(gap).union(actions))
+    outcome, reason, counts = analyze_history(facts, dict(data, outcome=route_request), key, gap)
     limit = meta["max_revisions"]
     proposed = outcome
     exhausted = outcome in REVISIONS and limit is not None and counts["automatic_revisions"] >= limit
@@ -177,6 +197,11 @@ def decide(meta, facts, data, report):
     if outcome == "BLOCKED" and facts.uncertain:
         reason = "Execution outcome is partial or uncertain after readback."
         action = "Resolve pending operations and provide new evidence for read-only validation."
+    elif actions and outcome == "VALIDATION_REQUIRED":
+        reason = "Independent validation is still achievable."
+        action = "\n".join(f"{name}: {check}" for name, check in actions.items())
+        if requested == "VALIDATION_REQUIRED" and report_lines(report)[3:]:
+            action += "\n" + "\n".join(report_lines(report)[3:]).strip()
     elif outcome != requested:
         action = "Await user input." if outcome == "BLOCKED" else reason
     elif outcome == "PASS":
@@ -185,7 +210,8 @@ def decide(meta, facts, data, report):
         action = data["prerequisite"]
     else:
         reason = "; ".join(f"{k}: {data['criteria'][k]['evidence']}" for k in gap) or reason
-    return save(facts.directory, "routing", outcome, requested=requested, proposed=proposed, failure=data.get("failure"),
+    return save(facts.directory, "routing", outcome, requested=requested, route_request=route_request,
+                proposed=proposed, failure=data.get("failure"),
                 unresolved=gap, reason=reason, next_action=action or reason,
                 next_stage=REVISIONS.get(outcome, "blocked" if outcome == "BLOCKED" else "complete"),
                 budget_exhausted=exhausted, max_revisions=limit, progress_key=key,
