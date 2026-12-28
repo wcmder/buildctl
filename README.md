@@ -16,7 +16,21 @@ See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in ea
 
 ## Install the local CLI
 
-From the `buildctl` workspace root on macOS or Linux, use Python 3.11 or newer to create a virtual environment and install the CLI in editable mode.
+Install **Python 3.11 or newer** with `venv` and `pip` on macOS or Linux. The editable install below installs `prompt-toolkit>=3.0.43,<4` automatically.
+
+Choose one backend before running agents.
+
+| Backend | Required software and setup |
+| --- | --- |
+| Default Codex | An authenticated Codex CLI on macOS or Linux. Make `codex` available on `PATH`. On macOS, buildctl can also detect the CLI bundled with the Codex VS Code extension. |
+| [Private LLM gateway](#private-llm-gateway) | macOS with Keychain, `/usr/bin/security`, `/usr/bin/sandbox-exec` and `/bin/sh`. Configure a gateway profile and store its token in Keychain. This backend runs without Codex CLI. The Python `keyring` package is optional for saving the token. |
+
+Additional tools depend on the workflow.
+
+- **Workspace runs** require Git on `PATH` and any tools used by the project's checks and evidence collectors. Standalone research and solution runs work without Git.
+- **SSH checks** require the OpenSSH client (`ssh`) and a trusted host key for the target.
+
+From the `buildctl` workspace root, create a virtual environment and install the CLI in editable mode.
 
 ```sh
 python3 -m venv .venv
@@ -25,7 +39,7 @@ python -m pip install -e .
 buildctl --help
 ```
 
-In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. You can also run `python3 -m buildctl.cli` from the workspace root without installing the package.
+In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. To run from source without installing the package, install `prompt-toolkit` in the virtual environment and run `python -m buildctl.cli` from the workspace root.
 
 ## Standalone research
 
