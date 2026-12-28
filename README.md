@@ -2,27 +2,36 @@
 
 `buildctl` is a Python CLI that coordinates AI agents to research questions, design solutions, and implement and verify changes. You can use it to compare technical options, design a network, troubleshoot a deployment, or update application code and infrastructure as code (IaC).
 
-Choose a workflow based on what you want to produce.
+**Platform support** — `buildctl` is supported only on macOS. Windows and Linux are unsupported.
+
+Choose a workflow based on whether you want advice or code changes, then choose which sources the agents can use.
 
 | Goal | Start with | Result |
 | --- | --- | --- |
-| Research a question without a checkout | `buildctl run --research-only` | A reviewed recommendation with sources and open questions in `solution.md`. |
-| Design a solution for an existing project | `buildctl run --workspace PATH --solution-only` | A recommendation based on project files and validation evidence. The agents leave the checkout unchanged. |
-| Implement and verify a change | `buildctl run --workspace PATH` | Edits in the checkout, a patch, automated check results, and review findings. |
+| Research without a checkout · Offline | `buildctl run --solution-only --read-only-check` | A reviewed `solution.md` based on your goal, local references and simulations. |
+| Research without a checkout · Live | `buildctl run --solution-only --live-check` or `buildctl run --research-only` | A reviewed `solution.md` with public web sources. No private target access. |
+| Design for a project · Offline | `buildctl run --workspace PATH --solution-only --read-only-check` | A `solution.md` based on checkout files, fixtures and local experiments. |
+| Design for a project · Live | `buildctl run --workspace PATH --solution-only --live-check --target NAME` | A `solution.md` informed by project files, web research and read-only target checks. |
+| Implement a change · Offline | `buildctl run --workspace PATH --read-only-check` | Checkout edits, `patch.diff`, local check results and review findings. |
+| Implement a change · Live | `buildctl run --workspace PATH --live-check --target NAME` | Checkout edits, `patch.diff`, local checks, an execution report and independent target validation. |
 
-Use the default Codex backend or connect to a [private LLM gateway](#private-llm-gateway) on macOS. Workspace runs can use local checks or inspect a live target. Only the Executor can make remote changes, and the goal must explicitly authorize them.
+**Which files can change?** Solution-only runs leave the project checkout unchanged and save requested deliverables under the run’s `attempts/<number>/artifacts/` directory. Implementation runs can edit the checkout even with `--read-only-check`. Workspace runs default to `--in-place`. Use `--isolated` to work from a separate checkout of a committed revision.
+
+**Which systems can agents reach?** Offline disables agent web and target access. The selected model backend still receives requests. Live enables web research and, with a workspace, checks against `--target NAME`. Only the Executor can make remote changes, and the goal must explicitly authorize them.
+
+Use the default Codex backend or connect to a [private LLM gateway](#private-llm-gateway) on macOS. For interactive mode selection, omit the check flag from `--solution-only` or a workspace command. The `--research-only` shortcut always selects standalone Live and skips that prompt.
 
 See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in each mode, what each agent produces, and how validation findings trigger retries.
 
 ## Install the local CLI
 
-Install **Python 3.11 or newer** with `venv` and `pip` on macOS or Linux. The editable install below installs `prompt-toolkit>=3.0.43,<4` automatically.
+Install **Python 3.11 or newer** with `venv` and `pip` on macOS. The editable install below installs `prompt-toolkit>=3.0.43,<4` automatically.
 
 Choose one backend before running agents.
 
 | Backend | Required software and setup |
 | --- | --- |
-| Default Codex | An authenticated Codex CLI on macOS or Linux. Make `codex` available on `PATH`. On macOS, buildctl can also detect the CLI bundled with the Codex VS Code extension. |
+| Default Codex | An authenticated Codex CLI. Make `codex` available on `PATH`. `buildctl` can also detect the CLI bundled with the Codex VS Code extension. |
 | [Private LLM gateway](#private-llm-gateway) | macOS with Keychain, `/usr/bin/security`, `/usr/bin/sandbox-exec` and `/bin/sh`. Configure a gateway profile and store its token in Keychain. This backend runs without Codex CLI. The Python `keyring` package is optional for saving the token. |
 
 Additional tools depend on the workflow.
