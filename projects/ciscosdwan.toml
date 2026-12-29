@@ -2,6 +2,7 @@ name = "ciscosdwan"
 
 # Advisory research. Implementation projects supply their own workspace checks.
 constraints = [
+  "In both the editable draw.io diagram and SVG preview, draw a visible line sample beside each legend label. Match each sample to the corresponding diagram connectors. Use the label to explain what the line represents and let the sample show its visual style.",
   "Ensure BFD sessions can establish between WAN edges over each intended SD-WAN transport path.",
   "Focus on Cisco Catalyst SD-WAN. State assumptions and separate documented capabilities, sizing estimates, and behavior confirmed in the target environment.",
   "Use Cisco Catalyst SD-WAN release 20.18 as the baseline. Verify feature availability, API behavior, and platform compatibility for the applicable 20.18 maintenance release. Flag evidence from other releases and any version differences observed on the target.",
