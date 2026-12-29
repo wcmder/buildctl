@@ -22,6 +22,22 @@ class Publication(unittest.TestCase):
         (self.first / "routing.json").write_text('{"outcome":"PASS","route_request":"PASS"}')
         publication.publish(self.run, self.first, self.first)
 
+    def test_architecture_design_name_respects_existing_files_and_publications(self):
+        source = self.source / "architecture-solutions.md"
+        source.write_text("Detailed design")
+        marker = self.first / "publication.json"
+        marker.unlink()
+        destinations = publication.destinations(self.run, self.first, self.first)
+        self.assertEqual(destinations[source], self.root / "design.md")
+        other = self.source / "design.md"
+        other.write_text("Separate design")
+        destinations = publication.destinations(self.run, self.first, self.first)
+        self.assertEqual(destinations[source], self.root / "builder-design.md")
+        self.assertEqual(destinations[other], self.root / "design.md")
+        marker.write_text('{"entries":{"architecture-solutions.md":"file"}}')
+        destinations = publication.destinations(self.run, self.first, self.first)
+        self.assertEqual(destinations[source], self.root / source.name)
+
     def test_restore_missing_child_keeps_user_edits(self):
         (self.images / "map.svg").unlink()
         (self.images / "key.svg").write_text("edited")

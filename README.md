@@ -147,7 +147,7 @@ In standalone research and live workspace runs, gateway Researcher and Validator
 | Tool | Behavior |
 | --- | --- |
 | `web_search` | Sends a search query to DuckDuckGo’s HTML endpoint or, when `BUILDCTL_BRAVE_API_KEY` is set, the [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search). Returns up to eight titles and URLs. |
-| `fetch_url` | Retrieves public HTTPS text or HTML on port 443. Checks destinations on each redirect, limits downloads to 4 MiB and returns up to 24,000 characters of text. |
+| `fetch_url` | Retrieves public HTTPS text or HTML on port 443. Checks destinations on each redirect, limits downloads to 4 MiB and returns up to 24,000 characters of text. The remaining stage budget caps the HTTP exchange after connecting across redirects, including a trickling response. |
 
 These tools make requests from the machine running buildctl. The search provider receives query terms and the destination site receives the requested URL. The model receives the resulting evidence. The gateway token stays with the configured model endpoint. Search providers may return challenges or limit requests. Supply primary documentation URLs in the goal for direct retrieval, or stage local references for offline use.
 
@@ -202,6 +202,59 @@ Gateway shell commands run in separate process groups. A timeout or interruption
 To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The gateway recalculates the remaining time before sending the request, waiting for headers and reading the response body. A deadline also interrupts a slow response even when the server keeps sending chunks. Builder restarts from its saved stage with existing files and a fresh conversation.
 
 For a timeout, check the last phase logged. Connection and TLS setup happen before sending the request. A delay waiting for response headers occurs after the request was sent. Diagnostics include the hostname, port, sandbox checks, Keychain lookup status, stage, model, HTTP status and timings. They omit tokens, prompts and response bodies.
+
+## Timeouts, size limits, and quotas
+
+CLI timeout values are in **minutes**. Project manifest command timeouts are in **seconds**. KiB and MiB use binary units. The tables distinguish configurable defaults, fixed limits, and values that come from the provider or operating system.
+
+### Timeouts and timing
+
+| Operation | Default or fixed limit | How it applies |
+| --- | --- | --- |
+| Agent stage | **30 minutes** by default | `buildctl run --timeout MINUTES` sets the per-agent budget. Resume uses the saved budget unless given `--timeout MINUTES` for that invocation. Gateway model requests, tools, and quota waits share the stage budget. |
+| Automated manifest check | **300 seconds** per command by default | Set `timeout` in each `[[checks]]` entry. |
+| Evidence collector | **60 seconds** per command by default | Set `timeout` in each `[[evidence_sources]]` entry. |
+| Gateway model list | **30 seconds** fixed | The `gateway models` request uses this budget and has no timeout override. |
+| Gateway test | **1 minute per probe** by default | Set `gateway test NAME --timeout MINUTES`. The plain chat and tool-advertising probes have separate budgets. |
+| Keychain credential lookup | **30 seconds** fixed | Applies to the Keychain subprocess when the gateway token is loaded. |
+| Gateway 401 or 429 error body | **3 seconds** maximum | Error details also share the remaining request budget. |
+| Public HTTPS fetch or search fetch | **15 seconds** maximum socket idle timeout | The connection timeout is capped by the remaining budget. After connecting, an absolute deadline covers request, headers, and body across redirects. DNS and TLS setup follow the connection behavior described above. |
+| SQLite quota transaction | **5 seconds** maximum busy timeout per SQLite lock wait | The request's remaining budget can shorten each wait. Rate-limit sleeps close the database connection and also count toward the budget. |
+| Gateway sandbox preflight | **10 seconds** per probe, **2 seconds** for its loopback connection | It tests four write and network combinations. |
+| Check or collector sandbox startup probe | **30 seconds** fixed | Separate from the configured command timeout. |
+| SSH investigation | **10 seconds** for connection setup and **60 seconds** for the local SSH subprocess | Password-based authentication allows one prompt through the configured helper. |
+| Codex command progress | **0.25 seconds** polling interval | This controls progress display frequency. |
+
+CLI and manifest timeouts must be positive and cannot exceed Python’s platform-dependent `threading.TIMEOUT_MAX`. CLI overrides accept fractional minutes.
+
+### Downloads, tool output, and files
+
+| Item | Fixed limit | Behavior |
+| --- | --- | --- |
+| Public web response body | **4 MiB** | Larger bodies are rejected. The tool accepts public HTTPS on port 443 and allows up to five HTTP requests in a redirect chain, including the first request. |
+| Public URL and search query | **8,192 characters** per URL and **400 characters** per search query after trimming | Each redirect URL goes through the URL checks again. Search queries must contain at least one character. |
+| Public web result sent to the model | **24,000 characters** of extracted text or **8 search results** | Extracted text beyond the cap is marked truncated. Returned web tool error text is capped at **200 characters**. |
+| Successful gateway response body | **8 MiB** | Applies to the response read by the gateway client, including model listing. |
+| Gateway error diagnostics | **16 KiB** response body and **512 characters** of displayed message | An oversized error body is omitted. The optional 429 error code has an **80-character** cap. |
+| Gateway shell output retained per tool call | **64 KiB** | The runner keeps the first 65,536 bytes for the model and stage tool log and marks longer output truncated. This is a retained-output limit. The subprocess output is collected before truncation. |
+| Gateway credential and custom CA | **16 KiB** for the Keychain token and **32,768 characters** for inline `ca_pem` | The token must be nonempty printable ASCII without spaces. |
+| Gateway log buffering | **1 MiB** in-memory spool threshold | Larger logs spill to disk. This is a buffering threshold rather than a log size cap. |
+| Local deliverables, patches, and full check or collector logs | No global buildctl file-size cap | Filesystem, operating-system, and invoked-tool limits still apply. |
+
+### Quotas, revisions, and other fixed limits
+
+| Item | Limit | Configuration or behavior |
+| --- | --- | --- |
+| Gateway request and token budgets | **120 requests** and **500,000 tokens** per rolling **60 seconds** by default | Override `requests_per_minute` and `tokens_per_minute` in the gateway profile. All local runs using that profile share the ledger. Provider quotas still apply. |
+| Gateway token reservation | Roughly **one token per 3 UTF-8 request bytes**, rounded up, plus the smaller of **8,192 tokens** or **10% of the configured per-minute token budget**, rounded down | This is a quota estimate. The ledger updates the estimate when the gateway reports actual usage. |
+| Gateway conversation rounds | **100 per agent session** | Model requests that produce tool calls or a final answer count toward the cap. One round can return several tools. |
+| Builder generation-limit recovery | **2 recovery requests** | Counts against the same round and time budgets. The retry prompts ask for roughly **1,000**, then **500** tokens. The model provider controls actual generation and context limits. |
+| Gateway local artifact save | **1 retry** after a local timeout | This retries the write only. HTTP 401 and 429 stop the stage and leave it available to resume. |
+| Automatic workflow revisions | **8** by default | Override with `--max-revisions N`, or use `--loop-till-cancel` to remove the numerical budget. Manual follow-ups have separate accounting. |
+| Repeated-work detection | Stops by the **fourth matching request** for unchanged checkout and unresolved criteria | A repeat with unchanged evidence can stop sooner. This applies even when automatic revisions are unlimited. |
+| Run label and gateway profile name | **1–64 characters** | Start with an ASCII letter or digit. Later characters may also include underscores or hyphens. Generated run IDs have a **12-hex-character** suffix. |
+| SSH profile port | **1–65,535** | The configured port must be an integer. |
+| Summarizer result | **7 required sections** | The section names and meanings are documented in the [workflow guide](docs/workflow.md#summarizer). |
 
 ## Model setup by role
 
@@ -362,7 +415,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status 
 | --- | --- |
 | `summary.md` | Latest completion or blocker summary. |
 | `solution.md` | Reviewed recommendation for a completed advisory run. |
-| Diagrams, documents and supporting files | Published from the accepted Builder attempt. Nested folders stay together. A Builder file named `solution.md` becomes `design.md`. |
+| Diagrams, documents and supporting files | Published from the accepted Builder attempt. Nested folders stay together. Builder deliverables named `architecture-solutions.md` or `solution.md` are published as `design.md` when available. |
 | `workspace/` | Complete edited Git worktree for isolated implementation runs. Keep `staging/repository/` with it so Git continues to work. |
 | `patch.diff` | Final patch for a completed implementation run. |
 | `staging/` | Working files, original evidence and recovery state. |

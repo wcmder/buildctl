@@ -21,11 +21,14 @@ def destinations(run, evidence, build):
     entries = sorted((build / "artifacts").iterdir())
     reserved = {"summary.md", "solution.md", "staging", "summary.md.tmp"}
     used = reserved.union(p.name.casefold() for p in entries)
+    previous_entries = record(evidence, "publication").get("entries", {})
     result = {}
     for source in entries:
         name = source.name
-        if name.casefold() in reserved:
-            name = "design.md" if name.casefold() == "solution.md" else "builder-" + name
+        folded = name.casefold()
+        architecture_design = folded == "architecture-solutions.md" and name not in previous_entries
+        if folded in reserved or architecture_design:
+            name = "design.md" if folded == "solution.md" or architecture_design else "builder-" + name
             while name.casefold() in used:
                 name = "builder-" + name
             used.add(name.casefold())

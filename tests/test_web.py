@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import socket
 import tempfile
+from threading import Event, Thread
+from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from buildctl import gateway, runner, web
 
@@ -46,12 +48,47 @@ class WebTools(unittest.TestCase):
             self.assertIn("error", web.lookup("fetch_url", "https://example.org", 5))
 
     def test_redirect_rechecks_address(self):
-        with patch.object(web.PublicConnection, "request") as request, \
+        def connect(connection):
+            connection.sock = Mock()
+
+        with patch.object(web.PublicConnection, "connect", connect), \
+                patch.object(web.PublicConnection, "request") as request, \
                 patch.object(web.PublicConnection, "getresponse") as response:
             response.return_value.status = 302
             response.return_value.getheader.return_value = "http://localhost/"
             self.assertIn("error", web.lookup("fetch_url", "https://example.org/", 5))
             request.assert_called_once()
+
+    def test_trickling_response_cannot_exceed_deadline(self):
+        finished = Event()
+        client, server = socket.socketpair()
+        with client, server:
+            def serve():
+                try:
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                                   b"Connection: close\r\n\r\n")
+                    for _ in range(100):
+                        if finished.wait(0.01):
+                            break
+                        server.sendall(b"x")
+                    server.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+            def connect(connection):
+                connection.sock = client
+
+            worker = Thread(target=serve)
+            worker.start()
+            started = monotonic()
+            try:
+                with patch.object(web.PublicConnection, "connect", connect):
+                    with self.assertRaisesRegex(TimeoutError, "Web request timed out"):
+                        web.read_url("https://example.org/", started + 0.2)
+                self.assertLess(monotonic() - started, 1.5)
+            finally:
+                finished.set()
+                worker.join(timeout=1)
 
     def test_extract_public_text(self):
         html = "<script>ignored()</script><p>Documentation &amp; examples</p>"

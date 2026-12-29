@@ -1,11 +1,13 @@
 """Public documentation tools for gateway research and independent validation."""
 
+from contextlib import suppress
 from html.parser import HTMLParser
 from http.client import HTTPSConnection, HTTPException
 from ipaddress import ip_address
 import json
 import os
 import socket
+from threading import Timer
 from time import monotonic
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -32,9 +34,10 @@ class PublicConnection(HTTPSConnection):
             ip = ip_address(address[0])
             if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
                 raise ValueError("Only public web addresses are allowed")
+        deadline = getattr(self, "deadline", None)
         for family, kind, protocol, _, address in addresses:
             with socket.socket(family, kind, protocol) as sock:
-                sock.settimeout(self.timeout)
+                sock.settimeout(min(self.timeout, remaining_time(deadline)) if deadline is not None else self.timeout)
                 try:
                     sock.connect(address)
                 except OSError:
@@ -44,25 +47,45 @@ class PublicConnection(HTTPSConnection):
         raise ValueError("Public web connection failed")
 
 
+def remaining_time(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Web request timed out")
+    return seconds
+
+
+def interrupt_read(sock):
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
 def read_url(url, deadline, *, brave_key=None):
     for _ in range(5):
         parts = urlsplit(url)
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None
                 or parts.port not in (None, 443) or "%" in parts.hostname or len(url) > 8192):
             raise ValueError("Expected a public HTTPS URL on port 443 without credentials")
-        seconds = deadline - monotonic()
-        if seconds <= 0:
-            raise ValueError("Web request timed out")
-        connection = PublicConnection(parts.hostname, 443, timeout=min(seconds, 15))
+        connection = PublicConnection(parts.hostname, 443, timeout=min(remaining_time(deadline), 15))
+        connection.deadline = deadline
         headers = {"User-Agent": "buildctl/0.1", "Accept-Encoding": "identity"}
         if brave_key:
             headers["X-Subscription-Token"] = brave_key
+        watchdog = response = None
         try:
+            connection.connect()
+            seconds = remaining_time(deadline)
+            sock = connection.sock
+            sock.settimeout(min(seconds, 15))
+            # Keep the socket even if HTTPConnection detaches a connection-close response.
+            watchdog = Timer(seconds, interrupt_read, args=(sock,))
+            watchdog.daemon = True
+            watchdog.start()
             path = parts.path or "/"
             if parts.query:
                 path += "?" + parts.query
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
+            remaining_time(deadline)
             if not brave_key and response.status in (301, 302, 303, 307, 308):
                 location = response.getheader("Location")
                 if not location:
@@ -75,10 +98,19 @@ def read_url(url, deadline, *, brave_key=None):
             if not mime.startswith("text/") and mime not in ("application/json", "application/xhtml+xml"):
                 raise ValueError("Unsupported document format. Use an HTML or text source.")
             body = response.read(4 * 1024 * 1024 + 1)
+            remaining_time(deadline)
             if len(body) > 4 * 1024 * 1024:
                 raise ValueError("Document exceeds 4 MiB")
             return url, mime, body.decode(response.headers.get_content_charset() or "utf-8", "replace")
+        except (OSError, HTTPException) as error:
+            if monotonic() >= deadline:
+                raise TimeoutError("Web request timed out") from error
+            raise
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            if response is not None:
+                response.close()
             connection.close()
     raise ValueError("Too many web redirects")
 
