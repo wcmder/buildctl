@@ -1,6 +1,7 @@
 """Run and resume a goal-driven development workflow."""
 
 import argparse
+from importlib.metadata import version
 import json
 import math
 from pathlib import Path
@@ -15,9 +16,10 @@ import tomllib
 from uuid import uuid4
 
 from .layout import RunLayout
+from . import publication, routing
 from . import gateway
 from .runner import AGENT_ROLES, git, redact, sensitive_name
-from .storage import database, read_state
+from .storage import initialize_state, read_checkpoint, read_origins, read_state
 from .terminal import display, display_patch, prompt_multiline, recovery, visible, warn
 from .workflow import WORKFLOW_VERSION, execute, load_run, state_detail, terminal_paths, validate_target, workspace_has_changes
 
@@ -187,16 +189,14 @@ def initialize(args, run):
         "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
         "name": getattr(args, "name", None), "run_id": layout.run_id,
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
-        "model": args.model or getattr(args, "gateway_default", None) or DEFAULT_MODEL, "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
+        "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
         "target": args.target, "workflow_version": WORKFLOW_VERSION, "standalone": standalone,
     }
     if getattr(args, "backend_gw", None):
         metadata["backend_gw"] = args.backend_gw
     layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n")
-    with database(layout.state, "Initialize workflow state", mode="rwc") as db, db:
-        db.execute("CREATE TABLE state (stage TEXT, attempt INTEGER, detail TEXT)")
-        db.execute("INSERT INTO state VALUES ('research', 1, '')")
+    initialize_state(layout.state)
 
 
 def prompt_check_mode(*, standalone):
@@ -255,8 +255,21 @@ def timeout_minutes(value):
     return seconds
 
 
+def cli_version():
+    # A source checkout can shadow a different release installed in this environment.
+    manifest = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if manifest.is_file():
+        project = tomllib.loads(manifest.read_text(encoding="utf-8")).get("project", {})
+        if project.get("name") == "buildctl":
+            return project["version"]
+    return version("buildctl")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="buildctl")
+    parser.add_argument("--version", action="version",
+                        version=f"buildctl {cli_version()} (workflow format {WORKFLOW_VERSION})",
+                        help="show the CLI release and workflow format versions")
     parser.add_argument("--state-dir", type=Path, default=Path(".buildctl"))
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("run")
@@ -347,7 +360,6 @@ def main():
         if args.backend_gw is not None:
             try:
                 *_, gateway_model, args.gateway_models = gateway.profile(args.backend_gw)
-                args.gateway_default = gateway_model
                 if gateway_model:
                     args.gateway_models = {**dict.fromkeys(AGENT_ROLES.values(), gateway_model),
                                            **args.gateway_models}
@@ -457,8 +469,8 @@ def main():
             return execute(run, interactive=args.interactive)
         if not layout.state.is_file():
             raise ValueError(f"run {run_id} has no workflow state")
+        saved = load_run(run)
         if args.command == "resume":
-            saved = load_run(run)
             if args.interactive is None:
                 args.interactive = saved["interactive"] and sys.stdin.isatty() and sys.stdout.isatty()
             if args.debug is None:
@@ -469,6 +481,8 @@ def main():
             return execute(run, interactive=args.interactive, resume_timeout=args.timeout)
         stage, attempt, detail = read_state(layout.state)
         if args.command == "status":
+            if stage in {"complete", "blocked"}:
+                routing.validate_history(layout, attempt, stage, read_origins(layout.state, attempt))
             display(f"{run_id}  {stage}  attempt {attempt}")
             print(f"runs/{layout.run_id}")
             if layout.summary.is_file():
@@ -476,12 +490,16 @@ def main():
             if detail or stage in {"complete", "blocked"}:
                 display(terminal_paths(run, state_detail(run, stage, attempt, detail)))
         else:
-            if json.loads(layout.metadata.read_text()).get("solution_only"):
+            if saved.get("solution_only"):
                 raise ValueError(f"solution-only runs produce a recommendation at {layout.solution} after review passes")
             patch = layout.attempt(attempt) / "patch.diff"
             if not patch.is_file():
                 raise ValueError("current attempt has no captured patch")
-            display_patch(patch.read_bytes())
+            if stage == "complete":
+                state = read_checkpoint(layout.state)
+                display_patch(publication.accepted_artifact(patch, state.artifact_digest))
+            else:
+                display_patch(patch.read_bytes())
         return 0
     except subprocess.CalledProcessError as error:
         if error.stderr:

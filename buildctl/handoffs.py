@@ -93,19 +93,15 @@ def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_
             if len(lines) < 3 or lines[2] not in ("implementation", "design", "vendor", "environment", "evidence"):
                 raise ValueError("expected failure class on line 3")
             fields["failure"] = lines[2]
-    return save(run if stage in {"plan", "research"} else evidence, stage, outcome, **fields)
+    return save(evidence, stage, outcome, **fields)
 
 
 def unresolved(review):
     return sorted(key for key, value in review["criteria"].items() if value["status"] != "PASS")
 
 
-def reconcile_readback(evidence, report, outcome):
-    """Keep the original UNKNOWN record. Only explicit readback can resolve it."""
-    lines = report_lines(report)
-    if len(lines) < 3 or not lines[2].startswith("Reconciliation:"):
-        return save(evidence, "reconciliation", "UNKNOWN", evidence="No structured readback supplied.")
-    item = json.loads(lines[2].partition(":")[2])
+def validate_readback(item, outcome):
+    """Apply the same evidence requirements to new and persisted observations."""
     if not isinstance(item, dict) or item.get("status") not in ("COMPLETED", "NO_EFFECT", "PARTIAL", "UNKNOWN"):
         raise ValueError("invalid reconciliation status")
     status = item["status"]
@@ -116,4 +112,30 @@ def reconcile_readback(evidence, report, outcome):
         raise ValueError("reconciliation must explicitly rule out pending operations")
     if (status == "COMPLETED") != (outcome == "PASS"):
         raise ValueError("only confirmed completion with passing criteria can reconcile as completed")
-    return save(evidence, "reconciliation", status, evidence=observation, pending=item.get("pending"))
+    return {"outcome": status, "evidence": observation, "pending": item.get("pending")}
+
+
+def parse_readback(lines, outcome):
+    if len(lines) < 3 or not lines[2].startswith("Reconciliation:"):
+        return {"outcome": "UNKNOWN", "evidence": "No structured readback supplied."}
+    return validate_readback(json.loads(lines[2].partition(":")[2]), outcome)
+
+
+def reconcile_readback(evidence, report, outcome):
+    """Keep the original UNKNOWN record. Only explicit readback can resolve it."""
+    return save(evidence, "reconciliation", **parse_readback(report_lines(report), outcome))
+
+
+def saved_readback(saved, validation, report):
+    """Require agreement between the observation and both Validator artifacts."""
+    if not isinstance(saved, dict) or not isinstance(validation, dict):
+        return "UNKNOWN"
+    lines = report_lines(report.strip())
+    outcome = validation.get("outcome")
+    if (saved.get("stage") != "reconciliation" or validation.get("stage") != "validate"
+            or outcome not in AGENT_OUTCOMES["validate"] or len(lines) < 3 or lines[0] != outcome
+            or not validation.get("criteria") or json.loads(lines[1]) != validation["criteria"]):
+        return "UNKNOWN"
+    item = validate_readback({"status": saved.get("outcome"), "evidence": saved.get("evidence"),
+                              "pending": saved.get("pending")}, outcome)
+    return item["outcome"] if item == parse_readback(lines, outcome) else "UNKNOWN"

@@ -9,17 +9,18 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from .layout import RunLayout
-from . import attempts, gateway, markdown_links, publication, routing
-from .evidence import ReviewEvidence, execution, record, requires_readback
+from . import storage, attempts, gateway, markdown_links, publication, routing
+from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
 from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, git, redact, snapshot, stage_label, verify
-from .storage import check_state_writable, database, read_state
+from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
 from .terminal import display, prompt_multiline, recovery, visible, warn
-from .verification import checkout_digest, matches_verification, solution_digest
+from .verification import CheckoutIdentity, checkout_digest, matches_verification, solution_digest, verified_identity
+from .verification import require_verification, verification_digest
 
 
-WORKFLOW_VERSION = 3
+WORKFLOW_VERSION = 11
 
 
 STAGE_PROGRESS = {
@@ -52,15 +53,11 @@ def agent_model(meta, stage):
     return meta["models"][AGENT_ROLES[stage]]
 
 
-def checkpoint(path, stage, attempt, detail=""):
-    with database(path, f"Save {stage} checkpoint for attempt {attempt}") as db, db:
-        if db.execute("UPDATE state SET stage = ?, attempt = ?, detail = ?", (stage, attempt, detail)).rowcount != 1:
-            raise sqlite3.DatabaseError("Expected exactly one workflow state row")
-
-
 def validation_incomplete(evidence):
-    decision = record(evidence, "routing") or record(evidence, "review")
-    return decision.get("outcome") == "VALIDATION_INCOMPLETE"
+    decision = record(evidence, "routing")
+    if not isinstance(decision, dict) or decision.get("outcome") not in ("PASS", "VALIDATION_INCOMPLETE"):
+        raise ValueError(f"Missing or invalid completion decision in {evidence / 'routing.json'}")
+    return decision["outcome"] == "VALIDATION_INCOMPLETE"
 
 
 def state_detail(run, stage, attempt, detail):
@@ -75,8 +72,8 @@ def state_detail(run, stage, attempt, detail):
     if detail == "planner reported a blocker in plan.md":
         artifact = layout.plan
         detail = "planner reported a blocker"
-    elif detail.startswith("validation failed"):
-        artifact = evidence / "checks.json"
+    elif detail == routing.EXECUTION_HOLD:
+        artifact = evidence / "verify.json"
     else:
         artifact = evidence / "review.md"
     return f"{detail}\n  {artifact.resolve()}"
@@ -142,6 +139,10 @@ def summarize(run, meta, workspace, stage, attempt, detail):
         build = attempts.solution_build_dir(evidence) if meta["solution_only"] else None
         files = publication.destinations(run, evidence, build)
         durable = {target: source for source, target in files.items()}
+    for role in ("research", "plan"):
+        for link in layout.report_links(role):
+            if link.is_symlink():
+                durable[link] = layout.staging / link.readlink()
     # Compare bytes so a damaged Markdown file can be repaired from valid JSON.
     for path in (report, latest):
         expected = markdown_links.render(original, files, root=layout.root, output=path.parent,
@@ -176,9 +177,9 @@ def revalidate_solution(state_path, attempt):
     recovery("Solution files changed or lack a fingerprint. Repeating validation.")
 
 
-def review_decision(meta, run, evidence, report):
+def review_decision(meta, run, evidence, report, *, manual_attempts=()):
     """Read fresh evidence after Reviewer exits and release it before the next dispatch."""
-    facts = ReviewEvidence(evidence)
+    facts = ReviewEvidence(evidence, manual_attempts=manual_attempts)
     if meta["solution_only"] and not solution_is_current(evidence, facts.validation):
         return None
     requested = verdict(report, routing.allowed_verdicts(meta, facts))
@@ -189,15 +190,173 @@ def review_decision(meta, run, evidence, report):
     return routing.decide(meta, facts, data, report)
 
 
-def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None):
+def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None):
     number = int(evidence.name) + 1
     attempts.prepare_next(meta, evidence, stage, feedback)
     targeted = stage in attempts.RETRY_BY_STAGE
-    checkpoint(state_path, stage, number, f"targeted {stage} retry" if targeted else reason)
+    inherited = None
+    if stage == "validate" and not meta["solution_only"]:
+        following = RunLayout.from_attempt(evidence).attempt(number)
+        inherited = attempts.inherited_execution(evidence, following)
+    restricted = None if feedback is None else routing.follow_up_text(feedback) == "retry"
+    verification = None
+    if targeted and not meta["solution_only"]:
+        verification = read_checkpoint(state_path).verification_digest
+        require_verification(evidence, verification)
+    authorization = None
+    if stage == "execute":
+        source = storage.latest_execution(state_path, number - 1)
+        if source is None or source.attempt != number - 1:
+            raise ValueError("Missing execution checkpoint. Require independent readback.")
+        authorization = source.identity
+    checkpoint(state_path, stage, number, f"targeted {stage} retry" if targeted else reason,
+               execution=inherited, restricted=restricted, authorization=authorization, route_digest=route_digest,
+               verification_digest=verification)
     if targeted:
         recovery(f"Retrying {AGENT_ROLES[stage]} in attempt {number}.")
     elif feedback is None:
         recovery(f"Starting attempt {number} with {AGENT_ROLES[stage]}.")
+
+
+def collect_attempt_evidence(layout, meta, workspace, evidence, *, phase):
+    collect_evidence(
+        workspace, Path(meta["source"]), evidence, meta["project"].get("evidence_sources", []),
+        attempt=int(evidence.name), run_id=layout.run_id, offline=meta["check_mode"] == "read-only",
+        backend_gw=meta.get("backend_gw"), target=meta.get("target"), phase=phase,
+    )
+
+
+def verify_checkout(layout, meta, workspace, evidence, state, manual_attempts):
+    index = layout.index
+    attempt = state.attempt
+    runtime = checkout_digest(workspace)
+    tree = snapshot(workspace, index)
+    patch = git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
+    (evidence / "patch.diff").write_bytes(patch)
+    passed = verify(
+        workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
+        attempt=attempt, run_id=layout.run_id, offline=True, backend_gw=meta.get("backend_gw"),
+    )
+    if snapshot(workspace, index) != tree or checkout_digest(workspace) != runtime:
+        raise ValueError("validation changed the checkout, including ignored files")
+    (evidence / "verified-tree").write_text(tree)
+    save(evidence, "verify", "PASS" if passed else "FAIL", checkout_sha256=runtime)
+    verification = verification_digest(evidence)
+    if not passed or meta["check_mode"] != "live":
+        checkpoint(layout.state, "review", attempt, verification_digest=verification)
+        return
+    decision = routing.execution_decision(meta, evidence, state, manual_attempts)
+    inherited = None
+    if decision.source:
+        attempts.copy_execution(decision.source, evidence)
+        save(evidence, "reuse", "VALIDATION_REQUIRED", source_attempt=int(decision.source.name))
+        inherited = attempts.inherited_execution(decision.source, evidence)
+    detail = routing.EXECUTION_HOLD if decision.stage == "blocked" else ""
+    if decision.stage == "execute":
+        checked = CheckoutIdentity(tree, runtime)
+        if decision.identity != checked:
+            raise ValueError("Checkout verification identity changed while selecting execution")
+        checkpoint(layout.state, "execute", attempt, detail, authorization=checked, verification_digest=verification)
+    else:
+        checkpoint(layout.state, decision.stage, attempt, detail, execution=inherited, verification_digest=verification)
+
+
+def attempt_execution_identity(layout, attempt):
+    execution = storage.latest_execution(layout.state, attempt)
+    return execution.identity if execution and execution.attempt == attempt else None
+
+
+def require_execution_checkout(layout, workspace, evidence, identity):
+    if identity is not None and not matches_verification(
+            workspace, evidence, snapshot(workspace, layout.index), expected=identity):
+        raise ValueError("Checkout conflicts with the committed execution identity. "
+                         "Restore the verified checkout and original verification evidence.")
+
+
+def require_plan(layout, state):
+    if state.plan_owner is not None:
+        evidence = layout.attempt(state.plan_owner)
+        if state.plan_digest is None or handoff_digest(evidence, "plan") != state.plan_digest:
+            raise ValueError(f"Restore original Planner evidence in {evidence}. It conflicts with the checkpoint.")
+
+
+def finish_attempt(layout, meta, workspace, state, interactive):
+    """Repair terminal outputs on resume before accepting any follow-up."""
+    run = layout.staging
+    stage, attempt, detail = state[:3]
+    solution_only = meta["solution_only"]
+    evidence = layout.attempt(attempt)
+    result_detail = state_detail(run, stage, attempt, detail)
+    if stage == "complete":
+        require_validation(evidence, state.validation_digest, state.verification_digest)
+        fingerprint = ""
+        if solution_only:
+            validation = record(evidence, "validate")
+            if not solution_is_current(evidence, validation):
+                raise ValueError("Restore the validated Builder files before publishing final artifacts")
+            fingerprint = validation["solution_sha256"]
+        if routing.workflow_mode(meta) == "live":
+            identity = attempt_execution_identity(layout, attempt)
+            if identity is None:
+                raise ValueError("Completed live attempt is missing its execution checkpoint")
+            require_execution_checkout(layout, workspace, evidence, identity)
+        if not solution_only:
+            require_verification(evidence, state.verification_digest)
+        if state.artifact_digest is None:
+            raise ValueError("Completed attempt is missing its accepted artifact digest")
+        publication.publish(run, evidence, attempts.solution_build_dir(evidence) if solution_only else None,
+                            accepted=state.artifact_digest, solution_fingerprint=fingerprint)
+    try:
+        summarize(run, meta, workspace, stage, attempt, detail)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {layout.run_id}.")
+    if stage == "complete" and solution_only:
+        display(terminal_paths(run, f"Final files: {layout.root}/"))
+    display(terminal_paths(run, f"{stage}: {result_detail}"))
+    feedback = ""
+    if interactive:
+        try:
+            feedback = prompt_multiline("Follow-up for this run: ", empty_exits=True)
+        except (EOFError, KeyboardInterrupt):
+            print()
+    return feedback
+
+
+def commit_review(layout, meta, workspace, evidence, report, manual_attempts):
+    """Publish only after verdict validation, then commit the effective route."""
+    attempt = int(evidence.name)
+    state_path = layout.state
+    decision = review_decision(meta, layout.staging, evidence, report, manual_attempts=manual_attempts)
+    if decision is None:
+        revalidate_solution(state_path, attempt)
+        return
+    solution_only = meta["solution_only"]
+    attempts.publish_review(evidence, report)
+    result = decision["outcome"]
+    digest = routing.route_digest(decision)
+    if result == "BLOCKED":
+        checkpoint(state_path, "blocked", attempt, decision["reason"], route_digest=digest)
+    elif result in {"PASS", "VALIDATION_INCOMPLETE"}:
+        fingerprint = ""
+        if solution_only:
+            fingerprint = record(evidence, "validate")["solution_sha256"]
+            recommendation = "\n".join(report_lines(report)[2:]).strip()
+            if result == "VALIDATION_INCOMPLETE":
+                recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
+            recommendation_path = layout.recommendation(evidence)
+            publish_markdown(recommendation_path, recommendation + "\n",
+                             temporary=recommendation_path.with_suffix(".md.tmp"))
+        else:
+            recommendation_path = evidence / "patch.diff"
+        accepted = recommendation_path.read_bytes()
+        if not solution_only:
+            tree = verified_identity(evidence).tree
+            if accepted != git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree):
+                raise ValueError("Staged patch differs from the verified checkout. Restore patch.diff before resuming.")
+        checkpoint(state_path, "complete", attempt, str(layout.solution if solution_only else layout.patch),
+                   route_digest=digest, artifact_digest=publication.artifact_digest(accepted, fingerprint))
+    else:
+        advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"], route_digest=digest)
 
 
 def execute(run, *, interactive=False, resume_timeout=None):
@@ -205,7 +364,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
     meta = load_run(run)
     solution_only = meta["solution_only"]
     offline = meta.get("check_mode") == "read-only"
-    live = not offline and not solution_only
+    live = routing.workflow_mode(meta) == "live"
     workspace = layout.checkout(source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
     lock_path = layout.lock
     if meta.get("in_place") and not solution_only:
@@ -222,32 +381,45 @@ def execute(run, *, interactive=False, resume_timeout=None):
         stage, attempt, detail = read_state(state_path)
         if stage not in {"complete", "blocked"} or interactive:
             check_state_writable(state_path)
+        previous_stage = None
+        loaded_attempt = None
         while True:
-            stage, attempt, detail = read_state(state_path)
+            state = read_checkpoint(state_path)
+            stage, attempt, detail = state[:3]
             evidence = layout.attempt(attempt)
+            if previous_stage in {None, "research", "plan"}:
+                attempts.refresh_reports(layout, state.research_owner, state.plan_owner)
+            if live and stage in {"validate", "collect", "review"} and routing.damaged_execution(layout, attempt):
+                if stage != "validate":
+                    checkpoint(state_path, "validate", attempt, "execution evidence requires fresh readback")
+                    continue
+                attempts.require_readback(evidence)
+                storage.require_readback(state_path, attempt)
+            # A possibly completed write still needs independent readback first.
+            if loaded_attempt != attempt and not (
+                    live and stage == "validate" and requires_readback(evidence)):
+                manual_attempts = read_origins(state_path, attempt)
+                if loaded_attempt is None:
+                    routing.validate_history(layout, attempt, stage, manual_attempts)
+                else:
+                    routing.validate_origin(evidence, manual_attempts)
+                loaded_attempt = attempt
+            previous_stage = stage
             attempts.publish_goal(run, evidence)
-            if stage == "complete" and solution_only:
-                if not solution_is_current(evidence, record(evidence, "validate")):
-                    raise ValueError("Restore the validated Builder files before publishing final artifacts")
-            if stage == "complete":
-                publication.publish(run, evidence, attempts.solution_build_dir(evidence) if solution_only else None)
+            if stage not in {"research", "plan", "validate"}:
+                require_plan(layout, state)
             if stage in {"complete", "blocked"}:
-                try:
-                    summarize(run, meta, workspace, stage, attempt, detail)
-                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {layout.run_id}.")
-                if stage == "complete" and solution_only:
-                    display(terminal_paths(run, f"Final files: {layout.root}/"))
-                display(terminal_paths(run, f"{stage}: {state_detail(run, stage, attempt, detail)}"))
-                feedback = ""
-                if interactive:
-                    try:
-                        feedback = prompt_multiline("Follow-up for this run: ", empty_exits=True)
-                    except (EOFError, KeyboardInterrupt):
-                        print()
+                feedback = finish_attempt(layout, meta, workspace, state, interactive)
                 if not feedback:
                     return int(stage == "blocked")
-                next_stage = routing.follow_up(meta, evidence, feedback)
+                routing.validate_history(layout, attempt, stage, manual_attempts)
+                damaged = live and routing.damaged_execution(layout, attempt)
+                if live and requires_readback(evidence):
+                    damaged = damaged or not validation_matches(
+                        evidence, state.validation_digest, state.verification_digest)
+                if not damaged:
+                    require_validation(evidence, state.validation_digest, state.verification_digest)
+                next_stage = routing.follow_up(meta, evidence, feedback, missing_execution=damaged)
                 advance_attempt(state_path, meta, evidence, next_stage, "user follow-up", feedback=feedback)
                 continue
             heading = stage_label(stage, attempt)
@@ -273,34 +445,14 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     checkpoint(state_path, "collect", attempt)
                     continue
                 if stage == "collect":
-                    collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=layout.run_id,
-                                     offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"), phase="after")
+                    collect_attempt_evidence(layout, meta, workspace, evidence, phase="after")
                     checkpoint(state_path, routing.next_stage(meta, stage), attempt)
                     continue
                 if stage == "verify":
-                    runtime = checkout_digest(workspace)
-                    tree = snapshot(workspace, index)
-                    patch = git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
-                    (evidence / "patch.diff").write_bytes(patch)
-                    passed = verify(
-                        workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
-                        attempt=attempt, run_id=layout.run_id, offline=True, backend_gw=meta.get("backend_gw"),
-                    )
-                    if snapshot(workspace, index) != tree or checkout_digest(workspace) != runtime:
-                        raise ValueError("validation changed the checkout, including ignored files")
-                    (evidence / "verified-tree").write_text(tree)
-                    save(evidence, "verify", "PASS" if passed else "FAIL", checkout_sha256=runtime)
-                    next_stage, previous = routing.after_verify(meta, evidence, passed)
-                    if previous is not None:
-                        attempts.copy_execution(previous, evidence)
-                        save(evidence, "reuse", "VALIDATION_REQUIRED", source_attempt=int(previous.name))
-                    checkpoint(state_path, next_stage, attempt)
+                    verify_checkout(layout, meta, workspace, evidence, state, manual_attempts)
                     continue
-                report_dir = run if stage in {"research", "plan"} else evidence
                 if not meta["standalone"] and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
-                    collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=layout.run_id, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
+                    collect_attempt_evidence(layout, meta, workspace, evidence, phase="before")
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"}
                 if solution_only and stage == "build":
@@ -311,16 +463,38 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     agent_workspace.mkdir(exist_ok=True)
                 if meta.get("backend_gw"):
                     gateway.connect(meta["backend_gw"])
-                if (stage in {"review", "execute", "validate"} and not solution_only
-                        and not matches_verification(workspace, evidence, snapshot(workspace, index))):
+                if stage == "execute":
+                    decision = routing.execution_decision(meta, evidence, state, manual_attempts)
+                    if decision.identity is not None and decision.identity != state.authorized_identity:
+                        raise ValueError("Checkout verification conflicts with the Execute checkpoint. "
+                                         "Restore the checked checkout and original verification evidence.")
+                    if decision.stage == "blocked":
+                        checkpoint(state_path, "blocked", attempt, routing.EXECUTION_HOLD)
+                        continue
+                    if decision.stage != "execute":
+                        raise ValueError("Execution eligibility changed since verification")
+                executed_identity = None
+                if live and stage in {"review", "validate"}:
+                    executed_identity = attempt_execution_identity(layout, attempt)
+                    require_execution_checkout(layout, workspace, evidence, executed_identity)
+                if (executed_identity is None and stage in {"review", "execute", "validate"} and not solution_only
+                        and not matches_verification(workspace, evidence, snapshot(workspace, index),
+                                                     expected=decision.identity if stage == "execute" else None)):
                     if live and ((evidence / "execute.json").exists() or (evidence / "execute.md").exists() or (evidence / "retry.json").exists()):
                         raise ValueError("checkout changed after execution. Restore the verified files before resuming")
                     checkpoint(state_path, "verify", attempt, "patch changed since validation")
                     recovery("Patch changed since validation. Repeating verification.")
                     continue
+                verification_required = not solution_only and stage in {"execute", "validate", "review"}
+                if verification_required:
+                    require_verification(evidence, state.verification_digest)
                 solution_hash = None
                 if solution_only and stage == "validate":
                     solution_hash = solution_digest(attempts.solution_build_dir(evidence))
+                if stage in {"validate", "review"}:
+                    require_plan(layout, state)
+                if stage == "review":
+                    require_validation(evidence, state.validation_digest, state.verification_digest)
                 if solution_only and stage == "review" and not solution_is_current(evidence, record(evidence, "validate")):
                     revalidate_solution(state_path, attempt)
                     continue
@@ -330,61 +504,63 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 if stage == "execute":
                     # Persist a read-only recovery stage before any remote side effect.
                     save(evidence, "execute", "UNKNOWN")
-                    checkpoint(state_path, "validate", attempt, "execution requires independent readback")
+                    checkpoint(state_path, "validate", attempt, "execution requires independent readback",
+                               execution=("UNKNOWN", decision.identity))
                 report = agent(
-                    agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
+                    agent_workspace, evidence, stage, prompt_for(stage, run, meta, attempt, evidence),
                     agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=layout.run_id,
                     standalone=meta["standalone"], backend_gw=meta.get("backend_gw"),
                     artifact_build=solution_only and stage == "build",
                     allow_network=network and not meta["standalone"],
                     offline=not network,
                 )
+                require_execution_checkout(layout, workspace, evidence, executed_identity)
+                if verification_required:
+                    require_verification(evidence, state.verification_digest)
+                if stage in {"validate", "review"}:
+                    require_plan(layout, state)
+                if stage == "review":
+                    require_validation(evidence, state.validation_digest, state.verification_digest)
                 if stage != "review":
                     outcome = agent_outcome(stage, report)
                     if solution_hash is not None and solution_hash != solution_digest(attempts.solution_build_dir(evidence)):
                         raise ValueError("Solution files changed during validation. Resume to validate the current files.")
                     handoff(stage, report, run, evidence, outcome, solution_sha256=solution_hash)
+                    if stage == "execute":
+                        record_execution_result(state_path, attempt, outcome)
                     if stage == "validate" and requires_readback(evidence):
                         reconcile_readback(evidence, report, outcome)
                 if stage == "plan":
+                    digest = handoff_digest(evidence, "plan")
                     if outcome == "BLOCKED":
-                        checkpoint(state_path, "blocked", attempt, "planner reported a blocker in plan.md")
+                        checkpoint(state_path, "blocked", attempt, "planner reported a blocker in plan.md", plan_digest=digest)
                     else:
-                        next_stage = routing.after_plan(meta, evidence, workspace, lambda: snapshot(workspace, index))
+                        next_stage = routing.after_plan(meta, evidence, workspace, lambda: snapshot(workspace, index),
+                                                        manual=attempt in manual_attempts)
                         if next_stage == "validate":
-                            attempts.stage_retry(meta, layout.attempt(attempt - 1), evidence, next_stage)
-                            checkpoint(state_path, next_stage, attempt, "targeted validate retry")
+                            source = layout.attempt(attempt - 1)
+                            attempts.stage_retry(meta, source, evidence, next_stage)
+                            verification = storage.attempt_verification(state_path, attempt - 1)
+                            require_verification(source, verification)
+                            checkpoint(state_path, next_stage, attempt, "targeted validate retry",
+                                       execution=attempts.inherited_execution(source, evidence),
+                                       verification_digest=verification, plan_digest=digest)
                             recovery(f"Retrying {AGENT_ROLES[next_stage]} in attempt {attempt}.")
                         else:
-                            checkpoint(state_path, next_stage, attempt)
+                            checkpoint(state_path, next_stage, attempt, plan_digest=digest)
+                elif stage == "validate":
+                    checkpoint(state_path, routing.next_stage(meta, stage, outcome), attempt,
+                               validation_digest=validation_digest(evidence, state.verification_digest))
                 elif stage != "review":
                     checkpoint(state_path, routing.next_stage(meta, stage, outcome), attempt)
-                elif not solution_only and not matches_verification(workspace, evidence, snapshot(workspace, index)):
+                elif (executed_identity is None and not solution_only
+                      and not matches_verification(workspace, evidence, snapshot(workspace, index))):
                     if live:
                         raise ValueError("checkout changed during review. Restore verified files before resuming")
                     checkpoint(state_path, "verify", attempt, "patch changed during review")
                     recovery("Patch changed during review. Repeating verification.")
                 else:
-                    decision = review_decision(meta, run, evidence, report)
-                    if decision is None:
-                        revalidate_solution(state_path, attempt)
-                        continue
-                    # Publish only after eligibility, report validation and routing succeed.
-                    attempts.publish_review(evidence, report)
-                    result = decision["outcome"]
-                    if result == "BLOCKED":
-                        checkpoint(state_path, "blocked", attempt, decision["reason"])
-                    elif result in {"PASS", "VALIDATION_INCOMPLETE"}:
-                        if solution_only:
-                            recommendation = "\n".join(report_lines(report)[2:]).strip()
-                            if result == "VALIDATION_INCOMPLETE":
-                                recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
-                            recommendation_path = layout.recommendation(evidence)
-                            publish_markdown(recommendation_path, recommendation + "\n",
-                                             temporary=recommendation_path.with_suffix(".md.tmp"))
-                        checkpoint(state_path, "complete", attempt, str(layout.solution if solution_only else layout.patch))
-                    else:
-                        advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"])
+                    commit_review(layout, meta, workspace, evidence, report, manual_attempts)
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
                 if meta.get("backend_gw") and isinstance(error, OSError):
                     frame = error.__traceback__
@@ -395,9 +571,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                         frame = frame.tb_next
                 # An interrupt after a committed transition must not rewind the stage.
                 try:
-                    with database(state_path, f"Record {stage} error") as db, db:
-                        db.execute("UPDATE state SET detail = ? WHERE stage = ? AND attempt = ?",
-                                   (redact(str(error)) or "interrupted", stage, attempt))
+                    storage.record_error(state_path, stage, attempt, redact(str(error)) or "interrupted")
                 except sqlite3.Error as save_error:
                     warn(str(save_error))
                     raise error from save_error

@@ -1,5 +1,6 @@
 """Publish independent final files from a committed staging attempt."""
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -44,10 +45,28 @@ def inventory(files):
             yield from inventory({child: target / child.name for child in sorted(source.iterdir())})
 
 
-def publish(run, evidence, build):
+def artifact_digest(data, solution_fingerprint=""):
+    """Bind the recommendation and the validated Builder tree together."""
+    return hashlib.sha256(solution_fingerprint.encode("ascii") + data).hexdigest()
+
+
+def accepted_artifact(path, expected, solution_fingerprint=""):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Restore the accepted artifact at {path} before resuming")
+    data = path.read_bytes()
+    if artifact_digest(data, solution_fingerprint) != expected:
+        raise ValueError(f"Restore the accepted artifact at {path} before resuming")
+    return data
+
+
+def publish(run, evidence, build, *, accepted=None, solution_fingerprint=""):
     """Record ownership first, then restore only missing files on each resume."""
     layout = RunLayout(run)
     files = destinations(run, evidence, build)
+    accepted_source = evidence / "patch.diff" if build is None else layout.recommendation(evidence)
+    accepted_bytes = None
+    if accepted is not None:
+        accepted_bytes = accepted_artifact(accepted_source, accepted, solution_fingerprint)
     entries = list(inventory(files))
     manifest = {str(dst.relative_to(layout.root)): "directory" if directory else "file"
                 for _, dst, directory in entries}
@@ -90,7 +109,9 @@ def publish(run, evidence, build):
                 raise ValueError(f"Conflicting published file at {target}. Move it aside and resume.")
             temp = Path(folder) / "copy"
             if source == layout.recommendation(evidence):
-                temp.write_text(markdown_links.render(source.read_text(), files))
+                temp.write_text(markdown_links.render(accepted_bytes.decode() if accepted_bytes is not None else source.read_text(), files))
+            elif source == accepted_source and accepted_bytes is not None:
+                temp.write_bytes(accepted_bytes)
             else:
                 shutil.copy2(source, temp)
             # Linking a finished temporary copy never replaces a concurrent edit.

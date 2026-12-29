@@ -1,7 +1,10 @@
 """Read saved reports once per decision. Never retain a snapshot across agent calls."""
 
 from functools import cached_property
+import hashlib
 import json
+
+from .handoffs import AGENT_OUTCOMES, saved_readback
 
 
 def record(directory, name):
@@ -9,16 +12,45 @@ def record(directory, name):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def checks_failed(evidence):
-    checks = record(evidence, "checks")
-    return not checks or any(check.get("exit_code") != 0 for check in checks)
+def handoff_digest(evidence, stage, *context):
+    """Bind structured results and the original report to their inputs."""
+    report = record(evidence, stage)
+    if not isinstance(report, dict) or report.get("outcome") not in AGENT_OUTCOMES[stage]:
+        raise ValueError(f"Restore valid {stage} evidence in {evidence}")
+    markdown = (evidence / f"{stage}.md").read_bytes()
+    content = (report, hashlib.sha256(markdown).hexdigest(), context)
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def validation_digest(evidence, verification=None):
+    return handoff_digest(evidence, "validate", verification, record(evidence, "reconciliation"))
+
+
+def validation_matches(evidence, expected, verification=None):
+    if expected is None:
+        return not (evidence / "validate.json").exists()
+    try:
+        return validation_digest(evidence, verification) == expected
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def require_validation(evidence, expected, verification=None):
+    if not validation_matches(evidence, expected, verification):
+        raise ValueError(f"Restore original Validator evidence in {evidence}. It conflicts with the checkpoint.")
+
+
+def matches_execution(evidence, expected):
+    """The recorded dispatch result must agree with the structured handoff."""
+    try:
+        item = record(evidence, "execute")
+    except (OSError, ValueError):
+        return False
+    return isinstance(item, dict) and item.get("stage") == "execute" and item.get("outcome") == expected
 
 
 def execution(evidence):
-    outcome = record(evidence, "execute").get("outcome")
-    if outcome == "UNKNOWN":
-        return record(evidence, "reconciliation").get("outcome", "UNKNOWN")
-    return outcome
+    return ReviewEvidence(evidence).execution
 
 
 def requires_readback(evidence):
@@ -27,20 +59,40 @@ def requires_readback(evidence):
 
 
 class ReviewEvidence:
-    def __init__(self, directory):
+    def __init__(self, directory, *, manual_attempts=()):
+        self.manual_attempts = frozenset(manual_attempts)
         self.directory = directory
 
     @cached_property
     def execution(self):
-        return execution(self.directory)
+        operation = record(self.directory, "execute")
+        if not operation:
+            return None
+        outcome = operation.get("outcome")
+        if outcome not in AGENT_OUTCOMES["execute"]:
+            return "UNKNOWN"
+        if outcome != "UNKNOWN":
+            return outcome
+        try:
+            saved = record(self.directory, "reconciliation")
+            if not saved:
+                return "UNKNOWN"
+            return saved_readback(saved, self.validation, (self.directory / "validate.md").read_text())
+        except (OSError, ValueError):
+            # Unreadable or inconsistent readback cannot authorize writes or completion.
+            return "UNKNOWN"
 
     @property
     def uncertain(self):
         return self.execution in {"UNKNOWN", "PARTIAL"}
 
     @cached_property
+    def checks(self):
+        return record(self.directory, "checks")
+
+    @cached_property
     def checks_failed(self):
-        return checks_failed(self.directory)
+        return not self.checks or any(check.get("exit_code") != 0 for check in self.checks)
 
     @cached_property
     def validation(self):
@@ -56,4 +108,7 @@ class ReviewEvidence:
         for number in range(current, 0, -1):
             folder = self.directory.parent / str(number)
             route = record(folder, "routing") if number != current else {}
-            yield number, route, (folder / "follow-up.json").is_file(), (folder / "retry.json").is_file()
+            if number != current and (route or (folder / "review.json").is_file() or (folder / "routing.json").exists()):
+                if not isinstance(route, dict) or not route.get("route_request"):
+                    raise ValueError(f"Missing route_request in {folder / 'routing.json'}")
+            yield number, route, number in self.manual_attempts, (folder / "retry.json").is_file()

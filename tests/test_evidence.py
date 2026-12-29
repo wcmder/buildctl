@@ -21,11 +21,20 @@ class ReviewEvidenceTests(unittest.TestCase):
         save(self.folder, "validate", "PASS")
         (self.folder / "checks.json").write_text('[{"exit_code":0}]')
 
+    def test_history_requires_route_request_for_reviewed_attempt(self):
+        previous = self.folder.parent / "8"
+        previous.mkdir()
+        save(previous, "routing", "BLOCKED", requested="VALIDATION_REQUIRED")
+        data = dict(outcome="VALIDATION_REQUIRED",
+                    criteria={"x": {"status": "UNVERIFIED", "evidence": "new"}})
+        with self.assertRaisesRegex(ValueError, "route_request"):
+            routing.decide(self.live, evidence.ReviewEvidence(self.folder), data, "")
+
     def test_decision_reads_each_report_once(self):
         for n in range(1, 9):
             folder = self.folder.parent / str(n)
             folder.mkdir()
-            save(folder, "routing", "CHANGES_REQUESTED", requested="CHANGES_REQUESTED",
+            save(folder, "routing", "CHANGES_REQUESTED", requested="CHANGES_REQUESTED", route_request="CHANGES_REQUESTED",
                  failure="implementation", unresolved=["x"], checkout_sha256=str(n))
         report = 'CHANGES_REQUESTED\n{"x":{"status":"FAIL","evidence":"missing"}}\nimplementation\nRepair'
         with patch.object(evidence, "record", wraps=evidence.record) as reader:
@@ -39,13 +48,13 @@ class ReviewEvidenceTests(unittest.TestCase):
         for number in range(1, 9):
             folder = self.folder.parent / str(number)
             folder.mkdir()
-            save(folder, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED",
+            save(folder, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED", route_request="VALIDATION_REQUIRED",
                  unresolved=["x"], checkout_sha256="current")
             save(folder, "retry", "VALIDATION_REQUIRED")
         save(self.folder.parent / "8", "follow-up", "USER_INPUT")
         data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
                     criteria={"x": {"status": "UNVERIFIED", "evidence": "new"}})
-        decision = routing.decide(self.live, evidence.ReviewEvidence(self.folder), data, "")
+        decision = routing.decide(self.live, evidence.ReviewEvidence(self.folder, manual_attempts={8}), data, "")
         self.assertEqual(decision["outcome"], "VALIDATION_REQUIRED")
         self.assertEqual(decision["automatic_revisions"], 7)
         self.assertEqual(decision["targeted_retries"], 8)

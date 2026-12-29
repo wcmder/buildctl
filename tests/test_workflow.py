@@ -147,6 +147,117 @@ class Workflow(unittest.TestCase):
                      "rebuilt", "CHANGES_REQUESTED")
         self.assertEqual(self.roles, ["research", "plan", "build", "review"] * 2)
         self.assertTrue((self.run_dir / "attempts/1/plan.md").exists())
+        self.assert_report_owner("research", 2)
+        self.assert_report_owner("plan", 2)
+        self.assertEqual((self.run_dir / "attempts/1/research.md").read_text(), "research")
+
+    def assert_report_owner(self, stage, number):
+        for suffix in ("md", "json", "log"):
+            name = f"{stage}.{suffix}"
+            link = self.run_dir / name
+            target = Path("attempts") / str(number) / name
+            self.assertTrue(link.is_symlink(), name)
+            self.assertEqual(link.readlink(), target)
+            self.assertTrue(link.samefile(self.run_dir / target))
+            self.assertFalse((self.run_dir / target).is_symlink())
+
+    def test_plan_revision_keeps_research_in_original_attempt(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "FAIL", "PLAN_REQUIRED",
+                                      "READY", "fixed", "PASS", "PASS\nRecommendation"), 0)
+        self.assert_report_owner("research", 1)
+        self.assert_report_owner("plan", 2)
+        self.assertFalse(list((self.run_dir / "attempts/2").glob("research.*")))
+        self.assertTrue((self.run_dir / "attempts/1/plan.json").is_file())
+        (self.run_dir / "research.md").unlink()
+        (self.run_dir / "plan.json").unlink()
+        self.assertEqual(self.execute(), 0)
+        self.assert_report_owner("research", 1)
+        self.assert_report_owner("plan", 2)
+
+    def test_loss_of_committed_reports_stops_before_builder(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "draft", "FAIL", "RESEARCH_REQUIRED",
+                         "new sources", "READY")
+        self.assertEqual(self.roles[-1], "build")
+        for role in ("research", "plan"):
+            with self.subTest(role=role):
+                folder = self.run_dir / "attempts/2"
+                saved = {p: p.read_bytes() for p in folder.glob(f"{role}.*")}
+                for path in saved:
+                    path.unlink()
+                    (self.run_dir / path.name).unlink()
+                self.roles.clear()
+                try:
+                    with self.assertRaisesRegex(ValueError, f"Incomplete {role} evidence"):
+                        self.execute()
+                    self.assertEqual(self.roles, [])
+                finally:
+                    for path, content in saved.items():
+                        path.write_bytes(content)
+
+    def test_missing_plan_handoff_does_not_restore_stale_plan(self):
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
+            self.execute("sources", "BLOCKED\nold", "BLOCKED\nnew", interactive=True)
+        (self.run_dir / "attempts/2/plan.json").unlink()
+        with self.assertRaisesRegex(ValueError, "Incomplete plan evidence"):
+            self.execute()
+        self.assertEqual((self.run_dir / "plan.md").readlink(), Path("attempts/2/plan.md"))
+
+    def test_resume_repairs_partial_report_links_without_replanning(self):
+        cli.initialize(self.args, self.run_dir)
+        replace = Path.replace
+
+        def interrupt(source, target):
+            if target == self.run_dir / "plan.log":
+                raise KeyboardInterrupt
+            return replace(source, target)
+
+        with patch.object(Path, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "BLOCKED")
+        self.assertTrue((self.run_dir / "plan.md").is_symlink())
+        self.assertEqual(self.execute(), 1)
+        self.assert_report_owner("plan", 1)
+
+    def test_historical_summary_keeps_original_plan(self):
+        cli.initialize(self.args, self.run_dir)
+        original = self.fake_agent
+
+        def agent(workspace, directory, stage, *args, **kwargs):
+            if stage == "summary":
+                link = f"[Plan]({self.run_dir / 'plan.md'})"
+                return json.dumps(dict.fromkeys(prompts.SUMMARY_FIELDS, link))
+            return original(workspace, directory, stage, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", agent), patch.object(
+                workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
+            self.execute("sources", "BLOCKED\nold", "BLOCKED\nnew", interactive=True)
+        self.assert_report_owner("plan", 2)
+        report = self.run_dir / "attempts/1/summary.md"
+        link = report.read_text().split("[Plan](")[1].split(")")[0]
+        self.assertTrue((report.parent / link).samefile(report.parent / "plan.md"))
+
+    def test_interrupted_replan_keeps_old_links_until_checkpoint(self):
+        cli.initialize(self.args, self.run_dir)
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            if attempt == 2 and stage == "blocked":
+                raise KeyboardInterrupt
+            checkpoint(path, stage, attempt, *args, **kwargs)
+
+        with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "BLOCKED\nold", "BLOCKED\ninterrupted", interactive=True)
+        self.assert_report_owner("plan", 1)
+        self.assertEqual(self.execute("BLOCKED\nnew"), 1)
+        self.assert_report_owner("plan", 2)
+        self.assertIn("old", (self.run_dir / "attempts/1/plan.md").read_text())
+        self.assertIn("new", (self.run_dir / "plan.md").read_text())
 
     def test_plan_follow_up(self):
         cli.initialize(self.args, self.run_dir)
@@ -562,6 +673,442 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertIn("Option A", solution)
         self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review"])
 
+    def assert_damaged_history_stops_follow_up(self, feedback, *, remove=False):
+        first = self.run_dir / "attempts/1"
+        route = first / "routing.json"
+        if remove:
+            route.unlink()
+        else:
+            data = json.loads(route.read_text())
+            del data["route_request"]
+            route.write_text(json.dumps(data))
+        files = [self.run_dir / "goal.md", self.run_dir.parent / "summary.md",
+                 self.run_dir.parent / "solution.md", self.run_dir / "state.sqlite"]
+        before = {p: p.read_bytes() for p in files if p.exists()}
+        with patch.object(workflow, "prompt_multiline", return_value=feedback), \
+                patch.object(workflow, "agent", side_effect=AssertionError("unexpected dispatch")) as agent, self.assertRaisesRegex(ValueError, "routing.json"):
+            workflow.execute(self.run_dir, interactive=True)
+        agent.assert_not_called()
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+        self.assertEqual(before, {p: p.read_bytes() for p in files if p.exists()})
+
+    def test_consistent_budget_block_allows_explicit_execution_retry(self):
+        self.live_run(limit=0)
+        self.assertEqual(self.execute("research", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED"), 1)
+        self.roles.clear()
+        with patch.object(workflow, "prompt_multiline", side_effect=["retry execution", ""]):
+            self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS", interactive=True), 0)
+        self.assertEqual(self.roles, ["execute", "validate", "review"])
+        route = routing.record(self.run_dir / "attempts/2", "routing")
+        self.assertEqual(route["manual_followups"], 1)
+        self.assertEqual(route["automatic_revisions"], 0)
+
+    def check_bare_live_retry(self, uncertain=False, interrupt=False):
+        self.live_run(limit=0)
+        operation = (["UNKNOWN", 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"empty queue"}']
+                     if uncertain else ["RETRYABLE"])
+        self.assertEqual(self.execute("sources", "READY", "built", *operation, "EXECUTION_REQUIRED"), 1)
+        self.roles.clear()
+        with patch.object(workflow, "prompt_multiline", side_effect=["Please RETRY!", ""]):
+            if interrupt:
+                with self.assertRaises(StopIteration):
+                    self.execute("READY", interactive=True)
+                self.roles.clear()
+                result = self.execute("built")
+            else:
+                result = self.execute("READY", "built", interactive=True)
+        self.assertEqual(result, 1)
+        self.assertNotIn("execute", self.roles)
+        self.assertFalse((self.run_dir / "attempts/2/execute.json").exists())
+        self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 2))
+        self.assertEqual(self.execute(), 1)
+
+    def test_hold_follow_up_can_authorize_fresh_work(self):
+        self.check_bare_live_retry()
+        with patch.object(workflow, "prompt_multiline", side_effect=["Fix and deploy the change", ""]):
+            self.assertEqual(self.execute("built", "SUCCEEDED", "PASS", "PASS", interactive=True), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_bare_live_retry_after_retryable(self):
+        self.check_bare_live_retry()
+
+    def test_bare_live_retry_after_no_effect(self):
+        self.check_bare_live_retry(uncertain=True)
+
+    def test_bare_live_retry_survives_resume(self):
+        self.check_bare_live_retry(interrupt=True)
+
+    def test_restricted_descendant_inherits_no_execution(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        def checks(workspace, source, evidence, *args, attempt, **kwargs):
+            code = int(attempt == 2)
+            (evidence / "checks.json").write_text(json.dumps([{"exit_code": code}]))
+            return code == 0
+
+        with patch.object(workflow, "prompt_multiline", side_effect=["retry", ""]), \
+                patch.object(workflow, "verify", checks):
+            result = self.execute("READY", "built", "CHANGES_REQUESTED", "fixed", interactive=True)
+        self.assertEqual(result, 1)
+        self.assertNotIn("execute", self.roles)
+        self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 3))
+
+    def test_historical_identity_must_be_trustworthy(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "PASS", "PASS"), 0)
+        first = self.run_dir / "attempts/1"
+        with patch.object(workflow, "prompt_multiline", return_value="Fix the implementation"), self.assertRaises(StopIteration):
+            self.execute(interactive=True)
+        self.roles.clear()
+        for name, replacement in (
+            ("verify.json", None), ("verify.json", "{}"), ("verify.json", "{"),
+            ("verify.json", json.dumps(dict(outcome="PASS", checkout_sha256="a" * 64))),
+            ("verify.json", json.dumps(dict(outcome="FAIL", checkout_sha256="a" * 64))),
+            ("verified-tree", None), ("verified-tree", ""), ("verified-tree", "bad"),
+            ("verified-tree", "b" * 40),
+        ):
+            with self.subTest(name=name, replacement=replacement):
+                path = first / name
+                original = path.read_bytes()
+                try:
+                    if replacement is None:
+                        path.unlink()
+                    else:
+                        path.write_text(replacement)
+                    with self.assertRaisesRegex(ValueError, "verification"):
+                        self.execute("built")
+                    self.assertNotIn("execute", self.roles)
+                finally:
+                    path.write_bytes(original)
+        self.assertEqual(self.execute("PASS", "PASS"), 0)
+        self.assertNotIn("execute", self.roles)
+
+    def test_identity_extra_fields_do_not_replay(self):
+        self.live_run()
+        self.execute("sources", "READY", "built", "SUCCEEDED", "PASS", "PASS")
+        path = self.run_dir / "attempts/1/verify.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), note="audit")))
+        self.roles.clear()
+        with patch.object(workflow, "prompt_multiline", side_effect=["Fix the implementation", ""]):
+            self.assertEqual(self.execute("built", "PASS", "PASS", interactive=True), 0)
+        self.assertEqual(self.roles, ["build", "validate", "review"])
+
+    def test_contradictory_proposal_never_dispatches_executor(self):
+        self.live_run(limit=0)
+        self.assertEqual(self.execute("research", "READY", "built", "RETRYABLE", "PLAN_REQUIRED"), 1)
+        route = self.run_dir / "attempts/1/routing.json"
+        data = json.loads(route.read_text())
+        data["proposed"] = "EXECUTION_REQUIRED"
+        route.write_text(json.dumps(data))
+        with patch.object(workflow, "prompt_multiline", return_value="retry execution"), \
+                patch.object(workflow, "agent", side_effect=AssertionError("unexpected dispatch")), \
+                self.assertRaisesRegex(ValueError, "routing.json"):
+            workflow.execute(self.run_dir, interactive=True)
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+
+    def test_inconsistent_reviewer_request_stops_resume(self):
+        self.live_run(limit=0)
+        self.execute("research", "READY", "built", "RETRYABLE", "PLAN_REQUIRED")
+        route = self.run_dir / "attempts/1/routing.json"
+        data = json.loads(route.read_text())
+        for field in ("requested", "route_request", "proposed"):
+            data[field] = "EXECUTION_REQUIRED"
+        route.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute()
+
+    def test_lost_manual_marker_does_not_consume_budget(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), self.assertRaises(StopIteration):
+            self.execute("sources", "BLOCKED", interactive=True)
+        marker = self.run_dir / "attempts/2/follow-up.json"
+        saved = marker.read_bytes()
+        marker.unlink()
+        self.roles.clear()
+        with self.assertRaisesRegex(ValueError, "follow-up.json"):
+            self.execute()
+        self.assertEqual(self.roles, [])
+        marker.write_bytes(saved)
+        self.assertEqual(self.execute("READY", "draft", "FAIL", "CHANGES_REQUESTED",
+                                      "fixed", "PASS", "PASS\nAdvice"), 0)
+        decision = routing.record(marker.parent, "routing")
+        self.assertEqual(decision["automatic_revisions"], 0)
+
+    def test_fake_manual_marker_cannot_restore_automatic_budget(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "draft", "FAIL", "CHANGES_REQUESTED")
+        marker = self.run_dir / "attempts/2/follow-up.json"
+        marker.write_text('{"outcome":"USER_INPUT","source_attempt":1,"next_stage":"build"}')
+        with self.assertRaisesRegex(ValueError, "follow-up.json"):
+            self.execute()
+
+    def test_invalid_history_blocks_live_execution_follow_up(self):
+        self.live_run(limit=0)
+        self.assertEqual(self.execute("research", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED"), 1)
+        self.assert_damaged_history_stops_follow_up("retry execution")
+
+    def test_missing_budget_route_cannot_redirect_retry_to_plan(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 0
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        self.assert_damaged_history_stops_follow_up("retry", remove=True)
+
+    def test_incomplete_history_preserves_published_solution(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "PASS", "PASS\nAdvice"), 0)
+        self.assert_damaged_history_stops_follow_up("Revise plan")
+
+    def test_history_rechecked_after_follow_up_prompt(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.execute("research", "READY", "draft", "PASS", "PASS\nAdvice")
+
+        def damage(*args, **kwargs):
+            (self.run_dir / "attempts/1/routing.json").unlink()
+            return "Revise plan"
+
+        with patch.object(workflow, "prompt_multiline", damage), self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute(interactive=True)
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+
+    def test_resume_checks_history_before_publishing_pending_goal(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.execute("research", "READY", "draft", "PASS", "PASS\nAdvice")
+        original = attempts.publish_goal
+
+        def interrupt(run, folder):
+            if folder.name == "2":
+                raise KeyboardInterrupt
+            original(run, folder)
+
+        with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
+                patch.object(attempts, "publish_goal", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute(interactive=True)
+        route = self.run_dir / "attempts/1/routing.json"
+        saved = route.read_bytes()
+        route.unlink()
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute()
+        self.assertTrue((self.run_dir / "attempts/2/goal.md.pending").exists())
+        self.assertTrue((self.run_dir.parent / "solution.md").is_file())
+        route.write_bytes(saved)
+        self.assertEqual(self.execute("BLOCKED"), 1)
+
+    def test_offline_review_requires_committed_verification(self):
+        self.args.check_mode = "read-only"
+        self.live_run()
+        commit = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            commit(path, stage, attempt, *args, **kwargs)
+            if stage == "review":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built")
+        layout = workflow.RunLayout(self.run_dir)
+        evidence = layout.attempt(1)
+        names = ("verified-tree", "verify.json", "patch.diff", "checks.json")
+        original = {name: (evidence / name).read_bytes() for name in names}
+        roles = self.roles.copy()
+        changed = self.source / "unchecked"
+        changed.write_text("replacement implementation")
+        tree = workflow.snapshot(self.source, layout.index)
+        (evidence / "verified-tree").write_text(tree)
+        workflow.save(evidence, "verify", "PASS", checkout_sha256=workflow.checkout_digest(self.source))
+        meta = workflow.load_run(self.run_dir)
+        (evidence / "patch.diff").write_bytes(
+            workflow.git(self.source, "diff", "--binary", "--no-ext-diff", meta["revision"], tree))
+        with self.assertRaisesRegex(ValueError, "verification evidence"):
+            self.execute("PASS")
+        changed.unlink()
+        for name, data in original.items():
+            (evidence / name).write_bytes(data)
+        checks = json.loads(original["checks.json"])
+        checks[0]["exit_code"] = 1
+        (evidence / "checks.json").write_text(json.dumps(checks))
+        with self.assertRaisesRegex(ValueError, "verification evidence"):
+            self.execute("PASS")
+        self.assertEqual(self.roles, roles)
+        self.assertFalse(layout.patch.exists())
+        (evidence / "checks.json").write_bytes(original["checks.json"])
+        self.assertEqual(self.execute("PASS"), 0)
+
+    def test_build_resume_rejects_replaced_planned_criteria(self):
+        self.args.solution_only = True
+        self.live_run()
+        commit = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            commit(path, stage, attempt, *args, **kwargs)
+            if stage == "build":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", 'READY\n["resource"]')
+        plan = self.run_dir / "attempts/1/plan.json"
+        original = plan.read_bytes()
+        plan.write_text(json.dumps(dict(json.loads(original), criteria=["replacement"])))
+        roles = self.roles.copy()
+        with self.assertRaisesRegex(ValueError, "Planner evidence"):
+            self.execute()
+        self.assertEqual(self.roles, roles)
+        plan.write_bytes(original)
+        self.assertEqual(self.execute("built", "PASS", "PASS\nRecommendation"), 0)
+
+    def test_solution_review_rejects_replaced_validator_verdict(self):
+        self.args.solution_only = True
+        self.live_run()
+        commit = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            commit(path, stage, attempt, *args, **kwargs)
+            if stage == "collect":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "FAIL")
+        layout = workflow.RunLayout(self.run_dir)
+        verdict = layout.attempt(1) / "validate.json"
+        original = verdict.read_bytes()
+        changed = json.loads(original)
+        changed["outcome"] = "PASS"
+        changed["criteria"]["resource"]["status"] = "PASS"
+        roles = self.roles.copy()
+        for replacement in (None, json.dumps(changed).encode()):
+            if replacement is None:
+                verdict.unlink()
+            else:
+                verdict.write_bytes(replacement)
+            with self.assertRaisesRegex(ValueError, "Validator evidence"):
+                self.execute("PASS\nRecommendation")
+            self.assertEqual(self.roles, roles)
+            self.assertFalse(layout.solution.exists())
+        verdict.write_bytes(original)
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertFalse(layout.solution.exists())
+
+    def test_status_rejects_rewritten_terminal_outcome(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "PASS", "PASS"), 0)
+        state_dir = self.root / "state"
+        layout = workflow.RunLayout.for_run(state_dir, "123456789abc")
+        layout.root.parent.mkdir(parents=True)
+        self.run_dir.parent.rename(layout.root)
+        cmd = [sys.executable, "-m", "buildctl.cli", "--state-dir", str(state_dir), "status", layout.run_id]
+        route = layout.attempt(1) / "routing.json"
+        original = route.read_bytes()
+        route.write_text(json.dumps(dict(json.loads(original), outcome="VALIDATION_INCOMPLETE")))
+        bad = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("routing.json", bad.stderr)
+        self.assertNotIn("validation incomplete", bad.stdout)
+        route.write_bytes(original)
+        good = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        self.assertIn("complete", good.stdout)
+
+    def test_automatic_successor_rejects_rewritten_route(self):
+        self.live_run()
+        commit = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            commit(path, stage, attempt, *args, **kwargs)
+            if stage == "build" and attempt == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "SUCCEEDED", "FAIL", "CHANGES_REQUESTED")
+        route = self.run_dir / "attempts/1/routing.json"
+        original = route.read_bytes()
+        route.write_text(json.dumps(dict(json.loads(original), proposed="RESEARCH_REQUIRED",
+                                         outcome="RESEARCH_REQUIRED", next_stage="research")))
+        self.roles.clear()
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute()
+        self.assertEqual(self.roles, [])
+        route.write_bytes(original)
+        self.assertEqual(self.execute("built", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles, ["build", "validate", "review"])
+
+    def check_accepted_artifact_recovery(self, solution_only):
+        self.args.solution_only = solution_only
+        self.live_run()
+        layout = workflow.RunLayout(self.run_dir)
+        commit = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            commit(path, stage, attempt, *args, **kwargs)
+            if stage == "complete":
+                raise KeyboardInterrupt
+
+        evidence = layout.attempt(1)
+        source = layout.recommendation(evidence) if solution_only else evidence / "patch.diff"
+        target = layout.solution if solution_only else layout.patch
+        answers = ("PASS", "PASS\nRecommendation") if solution_only else ("SUCCEEDED", "PASS", "PASS")
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", *answers)
+        original = source.read_bytes()
+        for replacement in (None, b"replacement artifact"):
+            with self.subTest(replacement=replacement):
+                if replacement is None:
+                    source.unlink()
+                else:
+                    source.write_bytes(replacement)
+                with self.assertRaisesRegex(ValueError, "accepted"):
+                    self.execute()
+                self.assertFalse(target.exists())
+        source.write_bytes(original)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_patch_publication_requires_accepted_bytes(self):
+        self.check_accepted_artifact_recovery(False)
+
+    def test_recommendation_publication_requires_accepted_bytes(self):
+        self.check_accepted_artifact_recovery(True)
+
+    def test_terminal_resume_rejects_conflicting_saved_destination(self):
+        self.live_run()
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "PASS", "PASS"), 0)
+        route = self.run_dir / "attempts/1/routing.json"
+        data = json.loads(route.read_text())
+        route.write_text(json.dumps(dict(data, next_stage="execute")))
+        self.roles.clear()
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute()
+        self.assertEqual(self.roles, [])
+        route.write_text(json.dumps(data))
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles, [])
+
+    def test_missing_route_prevents_republication_even_with_review(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "PASS", "PASS\nAdvice"), 0)
+        evidence = self.run_dir / "attempts/1"
+        self.assertTrue((evidence / "review.json").is_file())
+        (evidence / "routing.json").unlink()
+        published = self.run_dir.parent / "solution.md"
+        published.unlink()
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute()
+        self.assertFalse(published.exists())
+
+    def test_metadata_stores_only_resolved_role_models(self):
+        self.args.gateway_models = {"planner": "private"}
+        self.args.agent_model = ["builder=override"]
+        cli.initialize(self.args, self.run_dir)
+        meta = workflow.load_run(self.run_dir)
+        self.assertNotIn("model", meta)
+        self.assertEqual(workflow.agent_model(meta, "plan"), "private")
+        self.assertEqual(workflow.agent_model(meta, "build"), "override")
+
     def test_incomplete_status_uses_saved_decision_on_resume(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
@@ -807,10 +1354,10 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         checkpoint = workflow.checkpoint
 
-        def interrupt(path, stage, *args):
+        def interrupt(path, stage, *args, **kwargs):
             if stage == "complete":
                 raise KeyboardInterrupt
-            checkpoint(path, stage, *args)
+            checkpoint(path, stage, *args, **kwargs)
 
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nOld result")
@@ -823,10 +1370,10 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         checkpoint = workflow.checkpoint
 
-        def interrupt(path, stage, attempt, *args):
+        def interrupt(path, stage, attempt, *args, **kwargs):
             if attempt == 2:
                 raise KeyboardInterrupt
-            checkpoint(path, stage, attempt, *args)
+            checkpoint(path, stage, attempt, *args, **kwargs)
 
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED")
@@ -841,10 +1388,10 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.live_run()
         checkpoint = workflow.checkpoint
 
-        def interrupt(path, stage, *args):
+        def interrupt(path, stage, *args, **kwargs):
             if stage == "collect":
                 raise KeyboardInterrupt
-            checkpoint(path, stage, *args)
+            checkpoint(path, stage, *args, **kwargs)
 
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "built", "RETRYABLE")
@@ -892,6 +1439,102 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("validate"), 2)
         self.assertEqual(routing.record(self.run_dir / "attempts/2", "reuse")["source_attempt"], 1)
 
+    def test_changed_after_execute_checkpoint(self):
+        self.live_run()
+        original = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            original(path, stage, attempt, *args, **kwargs)
+            if stage == "build" and attempt == 2:
+                (self.source / "code").write_text("new implementation")
+            if stage == "execute" and attempt == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "SUCCEEDED", "FAIL", "CHANGES_REQUESTED", "updated")
+        for number in (1, 2):
+            tree = self.run_dir / f"attempts/{number}/verified-tree"
+            original_tree = tree.read_bytes()
+            tree.write_text("")
+            with self.assertRaisesRegex(ValueError, "verification"):
+                self.execute()
+            tree.write_bytes(original_tree)
+            self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 2)
+
+    def test_replaced_verification_cannot_authorize_resume(self):
+        self.live_run()
+        original = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            original(path, stage, attempt, *args, **kwargs)
+            if stage == "execute":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built")
+        layout = workflow.RunLayout(self.run_dir)
+        evidence = layout.attempt(1)
+        tree = evidence / "verified-tree"
+        report = evidence / "verify.json"
+        saved = tree.read_bytes(), report.read_bytes()
+        changed = self.source / "unchecked"
+        changed.write_text("new content after verification")
+        tree.write_text(workflow.snapshot(self.source, layout.index))
+        workflow.save(evidence, "verify", "PASS", checkout_sha256=workflow.checkout_digest(self.source))
+        with self.assertRaisesRegex(ValueError, "verification conflicts with the Execute checkpoint"):
+            self.execute("SUCCEEDED", "PASS", "PASS")
+        self.assertNotIn("execute", self.roles)
+        self.assertIsNone(workflow.storage.latest_execution(layout.state, 1))
+        changed.unlink()
+        tree.write_bytes(saved[0])
+        report.write_bytes(saved[1])
+        self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def check_post_execution_identity(self, stop, answers, resume_stage, remaining):
+        self.live_run()
+        original = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            original(path, stage, attempt, *args, **kwargs)
+            if stage == stop and (stop != "validate" or workflow.storage.latest_execution(path, attempt)):
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", *answers)
+        layout = workflow.RunLayout(self.run_dir)
+        evidence = layout.attempt(1)
+        tree = evidence / "verified-tree"
+        verify = evidence / "verify.json"
+        original_tree, original_verify = tree.read_bytes(), verify.read_bytes()
+        changed = self.source / "unchecked"
+        changed.write_text("different checkout after execution started")
+        tree.write_text(workflow.snapshot(self.source, layout.index))
+        workflow.save(evidence, "verify", "PASS", checkout_sha256=workflow.checkout_digest(self.source))
+        roles = self.roles.copy()
+        with self.assertRaisesRegex(ValueError, "committed execution identity"):
+            self.execute()
+        self.assertEqual(self.roles, roles)
+        self.assertEqual(workflow.read_state(layout.state)[0], resume_stage)
+        self.assertFalse(layout.patch.exists())
+        changed.unlink()
+        tree.write_bytes(original_tree)
+        verify.write_bytes(original_verify)
+        self.assertEqual(self.execute(*remaining), 0)
+        self.assertTrue(layout.patch.is_file())
+
+    def test_validate_resume_requires_executed_identity(self):
+        readback = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"observed"}'
+        self.check_post_execution_identity("validate", (), "validate", (readback, "PASS"))
+
+    def test_review_resume_requires_executed_identity(self):
+        self.check_post_execution_identity("collect", ("SUCCEEDED", "PASS"), "review", ("PASS",))
+
+    def test_publication_resume_requires_executed_identity(self):
+        self.check_post_execution_identity("complete", ("SUCCEEDED", "PASS", "PASS"), "complete", ())
+
     def test_changed_build_gets_fresh_execution(self):
         self.live_run()
         original = self.fake_agent
@@ -921,10 +1564,10 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.live_run()
         checkpoint = workflow.checkpoint
 
-        def interrupt(path, stage, *args):
+        def interrupt(path, stage, *args, **kwargs):
             if stage == "collect":
                 raise KeyboardInterrupt
-            checkpoint(path, stage, *args)
+            checkpoint(path, stage, *args, **kwargs)
 
         first = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"empty queue"}'
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
@@ -949,6 +1592,184 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.execute(partial, "BLOCKED"), 1)
         self.assertEqual(self.roles.count("execute"), 1)
         self.assertEqual(routing.execution(self.run_dir / "attempts/1"), "PARTIAL")
+
+    def check_saved_readback(self, manual):
+        self.live_run(limit=0 if manual else 1)
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            checkpoint(path, stage, attempt, *args, **kwargs)
+            if stage == "execute" and attempt == 2:
+                raise KeyboardInterrupt
+
+        readback = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"empty queue"}'
+        with patch.object(workflow, "checkpoint", interrupt), \
+                patch.object(workflow, "prompt_multiline", side_effect=["retry execution"]), \
+                self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "UNKNOWN", readback, "EXECUTION_REQUIRED",
+                         interactive=manual)
+        first = self.run_dir / "attempts/1"
+        saved = first / "reconciliation.json"
+        decision = json.loads(saved.read_text())
+        report = first / "validate.md"
+        handoff = first / "validate.json"
+        self.roles.clear()
+        cases = [(saved, json.dumps(dict(decision, evidence=value))) for value in
+                 ("", "  ", "Unknown", "n/a", "none", None, 0, "different observation")]
+        cases.extend([
+            (saved, json.dumps({k: v for k, v in decision.items() if k != "evidence"})),
+            (saved, json.dumps(dict(decision, pending=0))),
+            (saved, "{"), (saved, "[]"), (saved, None),
+            (report, None), (report, report.read_text().replace("empty queue", "unknown")),
+            (handoff, None), (handoff, json.dumps(dict(json.loads(handoff.read_text()), outcome="PASS"))),
+        ])
+        for path, value in cases:
+            with self.subTest(file=path.name, value=value):
+                original = path.read_bytes()
+                try:
+                    if value is None:
+                        path.unlink()
+                    else:
+                        path.write_text(value)
+                    with self.assertRaisesRegex(ValueError, "independent readback"):
+                        self.execute()
+                    self.assertEqual(self.roles, [])
+                    self.assertFalse((self.run_dir / "attempts/2/execute.json").exists())
+                    self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite")[:2], ("execute", 2))
+                finally:
+                    path.write_bytes(original)
+        self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles, ["execute", "validate", "review"])
+
+    def test_manual_saved_readback(self):
+        self.check_saved_readback(True)
+
+    def test_automatic_saved_readback(self):
+        self.check_saved_readback(False)
+
+    def check_execution_loss(self, initial, damaged):
+        self.live_run()
+        proof = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"confirmed"}'
+        self.assertEqual(self.execute("sources", "READY", "built", initial,
+                                      proof if initial == "UNKNOWN" else "PASS", "PASS"), 0)
+        first = self.run_dir / "attempts/1/execute.json"
+        if damaged is None:
+            first.unlink()
+        else:
+            first.write_text(damaged)
+        self.roles.clear()
+        with patch.object(workflow, "prompt_multiline", side_effect=["Fix the implementation", ""]):
+            self.assertEqual(self.execute(proof, "PASS", interactive=True), 0)
+        self.assertEqual(self.roles, ["validate", "review"])
+        self.assertEqual(first.read_text() if first.exists() else None, damaged)
+        self.assertEqual(routing.execution(self.run_dir / "attempts/2"), "COMPLETED")
+
+    def test_lost_execution_after_success(self):
+        self.check_execution_loss("SUCCEEDED", None)
+
+    def test_lost_execution_after_reconciliation(self):
+        self.check_execution_loss("UNKNOWN", None)
+
+    def test_empty_execution_after_reconciliation(self):
+        self.check_execution_loss("UNKNOWN", "{}")
+
+    def test_empty_execution_after_success(self):
+        self.check_execution_loss("SUCCEEDED", "{}")
+
+    def test_inconsistent_execution_after_success(self):
+        self.check_execution_loss("SUCCEEDED", '{"stage":"execute","outcome":"RETRYABLE"}')
+
+    def test_undispatched_planner_block_does_not_require_readback(self):
+        self.live_run()
+        with patch.object(workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
+            self.assertEqual(self.execute("sources", "BLOCKED", "READY", "built", "SUCCEEDED",
+                                          "PASS", "PASS", interactive=True), 0)
+        self.assertEqual(self.roles, ["research", "plan", "plan", "build", "execute", "validate", "review"])
+
+    def test_interrupted_missing_marker_still_requires_readback(self):
+        self.live_run()
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "built")
+        first = self.run_dir / "attempts/1"
+        (first / "execute.json").unlink()
+        proof = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"confirmed"}'
+        self.assertEqual(self.execute(proof, "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(routing.execution(first), "COMPLETED")
+
+    def test_lost_execution_before_review_gets_fresh_readback(self):
+        self.live_run()
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "built", "SUCCEEDED", "PASS")
+        self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
+        first = self.run_dir / "attempts/1"
+        (first / "execute.json").write_text("{}")
+        proof = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"confirmed"}'
+        self.roles.clear()
+        self.assertEqual(self.execute(proof, "PASS"), 0)
+        self.assertEqual(self.roles, ["validate", "review"])
+        self.assertEqual(routing.execution(first), "COMPLETED")
+        self.assertTrue(any(p.read_text() == "{}" for p in (first / "history").glob("*/execute.json")))
+
+    def test_lost_execution_after_reverification_prevents_dispatch(self):
+        self.live_run()
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            checkpoint(path, stage, attempt, *args, **kwargs)
+            if stage == "execute" and attempt == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "FAILED", "CHANGES_REQUESTED", "rebuilt")
+        (self.run_dir / "attempts/1/execute.json").unlink()
+        with self.assertRaisesRegex(ValueError, "readback"):
+            self.execute()
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_loss_before_reverification_stops_execution(self):
+        self.live_run()
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "built", "SUCCEEDED", "FAIL", "CHANGES_REQUESTED")
+        (self.run_dir / "attempts/1/execute.json").unlink()
+        with self.assertRaisesRegex(ValueError, "readback"):
+            self.execute("rebuilt")
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_damaged_completion_does_not_authorize_another_write(self):
+        self.live_run()
+        report = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"observed"}'
+        self.assertEqual(self.execute("sources", "READY", "built", "UNKNOWN", report, "PASS"), 0)
+        first = self.run_dir / "attempts/1"
+        (first / "validate.md").unlink()
+        self.assertEqual(routing.execution(first), "UNKNOWN")
+        with self.assertRaisesRegex(ValueError, "readback"):
+            routing.execution_decision(workflow.load_run(self.run_dir), self.run_dir / "attempts/2",
+                                       workflow.read_checkpoint(self.run_dir / "state.sqlite"), {})
+
+    def test_rewritten_readback_cannot_authorize_historical_reexecution(self):
+        self.live_run()
+        committed_report = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"observed"}'
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "built", "UNKNOWN", committed_report, "CHANGES_REQUESTED")
+        first = self.run_dir / "attempts/1"
+        files = [first / name for name in ("validate.json", "validate.md", "reconciliation.json")]
+        saved = [path.read_bytes() for path in files]
+        validation = json.loads(saved[0])
+        validation["outcome"] = "FAIL"
+        validation["criteria"]["resource"]["status"] = "FAIL"
+        files[0].write_text(json.dumps(validation))
+        readback = {"status": "NO_EFFECT", "pending": False, "evidence": "rewritten"}
+        files[1].write_text("FAIL\n" + json.dumps(validation["criteria"]) + "\nReconciliation: " + json.dumps(readback))
+        workflow.save(first, "reconciliation", "NO_EFFECT", pending=False, evidence="rewritten")
+        self.assertEqual(routing.execution(first), "NO_EFFECT")
+        with self.assertRaisesRegex(ValueError, "independent readback"):
+            self.execute("rebuilt")
+        self.assertEqual(self.roles.count("execute"), 1)
+        for path, content in zip(files, saved):
+            path.write_bytes(content)
+        self.assertEqual(self.execute(committed_report, "PASS"), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
 
     def test_confirmed_no_effect_needs_reviewer_retry(self):
         self.live_run()
@@ -1001,6 +1822,54 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("validate"), 2)
         self.assertTrue((self.run_dir / "attempts/2/patch.diff").exists())
 
+    def check_checkpointed_execution(self, manual):
+        self.live_run(limit=0 if manual else 1)
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            checkpoint(path, stage, attempt, *args, **kwargs)
+            if stage == "execute" and attempt == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), \
+                patch.object(workflow, "prompt_multiline", side_effect=["retry execution"]), \
+                self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED", interactive=manual)
+        first = self.run_dir / "attempts/1"
+        second = self.run_dir / "attempts/2"
+        self.roles.clear()
+        for path, change in (
+            (first / "execute.json", {"outcome": "UNKNOWN"}),
+            (first / "execute.json", {"outcome": "SUCCEEDED"}),
+            (first / "routing.json", {"proposed": "RESEARCH_REQUIRED"} if manual else
+             {"proposed": "RESEARCH_REQUIRED", "outcome": "RESEARCH_REQUIRED", "next_stage": "research"}),
+            (first / "checks.json", None),
+            (second / "retry.json", {"source_attempt": 2}),
+            (second / "retry.json", None),
+        ):
+            with self.subTest(path=path.name, change=change):
+                original = path.read_bytes()
+                try:
+                    if change is None:
+                        path.unlink()
+                    else:
+                        path.write_text(json.dumps(dict(json.loads(original), **change)))
+                    with self.assertRaises(ValueError):
+                        self.execute()
+                    self.assertEqual(self.roles, [])
+                    self.assertFalse((second / "execute.json").exists())
+                    self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite")[:2], ("execute", 2))
+                finally:
+                    path.write_bytes(original)
+        self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS"), 0)
+        self.assertEqual(self.roles, ["execute", "validate", "review"])
+
+    def test_manual_checkpointed_execution(self):
+        self.check_checkpointed_execution(True)
+
+    def test_automatic_checkpointed_execution(self):
+        self.check_checkpointed_execution(False)
+
     def test_transient_execution_retry(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
         cli.initialize(self.args, self.run_dir)
@@ -1034,6 +1903,22 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(decision["outcome"], "BLOCKED")
         self.assertEqual(decision["next_stage"], "blocked")
         self.assertTrue(decision["budget_exhausted"])
+
+    def test_damaged_prior_route_allows_only_pending_readback(self):
+        self.live_run()
+        with self.assertRaises(StopIteration):
+            self.execute("sources", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED")
+        self.assertEqual(self.roles[-1], "execute")
+        prior = self.run_dir / "attempts/1/routing.json"
+        saved = prior.read_bytes()
+        prior.unlink()
+        self.roles.clear()
+        with self.assertRaisesRegex(ValueError, "routing.json"):
+            self.execute("UNVERIFIED")
+        self.assertEqual(self.roles, ["validate"])
+        prior.write_bytes(saved)
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(self.roles, ["validate", "review"])
 
     def test_interrupted_execution_resumes_with_readback(self):
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
@@ -1161,12 +2046,29 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.execute(), 0)
         self.assertEqual(final.read_text(), "user edit")
 
+    def test_old_layout_rejected_before_reading_state(self):
+        run = self.root / "runs/0123456789ab/staging"
+        run.mkdir(parents=True)
+        (run / "state.sqlite").touch()
+        (run / "run.json").write_text('{"workflow_version":3}')
+        (run / "plan.md").write_text("previous plan")
+        for command in ("status", "diff", "resume"):
+            argv = ["buildctl", "--state-dir", str(self.root), command, run.parent.name]
+            with self.subTest(command=command), patch.object(sys, "argv", argv), \
+                    patch.object(cli, "read_state") as read, patch.object(cli, "execute") as execute, \
+                    patch.object(cli, "recovery") as error:
+                self.assertEqual(cli.main(), 1)
+                self.assertIn("Unsupported run format", error.call_args.args[0])
+                read.assert_not_called()
+                execute.assert_not_called()
+                self.assertEqual((run / "plan.md").read_text(), "previous plan")
+
     def test_unsupported_workflows_cannot_dispatch_agents(self):
         cli.initialize(self.args, self.run_dir)
         path = self.run_dir / "run.json"
         meta = json.loads(path.read_text())
         del meta["workflow_version"]
-        for saved in (meta, dict(meta, workflow_version=2)):
+        for saved in (meta, dict(meta, workflow_version=2), dict(meta, workflow_version=3), dict(meta, workflow_version=4), dict(meta, workflow_version=5), dict(meta, workflow_version=6), dict(meta, workflow_version=7), dict(meta, workflow_version=8), dict(meta, workflow_version=9), dict(meta, workflow_version=10)):
             path.write_text(json.dumps(saved))
             with patch.object(workflow, "agent") as agent, self.assertRaisesRegex(ValueError, "Unsupported run"):
                 workflow.execute(self.run_dir)
@@ -1223,14 +2125,32 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(attempts.solution_build_dir(second), second)
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/2/retry.json")))
 
+    def test_follow_up_origin_rolls_back_with_checkpoint(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.execute("sources", "BLOCKED")
+        state = self.run_dir / "state.sqlite"
+        with closing(sqlite3.connect(state)) as db:
+            db.execute("""CREATE TRIGGER stop_attempt BEFORE UPDATE OF attempt ON state
+                          BEGIN SELECT RAISE(ABORT, 'interrupted checkpoint'); END""")
+            with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
+                    self.assertRaisesRegex(sqlite3.Error, "interrupted checkpoint"):
+                self.execute(interactive=True)
+            self.assertEqual(db.execute("SELECT attempt FROM origins").fetchall(), [(1,)])
+            self.assertEqual(workflow.read_state(state)[:2], ("blocked", 1))
+            db.execute("DROP TRIGGER stop_attempt")
+        with patch.object(workflow, "prompt_multiline", side_effect=["New evidence", ""]):
+            self.assertEqual(self.execute("updated sources", "BLOCKED", interactive=True), 1)
+        self.assertEqual(workflow.read_origins(state, 2), {2: "research"})
+
     def test_follow_up_recovers_after_checkpoint(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
         self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
         checkpoint = workflow.checkpoint
 
-        def interrupt(*args):
-            checkpoint(*args)
+        def interrupt(*args, **kwargs):
+            checkpoint(*args, **kwargs)
             raise KeyboardInterrupt
 
         with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \

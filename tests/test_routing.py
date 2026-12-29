@@ -21,7 +21,8 @@ class Routing(unittest.TestCase):
         save(self.first, "execute", "SUCCEEDED")
         save(self.first, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED")
         save(self.first, "plan", "READY", criteria=["original"])
-        save(self.run, "plan", "READY", criteria=["new"])
+        (self.run / "plan.json").symlink_to("attempts/1/plan.json")
+        save(self.second, "plan", "READY", criteria=["new"])
         with patch.object(routing, "matches_verification", return_value=True) as matches:
             self.assertEqual(routing.after_plan(self.live, self.second, self.run, str), "build")
             matches.return_value = False
@@ -140,6 +141,21 @@ class StageTransitions(unittest.TestCase):
                     self.assertEqual(routing.next_stage(meta, "validate"), validate)
                 if collect:
                     self.assertEqual(routing.next_stage(meta, "collect"), collect)
+
+    def test_decision_stages_and_unreachable_edges_have_no_default(self):
+        for solution, standalone, mode, excluded in (
+            (True, True, "live", ("collect",)),
+            (False, False, "read-only", ("validate",)),
+            (True, False, "live", ()),
+            (False, False, "live", ()),
+        ):
+            meta = dict(solution_only=solution, standalone=standalone, check_mode=mode)
+            for stage in ("plan", "verify", "review", "blocked", "complete", *excluded):
+                with self.subTest(stage=stage, **meta), self.assertRaises(ValueError):
+                    routing.next_stage(meta, stage)
+            if solution or mode == "read-only":
+                with self.assertRaisesRegex(ValueError, "Live implementation"):
+                    routing.execution_decision(meta, None, None, {})
 
     def test_execution_recovery_matches_normal_dispatch(self):
         for outcome in ("SUCCEEDED", "UNKNOWN", "RETRYABLE", "FAILED"):

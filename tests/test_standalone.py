@@ -9,6 +9,48 @@ import tomllib
 
 
 class Standalone(unittest.TestCase):
+    def test_version(self):
+        from buildctl.workflow import WORKFLOW_VERSION
+
+        root = Path(__file__).resolve().parents[1]
+        release = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+        result = subprocess.run([sys.executable, "-m", "buildctl.cli", "--version"],
+                                cwd=root, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, f"buildctl {release} (workflow format {WORKFLOW_VERSION})\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_source_version_without_installation(self):
+        from unittest.mock import patch
+        from buildctl import cli
+
+        root = Path(__file__).resolve().parents[1]
+        release = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+        with patch.object(cli, "version", side_effect=AssertionError("unexpected metadata lookup")):
+            self.assertEqual(cli.cli_version(), release)
+
+    def test_source_release_wins_over_unrelated_install(self):
+        from unittest.mock import patch
+        from buildctl import cli
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "pyproject.toml").write_text('[project]\nname="buildctl"\nversion="0.2.0"\n')
+            with patch.object(cli, "__file__", str(root / "buildctl/cli.py")), \
+                    patch.object(cli, "version", return_value="0.1.0"):
+                self.assertEqual(cli.cli_version(), "0.2.0")
+
+    def test_packaged_release_ignores_unrelated_manifest(self):
+        from unittest.mock import patch
+        from buildctl import cli
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(cli, "__file__", str(root / "buildctl/cli.py")), \
+                    patch.object(cli, "version", return_value="0.1.0"):
+                self.assertEqual(cli.cli_version(), "0.1.0")
+                (root / "pyproject.toml").write_text('[project]\nname="other"\nversion="9.9.9"\n')
+                self.assertEqual(cli.cli_version(), "0.1.0")
+
     def test_without_git(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

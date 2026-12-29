@@ -21,7 +21,7 @@ Choose a workflow based on whether you want advice or code changes, then choose 
 
 Use the default Codex backend or connect to a [private LLM gateway](#private-llm-gateway) on macOS. For interactive mode selection, omit the check flag from `--solution-only` or a workspace command. The `--research-only` shortcut always selects standalone Live and skips that prompt.
 
-See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in each mode, what each agent produces, and how validation findings trigger retries.
+See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in each mode, what each agent produces, and how validation findings trigger retries. The [architecture review](docs/architecture.md) describes the state machine and safety rules.
 
 ## Install the local CLI
 
@@ -239,9 +239,24 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 | `buildctl status RUN_ID` | Show the saved stage, attempt number, run directory, and outcome details. For a blocked or completed run it also shows the full path to the relevant artifact. |
 | `buildctl resume RUN_ID` | Continue an interrupted run from its saved stage with its existing goal, checkout, model, check mode, and revision limit. |
 | `buildctl diff RUN_ID` | Write the current attempt's captured patch to standard output. The patch becomes available after verification captures it. Use `> proposed.patch` to save a copy. |
+| `buildctl --version` | Print the CLI release and workflow format. Source runs use the checkout’s buildctl manifest. Packaged runs use installed metadata. |
 | `buildctl --help` | List commands and global options. Use `buildctl COMMAND --help` for options on a specific command. |
 
-**Run format change.** Only workflow version 3 runs can resume. Earlier runs stay on disk for inspection. Before starting a replacement live run, check the target for completed or pending operations. The live target is fixed when the run starts.
+SQLite records how each attempt started in the same transaction as its checkpoint. Manual follow-ups reset loop comparisons and preserve the remaining automatic revision budget. If a `follow-up.json` marker is missing or conflicts with SQLite, buildctl stops before dispatch. Restore the original evidence before resuming.
+
+When a live operation has an uncertain outcome, buildctl accepts saved readback only when `reconciliation.json`, `validate.json` and `validate.md` agree. Missing or contradictory evidence leaves the result unknown and blocks execution retries. Restore the original evidence or obtain fresh independent readback before proceeding.
+
+SQLite records possible execution before Executor starts and distinguishes it from evidence copied for validation. A missing, empty or contradictory `execute.json` on a previously executed attempt requires fresh read-only validation. A follow-up on that attempt goes to Validator first. If an earlier attempt loses its evidence during a rebuild, buildctl stops before another write. Restore the original evidence or reconcile the target independently before proceeding.
+
+A bare `retry` at the follow-up prompt cannot authorize a live write. This restriction survives resume, replanning, rebuilding and automatic revisions. If the work would require Executor, the run stops at `blocked` before Review. Give a new instruction describing the work to perform. Use `retry execution` for a direct retry of an eligible budget-blocked execution request.
+
+Workflow format 11 saves the verified Git tree and physical checkout digest when entering Execute and again when reserving the write. Resume must match the checked identity before dispatch. A matching successful operation returns to Validator. Additional report fields do not change that decision. If the original verification is missing, invalid or conflicts with the checkpoint, restore the original `verify.json` and `verified-tree` before resuming. Inspect the target independently if the evidence cannot be recovered.
+
+Immediately before a direct execution retry, buildctl rechecks the source attempt, Reviewer decision, budget, execution outcome and verification evidence. If the prior operation is uncertain, the retry stops before Executor runs. Obtain independent readback before retrying.
+
+Before resuming or committing a follow-up, buildctl checks the routing decisions against the saved Reviewer verdicts. An explicit execution retry requires a matching execution request, route and proposal stopped by the revision budget. If a decision is missing or invalid, buildctl stops and identifies the affected `routing.json`. Restore the original file before resuming. Planner blockers and execution holds stop before Review. If a live operation may have completed, Validator performs read-only checks first.
+
+**Run format change.** Only workflow version 11 runs support `resume`, `status` and `diff`. Earlier runs stay on disk for inspection. Before starting a replacement live run, check the target for completed or pending operations. The live target is fixed when the run starts.
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
@@ -358,10 +373,12 @@ A committed follow-up archives prior deliverables under `staging/attempts/<numbe
 
 ### Working files under `staging/`
 
+The research and plan entries here are relative symbolic links to the latest checkpointed output for each role. For example, after a plan-only revision, `research.md` can point to `attempts/1/research.md` while `plan.md` points to `attempts/2/plan.md`. The logs and JSON handoffs follow the same rule. SQLite records each producing attempt. Resume repairs the links and stops if the recorded report or JSON handoff is missing.
+
 | File or folder | Purpose |
 | --- | --- |
-| `run.json` | Saved goal, source path, starting commit, model, project settings, check mode, workflow, and revision budget. |
-| `state.sqlite` | Current stage, attempt number, and status detail used by `status` and `resume`. |
+| `run.json` | Saved goal, source path, starting commit, resolved per-role models, project settings, check mode, workflow, and revision budget. |
+| `state.sqlite` | Current stage, attempt origins, report owners and status detail used by `status` and `resume`. |
 | `research.md` | Latest research findings, sources, and open questions. |
 | `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
 | `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
@@ -379,7 +396,7 @@ A committed follow-up archives prior deliverables under `staging/attempts/<numbe
 | File or folder | Purpose |
 | --- | --- |
 | `execute.md`, `execute.log` | Live operation and transcript. |
-| `<stage>.json` | Machine-readable outcomes. Shared research and plan outcomes live in the run folder until archived. Validation and review include per-criterion evidence. |
+| `<stage>.json` | Machine-readable outcomes. Research and plan outcomes stay in the attempt that produced them. Validation and review include per-criterion evidence. |
 | `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |
 | `reconciliation.json` | Validator’s independent readback for an uncertain operation. The original `execute.json` remains intact. |
 | `reuse.json` | Source attempt of an earlier successful execution reused after matching verification. |
@@ -400,7 +417,7 @@ A committed follow-up archives prior deliverables under `staging/attempts/<numbe
 | `checks/<name>.log` | Output from a manifest check. |
 | `verified-tree` | Git tree identifier used to detect changes to the patch after verification. |
 | `verify.json` | Check outcome and the physical checkout fingerprint in `checkout_sha256`. |
-| `research.md`, `plan.md` | Archived shared reports when a revision returns to Research or Plan. |
+| `research.{md,log,json}`, `plan.{md,log,json}` | Original report, transcript and structured handoff for each role that ran in this attempt. |
 | `scratch/` | Validator experiments and supporting artifacts, such as scripts, sanitized responses, or local reproduction results. Filenames inside this directory are chosen by the agent. |
 | `evidence/{before,after}/index.json` | Collector names, commands, UTC timestamps, outcomes, and output log paths. |
 | `evidence/{before,after}/<name>.log` | Output captured from a configured evidence collector. |
@@ -409,7 +426,7 @@ If a targeted retry makes no progress, the runner escalates to Researcher and Pl
 
 If Executor saved `FAILED` or `RETRYABLE` before an interruption, resume continues with Collect and Review. If the execution outcome is uncertain, Validator must independently establish completion or confirm that nothing changed and no operation is pending. Partial or uncertain results stay blocked for read-only follow-up. A plain Validator `PASS` cannot resolve an unknown operation.
 
-Planner follow-ups archive the prior reports and logs under the old attempt and start a new attempt. When a stage repeats in the same directory, previous agent reports, structured JSON handoffs and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
+Planner follow-ups start a new attempt and leave earlier reports and logs in their original attempts. When a stage repeats in the same directory, previous agent reports, structured JSON handoffs and logs, patches and their verification records, or collector snapshots move into a unique subdirectory of `history/` beside those artifacts.
 
 Keep secrets in credential stores or inherited environment variables. The runner rejects recognized credential arguments and sensitive manifest environment keys. It filters common credential patterns and known secret environment values from displayed agent commands, retained text logs, and agent reports. This is best-effort. Collectors must sanitize output at the source. Git patches, copied references, and agent-created scratch files are outside this filter.
 

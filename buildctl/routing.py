@@ -3,11 +3,14 @@
 import hashlib
 import json
 import re
+from typing import NamedTuple
+from pathlib import Path
 
 from .layout import RunLayout
-from .evidence import ReviewEvidence, execution, record
+from .storage import attempt_validation, attempt_verification, blocked_at, latest_execution, route_history
+from .evidence import ReviewEvidence, execution, matches_execution, record, validation_matches
 from .handoffs import report_lines, save, unresolved
-from .verification import matches_verification
+from .verification import CheckoutIdentity, matches_verification, verified_identity
 
 
 DIRECT_RETRIES = {"VALIDATION_REQUIRED": "validate", "EXECUTION_REQUIRED": "execute"}
@@ -48,12 +51,105 @@ def allowed_verdicts(meta, facts):
     return allowed
 
 
-def follow_up(meta, previous, feedback):
+def validate_origin(folder, manual_attempts):
+    number = int(folder.name)
+    path = folder / "follow-up.json"
+    if number not in manual_attempts:
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Unexpected follow-up marker in {path}")
+        return
+    try:
+        marker = record(folder, "follow-up")
+    except ValueError as error:
+        raise ValueError(f"Invalid follow-up marker in {path}") from error
+    if (not isinstance(marker, dict) or marker.get("outcome") != "USER_INPUT"
+            or marker.get("source_attempt") != number - 1 or marker.get("next_stage") != manual_attempts[number]):
+        raise ValueError(f"Missing or inconsistent follow-up marker in {path}")
+
+
+def consistent_request(route, review):
+    requested = route["requested"]
+    action = route["route_request"]
+    proposed = route["proposed"]
+    if not isinstance(review, dict) or review.get("outcome") != requested:
+        return False
+    if action != requested and (requested, action) != ("VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"):
+        return False
+    if proposed == action or (action in REVISIONS and proposed == "BLOCKED"):
+        return True
+    return proposed == "RESEARCH_REQUIRED" and (
+        action in DIRECT_RETRIES or (action == "CHANGES_REQUESTED" and route.get("failure") == "implementation"))
+
+
+def review_destination(outcome):
+    return REVISIONS.get(outcome, "blocked" if outcome == "BLOCKED" else "complete")
+
+
+def route_digest(route):
+    return hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+
+
+def validate_history(layout, attempt, stage, manual_attempts):
+    """Check committed decisions only. An active review may have provisional files."""
+    terminal = stage in {"complete", "blocked"}
+    last = attempt if terminal else attempt - 1
+    outcomes = (*REVISIONS, "PASS", "VALIDATION_INCOMPLETE", "BLOCKED")
+    committed = route_history(layout.state, attempt)
+    for number in range(attempt, 0, -1):
+        folder = layout.attempt(number)
+        validate_origin(folder, manual_attempts)
+        if number > last:
+            continue
+        path = folder / "routing.json"
+        try:
+            route = record(folder, "routing")
+            review = record(folder, "review")
+        except ValueError as error:
+            raise ValueError(f"Invalid routing decision in {path}") from error
+        digest = committed[number][2]
+        successor = committed.get(number + 1)
+        if digest is None and not route and not path.exists() and not (folder / "review.json").exists():
+            if number != attempt or stage == "blocked":
+                origin = blocked_at(layout.state, number)
+                if origin == "plan" and record(folder, "plan").get("outcome") == "BLOCKED":
+                    continue
+                if origin in {"verify", "execute"} and record(folder, "verify").get("outcome") == "PASS":
+                    continue
+        if not isinstance(route, dict) or any(
+                route.get(key) not in outcomes for key in ("requested", "route_request", "proposed", "outcome")):
+            raise ValueError(f"Missing or invalid routing decision in {path}")
+        exhausted = route.get("budget_exhausted")
+        outcome = route["outcome"]
+        expected = ("PASS", "VALIDATION_INCOMPLETE") if stage == "complete" else ("BLOCKED",)
+        if (digest != route_digest(route)
+                or (successor and not successor[0] and route.get("next_stage") != successor[1])
+                or not consistent_request(route, review)
+                or not isinstance(exhausted, bool)
+                or (exhausted and route["proposed"] not in REVISIONS)
+                or outcome != ("BLOCKED" if exhausted else route["proposed"])
+                or route.get("next_stage") != review_destination(outcome)
+                or (number == attempt and outcome not in expected)):
+            raise ValueError(f"Inconsistent routing decision in {path}")
+
+
+def damaged_execution(layout, number):
+    latest = latest_execution(layout.state, number)
+    return bool(latest and latest[0] == number and not matches_execution(layout.attempt(number), latest[1]))
+
+
+EXECUTION_HOLD = "Bare retry does not authorize live execution. Provide explicit instructions."
+
+
+def follow_up_text(feedback):
+    return " ".join(feedback.casefold().split()).rstrip(".!").removeprefix("please ")
+
+
+def follow_up(meta, previous, feedback, *, missing_execution=False):
     """Only an explicit, eligible retry may route straight to Executor."""
     facts = ReviewEvidence(previous)
-    if facts.uncertain:
+    if missing_execution or facts.uncertain:
         return "validate"
-    text = " ".join(feedback.casefold().split()).rstrip(".!").removeprefix("please ")
+    text = follow_up_text(feedback)
     # Avoid interpreting a negated instruction as an affirmative routing keyword.
     if re.search(r"\b(do not|don['’]t|never|no|avoid|skip|without)\b", text):
         return "plan"
@@ -67,7 +163,7 @@ def follow_up(meta, previous, feedback):
     if text == "retry" and pending == "RESEARCH_REQUIRED":
         return "research"
     if text in {"retry execution", "retry execute", "retry deployment"} and "EXECUTION_REQUIRED" in routes:
-        if pending == "EXECUTION_REQUIRED":
+        if pending == prior.get("requested") == prior.get("route_request") == "EXECUTION_REQUIRED":
             return "execute"
     if "VALIDATION_REQUIRED" in routes and (
         re.match(r"^(revalidate|validate|verify|recheck|retry validation|check again)\b", text)
@@ -80,9 +176,34 @@ def follow_up(meta, previous, feedback):
     return "plan"
 
 
-def after_plan(meta, evidence, workspace, snapshot_tree):
+def check_direct_retry(meta, evidence, manual_attempts, last, identity):
+    number = int(evidence.name)
+    previous = RunLayout.from_attempt(evidence).attempt(number - 1)
+    if not last or last.attempt != number - 1:
+        raise ValueError(f"Missing execution checkpoint for {previous}. Require independent readback.")
+    retry = record(evidence, "retry")
+    if (number < 2 or not isinstance(retry, dict) or retry.get("outcome") != "EXECUTION_REQUIRED"
+            or retry.get("source_attempt") != number - 1):
+        raise ValueError(f"Missing or invalid execution retry source in {evidence / 'retry.json'}")
+    manual = number in manual_attempts
+    route = record(previous, "routing")
+    if (not isinstance(route, dict)
+            or any(route.get(key) != "EXECUTION_REQUIRED" for key in ("requested", "route_request", "proposed"))
+            or not consistent_request(route, record(previous, "review"))
+            or route.get("budget_exhausted") is not manual
+            or route.get("outcome") != ("BLOCKED" if manual else "EXECUTION_REQUIRED")
+            or route.get("next_stage") != ("blocked" if manual else "execute")):
+        raise ValueError(f"Execution retry conflicts with {previous / 'routing.json'}")
+    facts = ReviewEvidence(previous)
+    if ("EXECUTION_REQUIRED" not in direct_routes(meta, facts)
+            or last.identity != identity
+            or facts.checks != record(evidence, "checks")):
+        raise ValueError(f"Execution retry no longer eligible. Check the original evidence in {previous}")
+
+
+def after_plan(meta, evidence, workspace, snapshot_tree, *, manual=False):
     """Reuse only a successful live readback path with unchanged criteria."""
-    if meta["solution_only"] or meta["check_mode"] != "live" or (evidence / "follow-up.json").exists():
+    if meta["solution_only"] or meta["check_mode"] != "live" or manual:
         return "build"
     layout = RunLayout.from_attempt(evidence)
     previous = layout.attempt(int(evidence.name) - 1)
@@ -92,28 +213,49 @@ def after_plan(meta, evidence, workspace, snapshot_tree):
         return "build"
     if not matches_verification(workspace, previous, snapshot_tree()):
         raise ValueError("Checkout changed during readback escalation. Restore the verified files before resuming.")
-    old = record(previous, "plan").get("criteria")
-    current = record(layout.staging, "plan").get("criteria")
+    # The shared link still identifies the prior plan until the checkpoint commits.
+    old = record(layout.staging, "plan").get("criteria")
+    current = record(evidence, "plan").get("criteria")
     return "validate" if old and old == current else "build"
 
 
-def after_verify(meta, evidence, passed):
-    """After fresh verification, reuse only the latest matching successful operation."""
-    if not passed or meta["check_mode"] != "live":
-        return "review", None
+class ExecutionDecision(NamedTuple):
+    stage: str
+    source: Path | None = None
+    identity: CheckoutIdentity | None = None
+
+
+def execution_decision(meta, evidence, state, manual_attempts):
+    """Apply the same policy after Verify and immediately before live dispatch."""
+    if workflow_mode(meta) != "live":
+        raise ValueError("Live implementation required for execution")
     layout = RunLayout.from_attempt(evidence)
-    current = record(evidence, "verify")
-    for number in range(int(evidence.name) - 1, 0, -1):
-        previous = layout.attempt(number)
-        if not (previous / "execute.json").exists():
-            continue
-        if execution(previous) not in {"SUCCEEDED", "COMPLETED"}:
-            return "execute", None
-        if (current != record(previous, "verify") or current.get("outcome") != "PASS"
-                or (previous / "verified-tree").read_bytes() != (evidence / "verified-tree").read_bytes()):
-            return "execute", None
-        return "validate", previous
-    return "execute", None
+    last = latest_execution(layout.state, int(evidence.name))
+    if last and last.attempt == int(evidence.name):
+        raise ValueError("Existing execution requires independent readback")
+    if last:
+        previous = layout.attempt(last.attempt)
+        prior = execution(previous) if matches_execution(previous, last.outcome) else "UNKNOWN"
+        if last.outcome == "UNKNOWN" and not validation_matches(
+                previous, attempt_validation(layout.state, last.attempt),
+                attempt_verification(layout.state, last.attempt)):
+            prior = "UNKNOWN"
+        if prior in {"UNKNOWN", "PARTIAL"}:
+            raise ValueError(f"Execution in {previous} requires independent readback before retrying")
+        if verified_identity(previous) != last.identity:
+            raise ValueError(f"Historical verification conflicts with the execution checkpoint in {previous}")
+    identity = verified_identity(evidence)
+    if ReviewEvidence(evidence).checks_failed:
+        raise ValueError("Execution requires successful checks")
+    if state.first_stage == "execute":
+        check_direct_retry(meta, evidence, manual_attempts, last, identity)
+    elif (evidence / "retry.json").exists():
+        raise ValueError(f"Unexpected execution retry in {evidence}")
+    elif last and prior in {"SUCCEEDED", "COMPLETED"} and identity == last.identity:
+        return ExecutionDecision("validate", previous)
+    if state.restricted:
+        return ExecutionDecision("blocked")
+    return ExecutionDecision("execute", identity=identity)
 
 
 def progress_key(data, facts):
@@ -144,7 +286,7 @@ def analyze_history(facts, data, key, gap):
         eligible = compare
         if follow_up:
             compare = False
-        if not eligible or prior.get("route_request", prior.get("requested")) != requested or prior.get("unresolved") != gap:
+        if not eligible or prior.get("route_request") != requested or prior.get("unresolved") != gap:
             continue
         if not targeted and data.get("failure") != prior.get("failure"):
             continue
@@ -216,7 +358,7 @@ def decide(meta, facts, data, report):
     return save(facts.directory, "routing", outcome, requested=requested, route_request=route_request,
                 proposed=proposed, failure=data.get("failure"),
                 unresolved=gap, reason=reason, next_action=action or reason,
-                next_stage=REVISIONS.get(outcome, "blocked" if outcome == "BLOCKED" else "complete"),
+                next_stage=review_destination(outcome),
                 budget_exhausted=exhausted, max_revisions=limit, progress_key=key,
                 checkout_sha256=facts.checkout, **counts)
 
@@ -226,18 +368,29 @@ def after_execution(outcome):
     return "collect" if outcome in {"FAILED", "RETRYABLE"} else "validate"
 
 
+# Only deterministic edges belong here. Decisions consume fresh evidence.
+TRANSITIONS = {
+    "standalone": {"build": "validate", "validate": "review"},
+    "solution": {"build": "validate", "validate": "collect", "collect": "review"},
+    "offline": {"build": "collect", "collect": "verify"},
+    "live": {"build": "verify", "validate": "collect", "collect": "review"},
+}
+
+
+def workflow_mode(meta):
+    if meta["solution_only"]:
+        return "standalone" if meta["standalone"] else "solution"
+    return "live" if meta["check_mode"] == "live" else "offline"
+
+
 def next_stage(meta, stage, outcome=None):
     """Ordinary transitions. Plan, Verify and Review require evidence decisions."""
     if stage == "research":
         return "plan"
     if stage == "execute":
         return after_execution(outcome)
-    if stage == "build":
-        if meta["solution_only"]:
-            return "validate"
-        return "verify" if meta["check_mode"] == "live" else "collect"
-    if stage == "validate":
-        return "review" if meta["standalone"] else "collect"
-    if stage == "collect":
-        return "review" if meta["solution_only"] or meta["check_mode"] == "live" else "verify"
-    raise ValueError(f"No ordinary transition for {stage}")
+    mode = workflow_mode(meta)
+    try:
+        return TRANSITIONS[mode][stage]
+    except KeyError as error:
+        raise ValueError(f"No ordinary transition for {stage} in {mode}") from error

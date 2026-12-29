@@ -1,11 +1,15 @@
 """Stage and recover attempt artifacts under the run lock. SQLite commits the route."""
 
 import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .layout import RunLayout
 from . import archival, routing
-from .evidence import record
+from .evidence import matches_execution, record
 from .handoffs import save
+from .storage import latest_execution
+from .verification import verified_identity
 from .runner import archive_existing, redact
 
 
@@ -20,13 +24,53 @@ def solution_build_dir(evidence):
     return RunLayout.from_attempt(evidence).attempt(source) if source is not None else evidence
 
 
-def archive_research_and_plan(run, attempt):
-    layout = RunLayout(run)
-    evidence = layout.attempt(attempt)
-    for name in ("research.md", "plan.md", "research.log", "plan.log", "research.json", "plan.json"):
-        if not (run / name).exists():
+def refresh_reports(layout, research_owner, plan_owner):
+    """Restore only the exact report versions committed in SQLite."""
+    for role, owner in (("research", research_owner), ("plan", plan_owner)):
+        if owner is None:
             continue
-        shutil.copyfile(run / name, evidence / name)
+        folder = layout.attempt(owner)
+        for ext in ("md", "json"):
+            source = folder / f"{role}.{ext}"
+            if source.is_symlink() or not source.is_file():
+                raise ValueError(f"Incomplete {role} evidence in {folder}. Restore {source.name} before resuming.")
+        for link in layout.report_links(role):
+            name = link.name
+            source = folder / name
+            target = source.relative_to(layout.staging)
+            if link.is_symlink():
+                if not source.is_file():
+                    link.unlink()
+                    continue
+                if link.readlink() == target:
+                    continue
+            elif link.exists():
+                raise ValueError(f"Move the existing {link} aside before restoring report links")
+            elif not source.is_file():
+                continue
+            with TemporaryDirectory(dir=layout.staging) as tmp:
+                staged = Path(tmp) / name
+                staged.symlink_to(target)
+                staged.replace(link)
+
+
+def require_readback(evidence):
+    archive_existing(evidence, [evidence / "execute.json", evidence / "reconciliation.json"])
+    save(evidence, "execute", "UNKNOWN")
+
+
+def inherited_execution(source, destination):
+    """A copy can carry forward only the outcome committed for its source."""
+    number = int(source.name)
+    last = latest_execution(RunLayout.from_attempt(source).state, number)
+    if not last or last.attempt != number:
+        raise ValueError(f"Missing execution checkpoint for {source}. Require independent readback.")
+    if verified_identity(source) != last.identity or verified_identity(destination) != last.identity:
+        raise ValueError(f"Cannot inherit conflicting verification evidence from {source}")
+    if matches_execution(destination, last.outcome):
+        return last.outcome, last.identity
+    require_readback(destination)
+    return "UNKNOWN", last.identity
 
 
 def copy_execution(source, destination):
@@ -54,7 +98,6 @@ def stage_retry(meta, previous, following, stage):
 def prepare_next(meta, previous, stage, feedback=None):
     """Prepare a successor without changing the committed goal or attempt."""
     layout = RunLayout.from_attempt(previous)
-    run = layout.staging
     number = int(previous.name)
     following = layout.attempt(number + 1)
     archive_existing(previous, [following])
@@ -66,8 +109,6 @@ def prepare_next(meta, previous, stage, feedback=None):
         save(following, "follow-up", "USER_INPUT", source_attempt=number, next_stage=stage)
     if stage in RETRY_BY_STAGE:
         stage_retry(meta, previous, following, stage)
-    elif stage in {"research", "plan"}:
-        archive_research_and_plan(run, number)
 
 
 def publish_goal(run, evidence):

@@ -18,6 +18,7 @@ class Publication(unittest.TestCase):
         (self.source / "images/map.svg").write_text("original")
         (self.source / "images/key.svg").write_text("key")
         (self.first / "solution.md").write_text("reviewed")
+        (self.first / "routing.json").write_text('{"outcome":"PASS","route_request":"PASS"}')
         publication.publish(self.run, self.first, self.first)
 
     def test_restore_missing_child_keeps_user_edits(self):
@@ -109,6 +110,7 @@ class Publication(unittest.TestCase):
         (second / "goal.md.pending").write_text("new design")
         attempts.publish_goal(self.run, second)
         (second / "solution.md").write_text("reviewed")
+        (second / "routing.json").write_text('{"outcome":"PASS","route_request":"PASS"}')
         publication.publish(self.run, second, second)
         public = self.root / original.name
         for label, url in (("absolute", quote(str(public))), ("relative", quote(public.name)),

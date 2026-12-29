@@ -33,7 +33,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | `buildctl/workflow.py` | Dispatch stages, manage the run lock, commit checkpoints, resume interrupted runs and publish results. |
 | `buildctl/prompts.py` | Assemble agent instructions, report formats and guidance for eligible Reviewer verdicts. |
 | `buildctl/evidence.py` | Read saved reports and share them within one decision, including history for budgets and loop detection. |
-| `buildctl/storage.py` | Short-lived SQLite connections, workflow state reads, write checks and database diagnostics. |
+| `buildctl/storage.py` | Own workflow schema, transactional checkpoint writes, execution history, short-lived SQLite connections and diagnostics. |
 | `buildctl/terminal.py` | Handle multiline terminal input, escape untrusted display text and keep terminal formatting separate from raw patch exports. |
 | `buildctl/verification.py` | Fingerprint the physical checkout alongside the Git tree and verify solution drafts and deliverables. |
 | `buildctl/handoffs.py` | Structured outcomes, acceptance criteria and reconciliation evidence. |
@@ -82,7 +82,7 @@ Fingerprint the original Builder draft and the entire deliverable tree before an
 
 1. **Determine eligibility.** `routing.allowed_verdicts` supplies the list for the Reviewer prompt. When the report returns, `workflow.review_decision` reads fresh evidence and checks the verdict against the list again. Stage the response in `review.pending.md`. Reject an ineligible verdict before publishing `review.md`, saving a structured review or advancing the attempt.
 2. **Validate the report.** `handoffs.py` checks every planned criterion and its supporting evidence. A passing report must mark every criterion `PASS`. A completed solution must include a recommendation.
-3. **Resolve the route.** `routing.decide` records the Reviewer's `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage` after the revision budget is applied. Dispatch the effective route. Preserve the reason for any override in `routing.json`.
+3. **Resolve the route.** `routing.decide` records the Reviewer's `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage` after the revision budget is applied. Use the recorded `route_request` for loop detection and the effective `outcome` for completion. Stop on missing required routing evidence. Dispatch the effective route. Preserve the reason for any override in `routing.json`.
 4. **Commit the transition.** After the decision is recorded, atomically promote the staged response to `review.md`. Prepare artifacts under the run lock, then checkpoint the destination in SQLite. Resume from the committed stage and attempt. The summary must preserve the effective verdict, including incomplete validation.
 
 | Mode | Minimum evidence for an eligible `PASS` |
@@ -114,6 +114,8 @@ Offline disables web tools and shell networking. Live enables public research an
 
 ### Retry limits and manual follow-ups
 
+- Commit each attempt’s initial stage and manual or automatic origin with its SQLite checkpoint. Use SQLite for budget accounting, loop boundaries and manual replanning. Check follow-up markers against committed origins before dispatch. Reject missing or contradictory evidence.
+- Validate requested verdicts against the saved review and allow only supported route conversions, escalations and stops. For an execution retry the Reviewer verdict, requested action, route and proposal must agree before a budget-blocked retry can dispatch.
 - Count automatic revisions as `attempt - 1 - manual_followups`. A manual follow-up starts a new comparison history while retaining the budget already spent. Unlimited revisions disable the numeric budget only.
 - Compare the requested route, unresolved criteria and, for non-targeted routes, the failure class. Use validation observations, checkout digest and execution outcome to detect progress. A repeated targeted retry or implementation correction without progress escalates to research and planning. If the same evidence recurs after escalation or through another route, block for input.
 - Block on the fourth matching request with the same checkout digest, even if the wording changes. Check this limit before accepting an escalation. For example, observations A, B, C, C must stop on request four.
@@ -127,17 +129,27 @@ Terminal output shows run artifacts from `runs/<run-id>/` relative to the state 
 
 ### Transition and recovery rules
 
+See the [architecture review and transition table](docs/architecture.md) for the component boundaries and failure cases.
+
+- Carry a bare retry’s execution restriction through resume and every automatic successor. Only a new manual instruction can replace it. Check the restriction again when reserving a possible write in SQLite.
+- Use one live execution decision after verification and at dispatch. Commit the checked identity when entering Execute and require the reservation to match it. Bind every dispatch and inherited result to the verified Git tree and physical checkout SHA-256. Require a passing verification and successful checks. Reject missing, malformed or conflicting identities. Extra report fields confer no execution authority. Match the committed execution identity before and after post-execution Validator and Reviewer dispatch and before publishing a completed live run.
+- Reuse the latest successful or independently confirmed operation on identical content. Route it to Validator. Only an independently verified change can justify executing a changed implementation.
+
 - Keep stage selection in `routing.py`. Apply the same execution outcome rules on dispatch and resume. Keep agent calls, terminal messages and checkpoint commits in `workflow.py`.
 - Build Reviewer guidance from `routing.allowed_verdicts`. Use the outcome definitions in `handoffs.py` for both role instructions and report parsing.
 - Scope each `ReviewEvidence` instance to one prompt or decision. Read fresh evidence after each agent call and on resume. Always check the physical checkout and Git tree at verification boundaries.
+- Before resuming or committing a follow-up, check the routing decisions for all reviewed attempts, including whether the saved destination agrees with the effective outcome. If a decision is missing or invalid, restore the identified routing.json from the original evidence. Planner blockers and execution holds have no review decision. Confirm the originating stage in SQLite. Pending independent readback of an uncertain live operation runs first.
 - Prepare successor evidence under the run lock through `attempts.py`. Stage feedback before committing the next attempt in SQLite. Publish the updated goal only after that commit. A directory alone never establishes the active attempt.
 - Before repeating a stage, archive incomplete outputs under `history/` and preserve its inputs. Keep superseded structured reports alongside their Markdown and logs. Preserve Executor’s provisional `UNKNOWN` marker during dispatch. Repeated cleanup must be safe even when the previous copy stopped before writing `retry.json`. Reverification keeps Builder output.
+- Apply the same readback validation on receipt and recovery. Verify saved reconciliation against the original Validator report and structured handoff. Missing or inconsistent observations leave the operation uncertain and must never authorize execution or completion.
+- Record possible Executor dispatch in SQLite atomically with the pre-write validation checkpoint. Distinguish direct dispatch from inherited execution results. Never infer that an operation did not run from a missing file. Require independent readback on missing or contradictory execution evidence before allowing a write.
+- Immediately before a direct execution retry, buildctl rechecks the source attempt, Reviewer decision, budget, execution outcome and verification evidence. If the prior operation is uncertain, the retry stops before Executor runs. Obtain independent readback before retrying.
 - Checkpoint read-only validation before dispatching Executor. An interruption must never automatically replay a potentially completed write.
 - Test new routes across applicable workflow modes. Exercise interruptions before and after checkpoint commits, assert which roles run, and verify which evidence survives. Use disposable repositories and simulated remote operations.
 
 ### Handoffs and retries
 
-Every agent stage starts a fresh Codex session or private gateway conversation. Reports, evidence, feedback, and the checkout carry context between sessions. Store shared research and planning in `staging/` and attempt-specific implementation, validation, and review evidence under `staging/attempts/<number>/`. Archive shared reports and logs when revision routing replaces them. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
+Every agent stage starts a fresh Codex session or private gateway conversation. Reports, evidence, feedback, and the checkout carry context between sessions. Store research, planning, implementation, validation and review evidence in the producing attempt under `staging/attempts/<number>/`. Expose current research and planning reports, logs and JSON handoffs through relative symbolic links in `staging/`. Commit the producing attempt for each role with its stage transition in SQLite. Advance links only after that checkpoint and repair them on resume using the recorded owners. Stop if a required report or handoff is missing. Never infer ownership from surviving files. Pin historical summary links to the original attempt. Keep before and after evidence separate. Checkpoint collection after offline Build, failed Execute or Validate so a collection retry leaves the completed agent alone.
 
 Revision limits apply to automatic attempts. Manual follow-ups neither consume nor reset the revision budget. Record effective blockers separately from the requested verdict. An explicit unlimited-revision option removes that cap. Planner blockers and execution errors retain their own stop and resume behavior. Describe actual behavior in the README whenever these contracts change.
 
@@ -160,9 +172,27 @@ Revision limits apply to automatic attempts. Manual follow-ups neither consume n
 
 ## Compliance records
 
-For each compliance check, including a recheck after fixes, create a new Markdown matrix under `docs/compliance/`. Use the UTC completion time in `YYYY-MM-DDTHHMMSSZ.md`. Create the file exclusively and append a numeric suffix if that name already exists. Preserve earlier reports even when a later check resolves a finding.
+For each compliance check, including a recheck after fixes, create a new Markdown matrix under `docs/compliance/`. Use the UTC completion time in `YYYY-MM-DDTHHMMSSZ.md`. Create the file exclusively and append a numeric suffix if that name already exists.
 
-Place a two-column `Area` and `Status` summary immediately after the overall result. Follow the [summary format and area order](docs/compliance/2026-12-28T211650Z-1.md#compliance-summary). Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. Keep the standard 17 areas, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Retain the detailed evidence matrix below the summary and label its counts separately.
+Place a two-column `Area` and `Status` summary immediately after the overall result. Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. List the following standard areas in order, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Include the detailed evidence matrix below the summary and label its counts separately.
+
+1. Repository layout and responsibilities
+2. Vendor-neutral orchestration
+3. Agent role separation
+4. Workflow mode selection
+5. Target propagation
+6. Routing and revision budgets
+7. Loop detection
+8. Independent validation
+9. Evidence preservation
+10. Checkpoint and execution recovery
+11. Summary publication
+12. Gateway serialization
+13. SQLite connection lifecycle
+14. Checkout verification
+15. macOS gateway sandbox preflight
+16. Project integration rules
+17. Documentation consistency
 
 Record the Git revision, whether the working tree includes uncommitted changes, the scope and environment, and the evidence for each result. Distinguish passed, failed, partial and unverified checks. Include commands, test counts, reproducible findings, recommended corrections and any limits on live verification. Omit credentials, private target details and raw logs. Link the saved matrix in the response.
 
@@ -189,3 +219,9 @@ For changes to core logic, use the relevant tests as a starting point.
 | Checkpoints or artifacts | Exercise nested recovery and historical links in `tests/test_publication.py`. Interrupt before and after commits. Verify resume, evidence preservation and absence of duplicate execution in `tests/test_attempts.py` and `tests/test_workflow.py`. |
 
 Update the README when commands, prompts, defaults, workflows, or artifact locations change. Keep this document aligned with the engine's responsibilities and the multi-vendor design rules.
+
+Workflow format 11 commits the review route digest with its transition. Resume compares the saved route and automatic successor with SQLite. Completion binds the canonical patch or the accepted recommendation and validated Builder fingerprint to the checkpoint. Publication checks those inputs before creating or restoring public files.
+
+Verify commits a digest of the checkout identity, verification outcome and structured check results. Implementation retries inherit that digest when reusing checks. Terminal status checks the saved result against the committed routing history before displaying it.
+
+Plan commits its criteria and original report before handing work to the next stage. Validator commits its structured verdict, original report and reconciliation with the routing checkpoint. Solution verdicts carry the Builder fingerprint. Implementation verdicts bind to the committed verification. Review and publication verify the handoff, and invalid historical readback cannot authorize a fresh execution.

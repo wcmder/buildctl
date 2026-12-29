@@ -163,7 +163,7 @@ def prompt_for(stage, run, meta, attempt, evidence):
         lines.append(f"Inspect the prior check logs or review findings in {layout.attempt(attempt - 1)}.")
     if stage in {"research", "plan"} and attempt > 1:
         prior = layout.attempt(attempt - 1)
-        lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
+        lines.append(f"Read prior review findings and relevant check evidence in {prior}. Consult the current report links at {layout.research} and {layout.plan} when present. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
     if stage in {"validate", "review"} and solution_only:
         lines.append('For each recoverable UNVERIFIED criterion include "retry_check" in its JSON value with a concrete, permitted check Validator can perform now. Omit the field for unavailable capabilities. Document limitations without treating prohibited checks as outstanding.')
     if stage == "validate" and (evidence / "retry.json").is_file():

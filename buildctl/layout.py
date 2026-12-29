@@ -60,6 +60,9 @@ class RunLayout:
     def attempts(self):
         return self.staging / "attempts"
 
+    def report_links(self, role):
+        return tuple(self.staging / f"{role}.{ext}" for ext in ("md", "log", "json"))
+
     def attempt(self, number):
         return self.attempts / str(number)
 

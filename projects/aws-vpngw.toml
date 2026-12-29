@@ -9,3 +9,12 @@ constraints = [
   "Validator must parse both files and check unique IDs, connector endpoints, labels, tunnel counts and consistency with the topology. Verify editability from the XML structure. Exclude editor import, interactive editing and rendered visual inspection from acceptance criteria and outstanding checks.",
   "Reviewer must verify both files exist and link their absolute paths in the final recommendation. Explain the traffic path and any outstanding design assumptions.",
 ]
+
+[models]
+researcher = "gpt-6.1-sol"
+planner = "gpt-6.3-astra"
+builder = "gpt-6.2-sol"
+executor = "gpt-6.2-sol"
+validator = "gpt-6.3-astra"
+reviewer = "gpt-6.3-astra"
+summarizer = "gpt-6.3-astra"

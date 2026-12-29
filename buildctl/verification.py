@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+from typing import NamedTuple
 from pathlib import Path
 import stat
 
@@ -70,7 +72,45 @@ def solution_digest(build):
     return digest.hexdigest()
 
 
-def matches_verification(workspace, evidence, tree):
-    verified = json.loads((evidence / "verify.json").read_text())
-    return (tree == (evidence / "verified-tree").read_text()
-            and checkout_digest(workspace) == verified["checkout_sha256"])
+class CheckoutIdentity(NamedTuple):
+    tree: str
+    digest: str
+
+
+def verified_identity(evidence, *, require_pass=True):
+    """Metadata outside the two identity fields cannot indicate a checkout change."""
+    try:
+        report = json.loads((evidence / "verify.json").read_text())
+        tree = (evidence / "verified-tree").read_text().strip()
+        digest = report["checkout_sha256"]
+        if (not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", tree)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or (require_pass and report.get("outcome") != "PASS")):
+            raise ValueError
+        return CheckoutIdentity(tree, digest)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ValueError(f"Restore valid verification evidence in {evidence}") from error
+
+
+def matches_verification(workspace, evidence, tree, *, expected=None):
+    # Failed checks still need an integrity comparison before Reviewer dispatch.
+    actual = CheckoutIdentity(tree, checkout_digest(workspace))
+    return (expected is None or actual == expected) and actual == verified_identity(evidence, require_pass=False)
+
+
+def verification_digest(evidence):
+    """Bind the checked identity, result and structured check observations."""
+    try:
+        identity = verified_identity(evidence, require_pass=False)
+        outcome = json.loads((evidence / "verify.json").read_text())["outcome"]
+        checks = json.loads((evidence / "checks.json").read_text())
+        if outcome not in {"PASS", "FAIL"} or not isinstance(checks, list):
+            raise ValueError
+        return hashlib.sha256(json.dumps((identity, outcome, checks), sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ValueError(f"Restore valid verification evidence in {evidence}") from error
+
+
+def require_verification(evidence, expected):
+    if expected is None or verification_digest(evidence) != expected:
+        raise ValueError(f"Restore original verification evidence in {evidence}. It conflicts with the checkpoint.")
