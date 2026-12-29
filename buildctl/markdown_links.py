@@ -1,0 +1,117 @@
+"""Render local Markdown destinations without changing surrounding text."""
+
+import os
+from pathlib import Path
+import re
+from urllib.parse import quote, unquote
+
+
+# Tokenize before rewriting so literal brackets and code never start a destination.
+_START = re.compile(
+    r"(?P<block>^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n|^(?: {4}|\t)[^\n]*)"
+    r"|(?P<escaped>\\[^\n])|(?P<ticks>`+)"
+    r"|(?P<reference>^ {0,3}\[[^\]\n]+\]:[ \t]*)"
+    r"|(?P<open>\[)|(?P<close>\](?:\([ \t]*)?)|(?P<blank>\n[ \t]*\n)", re.MULTILINE)
+_END = re.compile(r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)""")
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _destination(text, start, inline):
+    if text.startswith("<", start):
+        end = text.find(">", start + 1)
+        return (start + 1, end) if end >= 0 else (start, start)
+    depth = 0
+    end = start
+    while end < len(text):
+        char = text[end]
+        if char == "\\" and end + 1 < len(text):
+            end += 2
+            continue
+        if char.isspace():
+            # Some agent paths contain unescaped spaces. Keep an optional title separate.
+            if not inline or char in "\n\r" or text[end:].lstrip().startswith(('"', "'", "(", ")")):
+                break
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    return start, end
+
+
+def _destinations(text):
+    cursor = 0
+    depth = 0
+    while match := _START.search(text, cursor):
+        cursor = match.end()
+        if fence := match["fence"]:
+            closing = re.compile(r"^ {0,3}" + fence[0] + "{" + str(len(fence)) + r",}[ \t]*\r?$", re.M)
+            end = closing.search(text, cursor)
+            cursor = end.end() if end else len(text)
+            depth = 0
+        elif match["block"] or match["blank"]:
+            depth = 0
+        elif ticks := match["ticks"]:
+            end = re.compile(r"(?<!`)" + ticks + r"(?!`)").search(text, cursor)
+            if end and "\n\n" not in text[cursor:end.start()]:
+                cursor = end.end()
+        elif match["open"]:
+            depth += 1
+        elif match["reference"]:
+            start, end = _destination(text, cursor, False)
+            if end > start:
+                yield start, end
+                cursor = end
+        elif match["close"] and depth:
+            depth -= 1
+            if match["close"] == "]":
+                continue
+            start, end = _destination(text, cursor, True)
+            suffix = end + int(start != cursor)
+            closing = _END.match(text, suffix)
+            if end > start and closing:
+                yield start, end
+                cursor = closing.end()
+
+
+def _mapped(path, mapping):
+    for parent in (path, *path.parents):
+        if parent in mapping:
+            return mapping[parent] / path.relative_to(parent)
+    return path
+
+
+def render(text, files, *, root=None, output=None, historical=None):
+    """Map local destinations through public names and optionally back to fixed evidence."""
+    def rewrite(url):
+        if not url or url.startswith(("#", "?", "//")) or _SCHEME.match(url):
+            return url
+        raw = re.split(r"[?#]", url, maxsplit=1)[0]
+        try:
+            decoded = unquote(re.sub(r"\\([()\\])", r"\1", raw), errors="strict")
+        except UnicodeDecodeError:
+            return url
+        path = Path(os.path.normpath(decoded))
+        if not path.is_absolute():
+            if root is None:
+                return url
+            path = Path(os.path.normpath(root / path))
+        if root is not None and not path.is_relative_to(root):
+            return url
+        target = _mapped(path, files)
+        if historical:
+            target = _mapped(target, historical)
+        if output is not None:
+            target = os.path.relpath(target, output)
+        elif target == path:
+            return url
+        return quote(str(target), safe="/") + url[len(raw):]
+
+    parts = []
+    cursor = 0
+    for start, end in _destinations(text):
+        parts.extend((text[cursor:start], rewrite(text[start:end])))
+        cursor = end
+    return "".join(parts) + text[cursor:]

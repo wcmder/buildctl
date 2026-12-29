@@ -352,7 +352,9 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status 
 | `patch.diff` | Final patch for a completed implementation run. |
 | `staging/` | Working files, original evidence and recovery state. |
 
-Resume restores missing published files. A committed follow-up archives prior deliverables under `staging/attempts/<number>/published/`, including edits to those copies. The staging layout applies to new runs. Earlier folders are not migrated.
+Resume restores missing published files, including individual files inside existing folders. It preserves edits to existing deliverables. If a file blocks an expected directory or a directory blocks an expected file, move the conflicting item aside and resume.
+
+A committed follow-up archives prior deliverables under `staging/attempts/<number>/published/`, including edits to those copies. Unrelated files stay in place. The run-level summary links to current results. Links to local files with spaces or special characters use URL encoding. Query strings and fragments are preserved. An earlier attempt’s summary links to its original evidence even if the next attempt publishes the same filenames. The staging layout applies to new runs. Earlier folders are not migrated.
 
 ### Working files under `staging/`
 
@@ -363,7 +365,6 @@ Resume restores missing published files. A committed follow-up archives prior de
 | `research.md` | Latest research findings, sources, and open questions. |
 | `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
 | `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
-| `solution.md` | Original reviewed recommendation used to publish the final copy. |
 | `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |
@@ -382,7 +383,9 @@ Resume restores missing published files. A committed follow-up archives prior de
 | `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |
 | `reconciliation.json` | Validator’s independent readback for an uncertain operation. The original `execute.json` remains intact. |
 | `reuse.json` | Source attempt of an earlier successful execution reused after matching verification. |
-| `solution.md` | Previous recommendation archived when a follow-up starts. |
+| `solution.md` | Reviewed recommendation for this attempt. Resume restores a missing public copy from this snapshot. |
+| `publication.json` | Inventory of published files, directories and shared folders for recovery. |
+| `published/` | Prior published copies, including local edits, saved when a follow-up begins. |
 | `research-scratch/`, `execute-scratch/`, `scratch/` | Working directories for live Research, Execute, and Validate, respectively. |
 | `build.md` | Builder’s solution draft and deliverable paths or local implementation report. |
 | `artifacts/` | Solution Builder’s deliverables, including diagrams and previews. Validator checks these files from a separate scratch directory. |

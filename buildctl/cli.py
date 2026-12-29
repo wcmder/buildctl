@@ -14,8 +14,9 @@ from threading import TIMEOUT_MAX
 import tomllib
 from uuid import uuid4
 
+from .layout import RunLayout
 from . import gateway
-from .runner import AGENT_ROLES, checkout_path, git, redact, sensitive_name
+from .runner import AGENT_ROLES, git, redact, sensitive_name
 from .storage import database, read_state
 from .terminal import display, display_patch, prompt_multiline, recovery, visible, warn
 from .workflow import WORKFLOW_VERSION, execute, load_run, state_detail, terminal_paths, validate_target, workspace_has_changes
@@ -122,8 +123,9 @@ def resolve_models(project, model=None, overrides=(), gateway_models=None):
 
 
 def initialize(args, run):
+    layout = RunLayout(run)
     standalone = args.workspace is None
-    source = run / "workspace" if standalone else Path(args.workspace).resolve()
+    source = layout.scratch_workspace if standalone else Path(args.workspace).resolve()
     manifest = Path(args.project).resolve() if args.project else None
     if standalone:
         context = tomllib.loads(manifest.read_text()) if manifest else {}
@@ -150,17 +152,17 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
-    state_dir = run.parent.parent.parent
+    state_dir = layout.state_dir
     if not state_dir.exists():
         warn(f"Run target folder {state_dir} was not found. Creating it.")
-    run.parent.mkdir(parents=True, mode=0o700)
+    layout.root.mkdir(parents=True, mode=0o700)
     run.mkdir(mode=0o700)
-    print(f"Run {run.parent.name}", flush=True)
-    workspace = checkout_path(run, source=source, in_place=args.in_place, solution_only=args.solution_only)
+    print(f"Run {layout.run_id}", flush=True)
+    workspace = layout.checkout(source=source, in_place=args.in_place, solution_only=args.solution_only)
     if standalone:
         workspace.mkdir()
     elif not args.in_place:
-        repository = run / "repository"
+        repository = layout.repository
         git(run, "clone", "--quiet", "--no-checkout", "--no-local", "--", str(source), str(repository))
         git(repository, "worktree", "add", "--quiet", "--detach", str(workspace), revision)
     for entry in project.get("required_reading", []):
@@ -170,8 +172,8 @@ def initialize(args, run):
     if not skill and project.get("skill"):
         skill = manifest.parent / project["skill"]
     if skill:
-        (run / "skill.md").write_text(Path(skill).read_text())
-    references = run / "references"
+        layout.skill.write_text(Path(skill).read_text())
+    references = layout.references
     references.mkdir()
     for entry in project.get("references", []):
         original = manifest.parent / entry
@@ -180,10 +182,10 @@ def initialize(args, run):
         else:
             shutil.copyfile(original, references / original.name)
     display_goal = " ".join(args.goal.split())
-    (run / "goal.md").write_text(args.goal.rstrip("\n") + "\n")
+    layout.goal.write_text(args.goal.rstrip("\n") + "\n")
     metadata = {
         "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
-        "name": getattr(args, "name", None), "run_id": run.parent.name,
+        "name": getattr(args, "name", None), "run_id": layout.run_id,
         "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
         "model": args.model or getattr(args, "gateway_default", None) or DEFAULT_MODEL, "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
         "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
@@ -191,8 +193,8 @@ def initialize(args, run):
     }
     if getattr(args, "backend_gw", None):
         metadata["backend_gw"] = args.backend_gw
-    (run / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    with database(run / "state.sqlite", "Initialize workflow state", mode="rwc") as db, db:
+    layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n")
+    with database(layout.state, "Initialize workflow state", mode="rwc") as db, db:
         db.execute("CREATE TABLE state (stage TEXT, attempt INTEGER, detail TEXT)")
         db.execute("INSERT INTO state VALUES ('research', 1, '')")
 
@@ -443,7 +445,8 @@ def main():
         run_id = f"{args.name}-{run_id}"
     if not re.fullmatch(rf"(?:{NAME_PATTERN}-)?[0-9a-f]{{12}}", run_id):
         parser.error("invalid run ID")
-    run = args.state_dir.resolve() / "runs" / run_id / "staging"
+    layout = RunLayout.for_run(args.state_dir, run_id)
+    run = layout.staging
     try:
         if args.command == "run":
             if args.max_revisions is not None and args.max_revisions < 0:
@@ -452,7 +455,7 @@ def main():
                 gateway.check_sandbox()
             initialize(args, run)
             return execute(run, interactive=args.interactive)
-        if not (run / "state.sqlite").is_file():
+        if not layout.state.is_file():
             raise ValueError(f"run {run_id} has no workflow state")
         if args.command == "resume":
             saved = load_run(run)
@@ -464,18 +467,18 @@ def main():
                 gateway.logger.debug("Resuming %s interactive=%s", run_id, args.interactive)
                 gateway.check_sandbox()
             return execute(run, interactive=args.interactive, resume_timeout=args.timeout)
-        stage, attempt, detail = read_state(run / "state.sqlite")
+        stage, attempt, detail = read_state(layout.state)
         if args.command == "status":
             display(f"{run_id}  {stage}  attempt {attempt}")
-            print(f"runs/{run.parent.name}")
-            if (run.parent / "summary.md").is_file():
-                print(f"Summary: runs/{run.parent.name}/summary.md")
+            print(f"runs/{layout.run_id}")
+            if layout.summary.is_file():
+                print(f"Summary: runs/{layout.run_id}/summary.md")
             if detail or stage in {"complete", "blocked"}:
                 display(terminal_paths(run, state_detail(run, stage, attempt, detail)))
         else:
-            if json.loads((run / "run.json").read_text()).get("solution_only"):
-                raise ValueError(f"solution-only runs produce a recommendation at {run.parent / 'solution.md'} after review passes")
-            patch = run / "attempts" / str(attempt) / "patch.diff"
+            if json.loads(layout.metadata.read_text()).get("solution_only"):
+                raise ValueError(f"solution-only runs produce a recommendation at {layout.solution} after review passes")
+            patch = layout.attempt(attempt) / "patch.diff"
             if not patch.is_file():
                 raise ValueError("current attempt has no captured patch")
             display_patch(patch.read_bytes())

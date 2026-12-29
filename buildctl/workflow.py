@@ -6,12 +6,14 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+from tempfile import TemporaryDirectory
 
-from . import attempts, gateway, publication, routing
+from .layout import RunLayout
+from . import attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, record, requires_readback
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, checkout_path, collect_evidence, git, redact, snapshot, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, git, redact, snapshot, stage_label, verify
 from .storage import check_state_writable, database, read_state
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import checkout_digest, matches_verification, solution_digest
@@ -62,7 +64,8 @@ def validation_incomplete(evidence):
 
 
 def state_detail(run, stage, attempt, detail):
-    evidence = run / "attempts" / str(attempt)
+    layout = RunLayout(run)
+    evidence = layout.attempt(attempt)
     if stage == "complete":
         if validation_incomplete(evidence):
             return f"research complete, validation incomplete\n  {Path(detail).resolve()}"
@@ -70,7 +73,7 @@ def state_detail(run, stage, attempt, detail):
     if stage != "blocked":
         return detail
     if detail == "planner reported a blocker in plan.md":
-        artifact = run / "plan.md"
+        artifact = layout.plan
         detail = "planner reported a blocker"
     elif detail.startswith("validation failed"):
         artifact = evidence / "checks.json"
@@ -80,7 +83,7 @@ def state_detail(run, stage, attempt, detail):
 
 
 def terminal_paths(run, text):
-    return text.replace(str(run.parent) + "/", f"runs/{run.parent.name}/")
+    return RunLayout(run).terminal(text)
 
 
 def valid_summary(sections):
@@ -90,30 +93,32 @@ def valid_summary(sections):
 
 
 def publish_summary(run, stage, attempt, status, sections):
+    layout = RunLayout(run)
     if not valid_summary(sections):
         raise ValueError("summary requires nonempty text for " + ", ".join(SUMMARY_FIELDS))
-    evidence = run / "attempts" / str(attempt)
+    evidence = layout.attempt(attempt)
     return save(evidence, "summary", stage, attempt=attempt, status=status, sections=sections)
 
 
 def summary_text(run, attempt, status, sections):
-    text = f"# Run {run.parent.name} · Attempt {attempt}\n\n**Status — {status}**\n"
+    layout = RunLayout(run)
+    text = f"# Run {layout.run_id} · Attempt {attempt}\n\n**Status — {status}**\n"
     for key in SUMMARY_FIELDS:
         text += f"\n## {key}\n\n{sections[key].strip()}\n"
     return text
 
 
-def publish_markdown(path, text):
+def publish_markdown(path, text, *, temporary):
     """Replace the destination only after the full UTF-8 document is written."""
-    temporary = path.with_suffix(".md.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
 
 
 def summarize(run, meta, workspace, stage, attempt, detail):
-    evidence = run / "attempts" / str(attempt)
+    layout = RunLayout(run)
+    evidence = layout.attempt(attempt)
     report = evidence / "summary.md"
-    latest = run.parent / "summary.md"
+    latest = layout.summary
     marker = evidence / "summary.json"
     status = stage.upper()
     if stage == "complete" and validation_incomplete(evidence):
@@ -128,27 +133,33 @@ def summarize(run, meta, workspace, stage, attempt, detail):
         print(stage_label("summary", attempt), f"[{visible(agent_model(meta, 'summary'))}]", flush=True)
         prompt = summary_prompt(run, meta, evidence, stage, attempt, status, state_detail(run, stage, attempt, detail))
         response = agent(workspace, evidence, "summary", prompt, agent_model(meta, "summary"), meta["timeout"],
-              attempt=attempt, run_id=run.parent.name, standalone=meta["standalone"],
+              attempt=attempt, run_id=layout.run_id, standalone=meta["standalone"],
               offline=True, allow_network=False, backend_gw=meta.get("backend_gw"))
         data = publish_summary(run, stage, attempt, status, json.loads(response))
     original = summary_text(run, attempt, status, data["sections"])
+    files, durable = {}, {}
     if stage == "complete":
         build = attempts.solution_build_dir(evidence) if meta["solution_only"] else None
         files = publication.destinations(run, evidence, build)
-        original = publication.public_links(original, files)
+        durable = {target: source for source, target in files.items()}
     # Compare bytes so a damaged Markdown file can be repaired from valid JSON.
-    for path, prefix in ((report, "../../../"), (latest, "")):
-        expected = original.replace(str(run.parent) + "/", prefix)
+    for path in (report, latest):
+        expected = markdown_links.render(original, files, root=layout.root, output=path.parent,
+                                         historical=durable if path == report else None)
         if not path.is_file() or path.read_bytes() != expected.encode("utf-8"):
-            publish_markdown(path, expected)
-    display(terminal_paths(run, f"{original}Summary: {latest}"))
+            # The public directory can contain unrelated files, including editor backups.
+            with TemporaryDirectory(dir=layout.staging) as folder:
+                publish_markdown(path, expected, temporary=Path(folder) / path.name)
+    visible_summary = markdown_links.render(original, files, root=layout.root, output=layout.state_dir)
+    display(visible_summary + layout.terminal(f"Summary: {latest}"))
 
 
 def load_run(run):
-    meta = json.loads((run / "run.json").read_text())
+    layout = RunLayout(run)
+    meta = json.loads(layout.metadata.read_text())
     if not isinstance(meta, dict) or meta.get("workflow_version") != WORKFLOW_VERSION:
         raise ValueError("Unsupported run format. Reconcile any prior live changes before starting a new run.")
-    if meta.get("check_mode") not in ("live", "read-only") or not (run / "goal.md").is_file():
+    if meta.get("check_mode") not in ("live", "read-only") or not layout.goal.is_file():
         raise ValueError("Run is missing its check mode or goal.md")
     if meta["check_mode"] == "live" and not meta["standalone"]:
         validate_target(meta["project"], meta["target"])
@@ -190,16 +201,17 @@ def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None)
 
 
 def execute(run, *, interactive=False, resume_timeout=None):
+    layout = RunLayout(run)
     meta = load_run(run)
     solution_only = meta["solution_only"]
     offline = meta.get("check_mode") == "read-only"
     live = not offline and not solution_only
-    workspace = checkout_path(run, source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
-    lock_path = run / "lock"
+    workspace = layout.checkout(source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
+    lock_path = layout.lock
     if meta.get("in_place") and not solution_only:
         lock_path = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "buildctl.lock").decode().strip())
-    index = run / "patch.index"
-    state_path = run / "state.sqlite"
+    index = layout.index
+    state_path = layout.state
     with lock_path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -212,8 +224,8 @@ def execute(run, *, interactive=False, resume_timeout=None):
             check_state_writable(state_path)
         while True:
             stage, attempt, detail = read_state(state_path)
-            evidence = run / "attempts" / str(attempt)
-            attempts.publish_goal(run, evidence, solution_only)
+            evidence = layout.attempt(attempt)
+            attempts.publish_goal(run, evidence)
             if stage == "complete" and solution_only:
                 if not solution_is_current(evidence, record(evidence, "validate")):
                     raise ValueError("Restore the validated Builder files before publishing final artifacts")
@@ -223,9 +235,9 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 try:
                     summarize(run, meta, workspace, stage, attempt, detail)
                 except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {run.parent.name}.")
+                    recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {layout.run_id}.")
                 if stage == "complete" and solution_only:
-                    display(terminal_paths(run, f"Final files: {run.parent}/"))
+                    display(terminal_paths(run, f"Final files: {layout.root}/"))
                 display(terminal_paths(run, f"{stage}: {state_detail(run, stage, attempt, detail)}"))
                 feedback = ""
                 if interactive:
@@ -262,7 +274,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     continue
                 if stage == "collect":
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.parent.name,
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=layout.run_id,
                                      offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"), phase="after")
                     checkpoint(state_path, routing.next_stage(meta, stage), attempt)
                     continue
@@ -273,7 +285,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     (evidence / "patch.diff").write_bytes(patch)
                     passed = verify(
                         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
-                        attempt=attempt, run_id=run.parent.name, offline=True, backend_gw=meta.get("backend_gw"),
+                        attempt=attempt, run_id=layout.run_id, offline=True, backend_gw=meta.get("backend_gw"),
                     )
                     if snapshot(workspace, index) != tree or checkout_digest(workspace) != runtime:
                         raise ValueError("validation changed the checkout, including ignored files")
@@ -288,7 +300,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 report_dir = run if stage in {"research", "plan"} else evidence
                 if not meta["standalone"] and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
                     collect_evidence(workspace, Path(meta["source"]), evidence,
-                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=run.parent.name, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
+                                     meta["project"].get("evidence_sources", []), attempt=attempt, run_id=layout.run_id, offline=offline, backend_gw=meta.get("backend_gw"), target=meta.get("target"))
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"}
                 if solution_only and stage == "build":
@@ -321,7 +333,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     checkpoint(state_path, "validate", attempt, "execution requires independent readback")
                 report = agent(
                     agent_workspace, report_dir, stage, prompt_for(stage, run, meta, attempt, evidence),
-                    agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=run.parent.name,
+                    agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=layout.run_id,
                     standalone=meta["standalone"], backend_gw=meta.get("backend_gw"),
                     artifact_build=solution_only and stage == "build",
                     allow_network=network and not meta["standalone"],
@@ -340,7 +352,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     else:
                         next_stage = routing.after_plan(meta, evidence, workspace, lambda: snapshot(workspace, index))
                         if next_stage == "validate":
-                            attempts.stage_retry(meta, evidence.parent / str(attempt - 1), evidence, next_stage)
+                            attempts.stage_retry(meta, layout.attempt(attempt - 1), evidence, next_stage)
                             checkpoint(state_path, next_stage, attempt, "targeted validate retry")
                             recovery(f"Retrying {AGENT_ROLES[next_stage]} in attempt {attempt}.")
                         else:
@@ -363,14 +375,14 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     if result == "BLOCKED":
                         checkpoint(state_path, "blocked", attempt, decision["reason"])
                     elif result in {"PASS", "VALIDATION_INCOMPLETE"}:
-                        result_path = evidence / "patch.diff"
                         if solution_only:
-                            result_path = run / "solution.md"
                             recommendation = "\n".join(report_lines(report)[2:]).strip()
                             if result == "VALIDATION_INCOMPLETE":
                                 recommendation = "**Research complete. Validation incomplete.**\n\n" + recommendation
-                            publish_markdown(result_path, recommendation + "\n")
-                        checkpoint(state_path, "complete", attempt, str(run.parent / result_path.name))
+                            recommendation_path = layout.recommendation(evidence)
+                            publish_markdown(recommendation_path, recommendation + "\n",
+                                             temporary=recommendation_path.with_suffix(".md.tmp"))
+                        checkpoint(state_path, "complete", attempt, str(layout.solution if solution_only else layout.patch))
                     else:
                         advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"])
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
@@ -401,5 +413,5 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     return 1
                 if not feedback.strip():
                     return 1
-                with (run / "goal.md").open("a") as notes:
+                with layout.goal.open("a") as notes:
                     notes.write(f"\n## Retry {stage} attempt {attempt}\n\n{redact(feedback)}\n")

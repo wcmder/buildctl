@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 import shlex
 
+from .layout import RunLayout
 from . import routing
 from .attempts import solution_build_dir
 from .evidence import ReviewEvidence, requires_readback
 from .handoffs import AGENT_OUTCOMES
-from .runner import checkout_path
 
 
 STAGES = {
@@ -24,6 +24,7 @@ SUMMARY_FIELDS = ("Completed", "Verified", "Outstanding", "Reason", "Impact", "R
 
 
 def instructions(stage, run):
+    layout = RunLayout(run)
     lines = ["Write Markdown. Keep credentials out of all artifacts."]
     if stage in AGENT_OUTCOMES:
         lines.append("Put one of these outcomes alone on line 1: " + ", ".join(AGENT_OUTCOMES[stage]) + ".")
@@ -31,7 +32,7 @@ def instructions(stage, run):
         lines.append('On READY put a nonempty JSON list of acceptance criteria on line 2, e.g. ["Resource exists"]. Keep unchanged criteria stable across revisions. Include dependencies, verification, safe retries and recovery.')
     if stage in {"validate", "review"}:
         lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
-        lines.append(f"Read {run / 'plan.json'}.")
+        lines.append(f"Read {layout.criteria}.")
     return lines
 
 
@@ -82,13 +83,14 @@ def review_instructions(meta, evidence):
 
 
 def prompt_for(stage, run, meta, attempt, evidence):
+    layout = RunLayout(run)
     project = meta["project"]
     solution_only = meta["solution_only"]
-    checkout = checkout_path(run, source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
+    checkout = layout.checkout(source=meta["source"], in_place=meta["in_place"], solution_only=solution_only)
     role = STAGES[stage]
     if solution_only and stage == "build":
         role = "Draft the complete proposed solution in your response. Create all requested deliverables in your current directory. List their absolute paths. Work offline and preserve the source checkout."
-    goal_file = run / "goal.md"
+    goal_file = layout.goal
     goal = goal_file.read_text()
     lines = [
         f"Role: {stage}", role, f"User goal: {goal}",
@@ -100,8 +102,8 @@ def prompt_for(stage, run, meta, attempt, evidence):
         "Still verify required outcomes using permitted methods. Missing access or unavailable tools alone do not waive required proof. "
         "If an accepted criterion requires a prohibited action, report the conflict for replanning.",
         f"Required reading in the checkout: {', '.join(project.get('required_reading', []))}",
-        f"Optional staged references: {run / 'references'}",
-        *(("Skill instructions:", (run / "skill.md").read_text()) if (run / "skill.md").is_file() else ()),
+        f"Optional staged references: {layout.references}",
+        *(("Skill instructions:", layout.skill.read_text()) if layout.skill.is_file() else ()),
     ]
     if meta["solution_only"]:
         lines.append("Builder owns the draft and all deliverables. Validator only checks them and records evidence. Never create or repair deliverables during validation.")
@@ -154,25 +156,25 @@ def prompt_for(stage, run, meta, attempt, evidence):
             lines.append(f"Offline target context: {meta['target']}. Use this canonical identifier for local configuration and reports.")
         lines.append("Validation mode: offline simulation. Use local fixtures and simulated responses. Use any target context in the goal to select the relevant local configuration. Do not search the web, contact external services, or use live credentials.")
     if stage != "research":
-        lines.append(f"Read the research report at {run / 'research.md'}.")
+        lines.append(f"Read the research report at {layout.research}.")
     if stage in {"build", "execute", "validate", "review"}:
-        lines.append(f"Read the accepted plan at {run / 'plan.md'}.")
+        lines.append(f"Read the accepted plan at {layout.plan}.")
     if stage == "build" and attempt > 1:
-        lines.append(f"Inspect the prior check logs or review findings in {run / 'attempts' / str(attempt - 1)}.")
+        lines.append(f"Inspect the prior check logs or review findings in {layout.attempt(attempt - 1)}.")
     if stage in {"research", "plan"} and attempt > 1:
-        prior = run / "attempts" / str(attempt - 1)
+        prior = layout.attempt(attempt - 1)
         lines.append(f"Read the prior review findings, archived research and plan, and relevant check evidence in {prior}. Resolve the findings that triggered this revision while accounting for the current checkout edits.")
     if stage in {"validate", "review"} and solution_only:
         lines.append('For each recoverable UNVERIFIED criterion include "retry_check" in its JSON value with a concrete, permitted check Validator can perform now. Omit the field for unavailable capabilities. Document limitations without treating prohibited checks as outstanding.')
     if stage == "validate" and (evidence / "retry.json").is_file():
-        prior = evidence.parent / str(attempt - 1)
+        prior = layout.attempt(attempt - 1)
         lines.append(f"Read next_action in {prior / 'routing.json'} and the findings in {prior / 'review.json'} when present. Independently verify the cited evidence against the original sources and deliverables.")
     if stage == "validate" and (evidence / "execute.json").is_file():
         lines.append(f"Read {evidence / 'execute.json'} and any execute.md, retry.json, reuse.json or reconciliation.json. Check current target state independently.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
     lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with relevant input cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
     lines.extend(instructions(stage, run))
-    lines.append(f"Checkout: {checkout}. Source configuration root: {meta['source']}. Attempt: {evidence}. Read existing stage reports and JSON outcomes there. Inspect earlier attempts in {run / 'attempts'} for recurring failures.")
+    lines.append(f"Checkout: {checkout}. Source configuration root: {meta['source']}. Attempt: {evidence}. Read existing stage reports and JSON outcomes there. Inspect earlier attempts in {layout.attempts} for recurring failures.")
     if stage == "build" and not solution_only:
         lines.append("Implement and test locally only. Leave all remote operations to Executor.")
     if stage == "validate" and not solution_only:
@@ -185,12 +187,13 @@ def prompt_for(stage, run, meta, attempt, evidence):
     if stage == "review":
         lines.extend(review_instructions(meta, evidence))
     if stage in {"validate", "execute"} and attempt > 1:
-        lines.append(f"Read {evidence.parent / str(attempt - 1) / 'review.md'} if present. Resolve the specific outstanding check using prior evidence and fresh observations.")
+        lines.append(f"Read {layout.attempt(attempt - 1) / 'review.md'} if present. Resolve the specific outstanding check using prior evidence and fresh observations.")
     lines.append("The goal includes follow-ups in chronological order. Apply the latest clarification while preserving earlier requirements.")
     return "\n".join(lines)
 
 
 def summary_prompt(run, meta, evidence, stage, attempt, status, detail):
+    layout = RunLayout(run)
     prompt = f"""Role: summarizer
 Return only one JSON object without code fences. Use exactly these keys with nonempty Markdown string values:
 {json.dumps(SUMMARY_FIELDS)}
@@ -204,11 +207,11 @@ and whether gaps block the recommendation itself or only deployment.
 Recommendation gives the preferred approach and next action. Deliverables lists
 absolute Markdown links to existing outputs, including diagrams and previews.
 Use "None" for an empty list. Never invent checks or claim unobserved results.
-Run {run.parent.name}, attempt {attempt}, outcome {stage}. {detail}
+Run {layout.run_id}, attempt {attempt}, outcome {stage}. {detail}
 Goal: {meta['goal']}
 Mode: {meta.get('check_mode')}. Target: {meta.get('target')}.
 Read the final result or blocker above, the relevant reports in {evidence},
-and the original goal and all follow-ups in {run / "goal.md"}. Use prior attempts for context only.
+and the original goal and all follow-ups in {layout.goal}. Use prior attempts for context only.
 Lead with the answer or blocker. State what changed, what was verified,
 what remains uncertain and the next action if needed. Preserve any incomplete
 validation warning. Distinguish simulation from live evidence. Mention key
@@ -217,7 +220,7 @@ run tests, contact services, use credentials or expose secrets."""
     if meta["solution_only"]:
         build = solution_build_dir(evidence)
         if stage == "complete":
-            prompt += f"\nUse absolute paths to the published files in {run.parent}. The staging subdirectory contains working evidence."
+            prompt += f"\nUse absolute paths to the published files in {layout.root}. The staging subdirectory contains working evidence."
         if build != evidence:
             prompt += f"\nThis attempt reuses the draft at {build / 'build.md'} and deliverables in {build / 'artifacts'}. Include these as current outputs."
     return prompt

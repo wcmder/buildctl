@@ -2,7 +2,8 @@
 
 import shutil
 
-from . import publication, routing
+from .layout import RunLayout
+from . import archival, routing
 from .evidence import record
 from .handoffs import save
 from .runner import archive_existing, redact
@@ -16,11 +17,12 @@ RETRY_BY_STAGE = {stage: route for route, stage in routing.DIRECT_RETRIES.items(
 
 def solution_build_dir(evidence):
     source = record(evidence, "retry").get("build_attempt")
-    return evidence.parent / str(source) if source is not None else evidence
+    return RunLayout.from_attempt(evidence).attempt(source) if source is not None else evidence
 
 
 def archive_research_and_plan(run, attempt):
-    evidence = run / "attempts" / str(attempt)
+    layout = RunLayout(run)
+    evidence = layout.attempt(attempt)
     for name in ("research.md", "plan.md", "research.log", "plan.log", "research.json", "plan.json"):
         if not (run / name).exists():
             continue
@@ -51,16 +53,15 @@ def stage_retry(meta, previous, following, stage):
 
 def prepare_next(meta, previous, stage, feedback=None):
     """Prepare a successor without changing the committed goal or attempt."""
-    run = previous.parent.parent
+    layout = RunLayout.from_attempt(previous)
+    run = layout.staging
     number = int(previous.name)
-    following = previous.parent / str(number + 1)
+    following = layout.attempt(number + 1)
     archive_existing(previous, [following])
     following.mkdir()
     if feedback is not None:
-        if meta["solution_only"] and (run / "solution.md").is_file():
-            shutil.copyfile(run / "solution.md", previous / "solution.md")
         (following / "goal.md.pending").write_text(
-            (run / "goal.md").read_text() + f"\n## Follow-up after attempt {number}\n\n{redact(feedback)}\n"
+            layout.goal.read_text() + f"\n## Follow-up after attempt {number}\n\n{redact(feedback)}\n"
         )
         save(following, "follow-up", "USER_INPUT", source_attempt=number, next_stage=stage)
     if stage in RETRY_BY_STAGE:
@@ -69,15 +70,14 @@ def prepare_next(meta, previous, stage, feedback=None):
         archive_research_and_plan(run, number)
 
 
-def publish_goal(run, evidence, solution_only):
+def publish_goal(run, evidence):
     """Publish only after checkpoint. Rename last so cleanup can be repeated."""
+    layout = RunLayout(run)
     pending = evidence / "goal.md.pending"
     if pending.is_file():
-        publication.archive(run, evidence.parent / str(int(evidence.name) - 1))
-        if solution_only:
-            (run / "solution.md").unlink(missing_ok=True)
-        (run.parent / "summary.md").unlink(missing_ok=True)
-        pending.replace(run / "goal.md")
+        archival.archive(layout, layout.attempt(int(evidence.name) - 1))
+        layout.summary.unlink(missing_ok=True)
+        pending.replace(layout.goal)
 
 
 def publish_review(evidence, report):
@@ -93,10 +93,11 @@ def prepare_stage(meta, evidence, stage):
     """Archive artifacts that could have been staged before a failed checkpoint."""
     pending = []
     if stage == "review":
-        pending = [evidence.parent / str(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
+        pending = [RunLayout.from_attempt(evidence).attempt(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
                    evidence / "review.md", evidence / "review.pending.md", evidence / "review.log"]
         if meta["solution_only"]:
-            pending.extend(evidence.parent.parent / name for name in ("solution.md", "solution.md.tmp"))
+            snapshot = RunLayout.recommendation(evidence)
+            pending.extend((snapshot, snapshot.with_suffix(".md.tmp")))
     if stage == "verify":
         pending.extend(evidence / name for name in VERIFICATION_FILES)
     if not meta["solution_only"] and meta["check_mode"] == "live" and stage in {"plan", "verify"}:

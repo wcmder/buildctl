@@ -1,17 +1,21 @@
 """Publish independent final files from a committed staging attempt."""
 
-from pathlib import Path
+import os
 import shutil
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from . import markdown_links
 from .evidence import record
 from .handoffs import save
+from .layout import RunLayout
 
 
 def destinations(run, evidence, build):
     """Keep the Builder's detailed design separate from the reviewed solution."""
+    layout = RunLayout(run)
     if build is None:
-        return {evidence / "patch.diff": run.parent / "patch.diff"}
+        return {evidence / "patch.diff": layout.patch}
     entries = sorted((build / "artifacts").iterdir())
     reserved = {"summary.md", "solution.md", "staging", "summary.md.tmp"}
     used = reserved.union(p.name.casefold() for p in entries)
@@ -23,52 +27,72 @@ def destinations(run, evidence, build):
             while name.casefold() in used:
                 name = "builder-" + name
             used.add(name.casefold())
-        result[source] = run.parent / name
-    result[run / "solution.md"] = run.parent / "solution.md"
+        result[source] = layout.root / name
+    recommendation = layout.recommendation(evidence)
+    if recommendation.is_symlink() or not recommendation.is_file():
+        raise ValueError(f"Restore the accepted recommendation at {recommendation} before resuming")
+    result[recommendation] = layout.solution
     return result
 
 
-def public_links(text, files):
-    for source, target in sorted(files.items(), key=lambda pair: -len(str(pair[0]))):
-        text = text.replace(str(source), str(target))
-    return text
+def inventory(files):
+    """Walk real directories in parent-first order without traversing links."""
+    for source, target in files.items():
+        directory = not source.is_symlink() and source.is_dir()
+        yield source, target, directory
+        if directory:
+            yield from inventory({child: target / child.name for child in sorted(source.iterdir())})
 
 
 def publish(run, evidence, build):
-    """Record ownership before copying so interrupted publication can resume."""
+    """Record ownership first, then restore only missing files on each resume."""
+    layout = RunLayout(run)
     files = destinations(run, evidence, build)
-    names = [target.name for target in files.values()]
+    entries = list(inventory(files))
+    manifest = {str(dst.relative_to(layout.root)): "directory" if directory else "file"
+                for _, dst, directory in entries}
     marker = record(evidence, "publication")
     if not marker:
-        for target in files.values():
-            if target.exists() or target.is_symlink():
+        shared = []
+        for _, target, directory in entries:
+            if directory and not target.is_symlink() and target.is_dir():
+                shared.append(str(target.relative_to(layout.root)))
+            elif target.exists() or target.is_symlink():
                 raise ValueError(f"Move the existing {target} aside and resume to publish final files")
-        save(evidence, "publication", "READY", names=names)
-    elif marker["names"] != names:
+        save(evidence, "publication", "READY", entries=manifest, shared=shared)
+    elif marker.get("entries") != manifest:
         raise ValueError("Published file list differs from the accepted attempt")
-    for source, target in files.items():
-        if target.exists() or target.is_symlink():
-            continue
-        with TemporaryDirectory(dir=run) as folder:
-            temp = Path(folder) / target.name
+
+    with TemporaryDirectory(dir=run) as folder:
+        for source, target, directory in entries:
+            if directory:
+                if target.is_symlink() or (target.exists() and not target.is_dir()):
+                    raise ValueError(f"Expected a real directory at {target}. Move the conflict aside and resume.")
+                target.mkdir(exist_ok=True)
+                continue
             if source.is_symlink():
-                temp.symlink_to(public_links(str(source.resolve()), files))
-            elif source.is_dir():
-                shutil.copytree(source, temp, symlinks=True)
-            elif source == run / "solution.md":
-                temp.write_text(public_links(source.read_text(), files))
+                resolved = source.resolve(strict=True)
+                dest = files.get(resolved)
+                if dest is None:
+                    top = next((parent for parent in resolved.parents if parent in files), None)
+                    if top is None:
+                        raise ValueError(f"Link outside published files: {source}")
+                    dest = files[top] / resolved.relative_to(top)
+                relative = os.path.relpath(dest, target.parent)
+                if target.is_symlink() and os.readlink(target) == relative:
+                    continue
+                if not target.exists() and not target.is_symlink():
+                    target.symlink_to(relative)
+                    continue
+            elif target.is_file() and not target.is_symlink():
+                continue
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"Conflicting published file at {target}. Move it aside and resume.")
+            temp = Path(folder) / "copy"
+            if source == layout.recommendation(evidence):
+                temp.write_text(markdown_links.render(source.read_text(), files))
             else:
                 shutil.copy2(source, temp)
-            temp.rename(target)
-
-
-def archive(run, previous):
-    """Keep user edits and remove only files owned by the previous publication."""
-    for name in record(previous, "publication").get("names", []):
-        if Path(name).name != name or name in {"", "..", "staging"}:
-            raise ValueError("Invalid published filename")
-        path = run.parent / name
-        if path.exists() or path.is_symlink():
-            folder = previous / "published"
-            folder.mkdir(exist_ok=True)
-            path.rename(folder / name)
+            # Linking a finished temporary copy never replaces a concurrent edit.
+            os.link(temp, target)
+            temp.unlink()

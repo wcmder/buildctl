@@ -26,6 +26,10 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | Path | Responsibility |
 | --- | --- |
 | `buildctl/cli.py` | Command-line setup, project loading, user input and run initialization. |
+| `buildctl/layout.py` | RunLayout resolves run IDs, staging paths, worktrees, state, attempts, terminal paths and public outputs. |
+| `buildctl/markdown_links.py` | Resolve local Markdown destinations, map publication and evidence paths, and encode links relative to the destination document. |
+| `buildctl/publication.py` | Map accepted files to public names, inventory nested outputs, snapshot the recommendation and recover missing files individually. |
+| `buildctl/archival.py` | Archive only recorded deliverables after a committed follow-up, preserving edits and unrelated files. |
 | `buildctl/workflow.py` | Dispatch stages, manage the run lock, commit checkpoints, resume interrupted runs and publish results. |
 | `buildctl/prompts.py` | Assemble agent instructions, report formats and guidance for eligible Reviewer verdicts. |
 | `buildctl/evidence.py` | Read saved reports and share them within one decision, including history for budgets and loop detection. |
@@ -54,6 +58,8 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 ## Workflow contracts
 
+Use `RunLayout` for paths shared by initialization, dispatch, prompts and recovery. Resolve the state directory and run ID once at CLI entry. Keep path calculations free of filesystem mutations. The staging directory is the internal workflow base. Only publication and summary rendering produce final documents. Create the isolated implementation worktree at its final location before dispatch.
+
 ### Implementation
 
 - Offline runs follow Researcher → Planner → Builder → Collect → Verify → Reviewer.
@@ -66,7 +72,7 @@ Builder edits the checkout offline. Verify always runs offline. Only Executor ma
 
 With a checkout, runs follow Researcher → Planner → Builder → Validator → Collect → Reviewer. Standalone runs skip Collect.
 
-Keep workflow state, research, plans, logs, references, the backing Git repository and all attempts under `runs/RUN_ID/staging/`. Create the isolated implementation worktree directly at `runs/RUN_ID/workspace/` and use that path for every stage and resume. In-place implementation edits the source checkout. Advisory checkouts stay under `staging/workspace/`. After the completion checkpoint, publish independent files directly in `runs/RUN_ID/`. For advisory runs, check the accepted Builder fingerprint and follow `retry.json` to the source attempt. Publish the reviewed `solution.md` and the deliverables, naming the Builder’s own `solution.md` copy `design.md` when available. For implementation runs publish `patch.diff`. Record published names in the attempt’s `publication.json`. Resume restores missing copies. A committed follow-up archives previous copies in the previous attempt’s `published/` directory. Only the summary is published for blocked runs.
+Keep workflow state, research, plans, logs, references, the backing Git repository and all attempts under `runs/RUN_ID/staging/`. Create the isolated implementation worktree directly at `runs/RUN_ID/workspace/` and use that path for every stage and resume. In-place implementation edits the source checkout. Advisory checkouts stay under `staging/workspace/`. After the completion checkpoint, publish independent files directly in `runs/RUN_ID/`. For advisory runs, check the accepted Builder fingerprint and follow `retry.json` to the source attempt. Save the reviewed recommendation in the accepted attempt before the completion checkpoint. Use that snapshot for initial publication and recovery of the public `solution.md`. Publish the deliverables, naming the Builder’s own `solution.md` copy `design.md` when available. For implementation runs publish `patch.diff`. Before copying, record every relative file and directory and any shared directories in the attempt’s `publication.json`. Resume restores individual missing descendants without overwriting existing edits. A conflicting path type stops publication. A committed follow-up moves owned files into the previous attempt’s `published/` directory before replacing the goal. Keep unrelated files and shared directories in place. Interrupted publication and archival can both be retried. Only the summary is published for blocked runs.
 
 When present, the target checkout supplies evidence. Builder drafts the recommendation and creates deliverables in the attempt’s `artifacts/` directory. Review routes defects back to Builder with `CHANGES_REQUESTED`. Validator uses a separate scratch directory for experiments and any authorized read-only live checks. Review can request further research or a revised plan. A passing review produces `solution.md` in the run folder. This workflow skips implementation patch capture and automatic manifest check execution.
 
@@ -117,7 +123,7 @@ Offline disables web tools and shell networking. Live enables public research an
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
-Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available. Publish summary Markdown only after validating the seven sections. Never write raw model output to either summary Markdown path.
+Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Root summary links refer to the current published files. Historical summary links refer to the accepted Builder originals, the attempt’s recommendation snapshot or its captured patch. A later publication with identical filenames must not change those links. Interpret relative summary destinations from the run root. Decode local path components before mapping and encode the resulting relative paths once. Preserve query strings, fragments, external URLs, code examples and surrounding prose. Each terminal attempt retains `summary.md`, `summary.log` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available. Publish summary Markdown only after validating the seven sections. Never write raw model output to either summary Markdown path.
 
 ### Transition and recovery rules
 
@@ -180,6 +186,6 @@ For changes to core logic, use the relevant tests as a starting point.
 | --- | --- |
 | Verdict or prompt | Compare permitted verdicts with prompt guidance and reject stale evidence after dispatch in `tests/test_evidence.py`. |
 | Routing or retries | Check workflow modes, repeated observations, escalation, budget exhaustion and manual follow-ups in `tests/test_routing.py` and `tests/test_workflow.py`. |
-| Checkpoints or artifacts | Interrupt before and after commits. Verify resume, evidence preservation and absence of duplicate execution in `tests/test_attempts.py` and `tests/test_workflow.py`. |
+| Checkpoints or artifacts | Exercise nested recovery and historical links in `tests/test_publication.py`. Interrupt before and after commits. Verify resume, evidence preservation and absence of duplicate execution in `tests/test_attempts.py` and `tests/test_workflow.py`. |
 
 Update the README when commands, prompts, defaults, workflows, or artifact locations change. Keep this document aligned with the engine's responsibilities and the multi-vendor design rules.

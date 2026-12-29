@@ -676,6 +676,21 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             agent.assert_not_called()
         self.assertIn("Status — BLOCKED", report.read_text())
 
+    def test_summary_recovery_leaves_unrelated_temporary_files_alone(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "PASS", "PASS\nAdvice"), 0)
+        root = self.run_dir.parent
+        sibling = root / "summary.md.tmp"
+        sibling.write_text("local notes")
+        summary = root / "summary.md"
+        expected = summary.read_bytes()
+        summary.unlink()
+        with patch.object(workflow, "agent", side_effect=AssertionError("unexpected replay")):
+            self.assertEqual(self.execute(), 0)
+        self.assertEqual(summary.read_bytes(), expected)
+        self.assertEqual(sibling.read_text(), "local notes")
+
     def test_resume_repairs_invalid_utf8_in_both_summary_copies(self):
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("sources", "BLOCKED"), 1)
@@ -746,6 +761,25 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
         self.args.max_revisions = limit
         cli.initialize(self.args, self.run_dir)
+
+    def test_resume_restores_only_the_accepted_recommendation(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "PASS", "PASS\nReviewed"), 0)
+        public = self.run_dir.parent / "solution.md"
+        snapshot = self.run_dir / "attempts/1/solution.md"
+        shared = self.run_dir / "solution.md"
+        with patch.object(workflow, "agent", side_effect=AssertionError("unexpected replay")):
+            for contents in ("unreviewed", None):
+                with self.subTest(shared=contents):
+                    if contents is None:
+                        shared.unlink(missing_ok=True)
+                    else:
+                        shared.write_text(contents)
+                    public.unlink()
+                    self.assertEqual(workflow.execute(self.run_dir), 0)
+                    self.assertEqual(public.read_text(), "Reviewed\n")
+                    self.assertEqual(snapshot.read_text(), public.read_text())
 
     def test_partial_solution_write_never_publishes_truncated_result(self):
         self.args.solution_only = True

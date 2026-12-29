@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from .layout import RunLayout
 from .evidence import ReviewEvidence, execution, record
 from .handoffs import report_lines, save, unresolved
 from .verification import matches_verification
@@ -83,7 +84,8 @@ def after_plan(meta, evidence, workspace, snapshot_tree):
     """Reuse only a successful live readback path with unchanged criteria."""
     if meta["solution_only"] or meta["check_mode"] != "live" or (evidence / "follow-up.json").exists():
         return "build"
-    previous = evidence.parent / str(int(evidence.name) - 1)
+    layout = RunLayout.from_attempt(evidence)
+    previous = layout.attempt(int(evidence.name) - 1)
     route = record(previous, "routing")
     if (route.get("requested") != "VALIDATION_REQUIRED" or route.get("outcome") != "RESEARCH_REQUIRED"
             or execution(previous) not in {"SUCCEEDED", "COMPLETED"}):
@@ -91,7 +93,7 @@ def after_plan(meta, evidence, workspace, snapshot_tree):
     if not matches_verification(workspace, previous, snapshot_tree()):
         raise ValueError("Checkout changed during readback escalation. Restore the verified files before resuming.")
     old = record(previous, "plan").get("criteria")
-    current = record(evidence.parent.parent, "plan").get("criteria")
+    current = record(layout.staging, "plan").get("criteria")
     return "validate" if old and old == current else "build"
 
 
@@ -99,9 +101,10 @@ def after_verify(meta, evidence, passed):
     """After fresh verification, reuse only the latest matching successful operation."""
     if not passed or meta["check_mode"] != "live":
         return "review", None
+    layout = RunLayout.from_attempt(evidence)
     current = record(evidence, "verify")
     for number in range(int(evidence.name) - 1, 0, -1):
-        previous = evidence.parent / str(number)
+        previous = layout.attempt(number)
         if not (previous / "execute.json").exists():
             continue
         if execution(previous) not in {"SUCCEEDED", "COMPLETED"}:
