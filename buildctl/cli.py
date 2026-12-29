@@ -16,7 +16,7 @@ import tomllib
 from uuid import uuid4
 
 from .layout import RunLayout
-from . import publication, routing
+from . import attempts, publication, routing
 from . import gateway
 from .runner import AGENT_ROLES, git, redact, sensitive_name
 from .storage import initialize_state, read_checkpoint, read_origins, read_state
@@ -203,6 +203,7 @@ def initialize(args, run):
         metadata["backend_gw"] = args.backend_gw
     layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n")
     initialize_state(layout.state)
+    attempts.sync_public_goal(layout, layout.attempt(1))
 
 
 def prompt_check_mode(*, standalone):
@@ -222,8 +223,6 @@ def prompt_run(args):
         raise ValueError("provide a goal")
     if args.workspace is None:
         return
-    if args.check_mode is None:
-        args.check_mode = prompt_check_mode(standalone=False)
     if args.check_mode == "live":
         target = args.target or input("Live target: ").strip()
         if not target:
@@ -382,13 +381,8 @@ def main():
                 start.error("provide --workspace or use --solution-only or --research-only")
             if args.in_place is not None or args.ref or args.target is not None:
                 start.error("checkout options and --target require --workspace")
-            if args.interactive and not args.research_only and args.check_mode is None:
-                try:
-                    args.check_mode = prompt_check_mode(standalone=True)
-                except (EOFError, KeyboardInterrupt):
-                    print("buildctl: cancelled before creating a run", file=sys.stderr)
-                    return 130
-            args.check_mode = args.check_mode or "live"
+            if args.research_only or not args.interactive:
+                args.check_mode = args.check_mode or "live"
             args.in_place = False
         elif args.skill:
             start.error("--skill is for standalone research. Configure workspace skills in the manifest")
@@ -423,6 +417,8 @@ def main():
                         print("buildctl: cancelled before creating a run", file=sys.stderr)
                         return 1
                     args.in_place = False
+                if args.check_mode is None:
+                    args.check_mode = prompt_check_mode(standalone=workspace is None)
                 if workspace:
                     display(f"Workspace: {workspace}")
                     print(f"Checkout:  {'in-place' if args.in_place else 'isolated'}")

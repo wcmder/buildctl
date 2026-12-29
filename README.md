@@ -286,6 +286,8 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 
 ## CLI reference
 
+Interactive runs ask for offline or live checks before the goal. Set `--read-only-check` or `--live-check` to skip the choice. `--research-only` selects live public web research automatically.
+
 | Command | What it does |
 | --- | --- |
 | `buildctl run --workspace PATH` | Start a new run. Interactive setup asks for the goal and check mode when omitted. |
@@ -379,7 +381,7 @@ For solution-only runs, `validate.json` records a fingerprint of the Builder dra
 
 ### Implementation checkout requirements
 
-Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`.
+Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Interpreter links in `.venv/bin` can point to the external executable declared in `.venv/pyvenv.cfg`, and verification fingerprints that executable too. Other external links require an isolated checkout or removal. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`.
 
 Broken links, links outside the checkout, links into Git metadata and special files stop verification. If an ignored virtual environment links to an external interpreter, use `--isolated` or move the environment outside the checkout. A separate source configuration directory, system tools and remote state are outside the checkout fingerprint.
 
@@ -413,6 +415,7 @@ Runs are stored under `.buildctl/runs/RUN_ID/` by default. Use `buildctl status 
 
 | File or folder | Purpose |
 | --- | --- |
+| `goal.md` | Copy of the original goal and committed follow-ups. Buildctl refreshes it from `staging/goal.md` on resume. |
 | `summary.md` | Latest completion or blocker summary. |
 | `solution.md` | Reviewed recommendation for a completed advisory run. |
 | Diagrams, documents and supporting files | Published from the accepted Builder attempt. Nested folders stay together. Builder deliverables named `architecture-solutions.md` or `solution.md` are published as `design.md` when available. |
@@ -432,7 +435,7 @@ SQLite records which attempt produced the current research and plan. Later agent
 | --- | --- |
 | `run.json` | Saved goal, source path, starting commit, resolved per-role models, project settings, check mode, workflow, and revision budget. |
 | `state.sqlite` | Current stage, attempt origins, report owners and status detail used by `status` and `resume`. |
-| `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
+| `goal.md` | Authoritative goal and committed follow-ups. The run-root copy is for reference. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |
 | `attempts/` | Reports and evidence grouped by attempt number. |

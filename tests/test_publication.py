@@ -38,6 +38,14 @@ class Publication(unittest.TestCase):
         destinations = publication.destinations(self.run, self.first, self.first)
         self.assertEqual(destinations[source], self.root / source.name)
 
+    def test_goal_filename_is_reserved_for_the_run_copy(self):
+        source = self.source / "goal.md"
+        source.write_text("Builder deliverable")
+        destinations = publication.destinations(self.run, self.first, self.first)
+        self.assertEqual(destinations[source], self.root / "builder-goal.md")
+        (self.first / "publication.json").write_text('{"entries":{"goal.md":"file"}}')
+        self.assertEqual(publication.destinations(self.run, self.first, self.first)[source], self.root / "goal.md")
+
     def test_restore_missing_child_keeps_user_edits(self):
         (self.images / "map.svg").unlink()
         (self.images / "key.svg").write_text("edited")

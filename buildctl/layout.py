@@ -45,6 +45,10 @@ class RunLayout:
         return evidence / "solution.md"
 
     @property
+    def public_goal(self):
+        return self.root / "goal.md"
+
+    @property
     def summary(self):
         return self.root / "summary.md"
 

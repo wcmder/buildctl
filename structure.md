@@ -59,7 +59,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 ## Workflow contracts
 
-Use `RunLayout` for paths shared by initialization, dispatch, prompts and recovery. Resolve the state directory and run ID once at CLI entry. Keep path calculations free of filesystem mutations. The staging directory is the internal workflow base. Only publication and summary rendering produce final documents. Create the isolated implementation worktree at its final location before dispatch.
+Use `RunLayout` for paths shared by initialization, dispatch, prompts and recovery. Resolve the state directory and run ID once at CLI entry. Keep path calculations free of filesystem mutations. The staging directory is the internal workflow base. Only publication and summary rendering produce final documents. Mirror the committed goal at the run root during initialization and resume, keeping the staging copy authoritative. Create the isolated implementation worktree at its final location before dispatch.
 
 ### Implementation
 
@@ -140,7 +140,7 @@ See the [architecture review and transition table](docs/architecture.md) for the
 - Build Reviewer guidance from `routing.allowed_verdicts`. Use the outcome definitions in `handoffs.py` for both role instructions and report parsing.
 - Scope each `ReviewEvidence` instance to one prompt or decision. Read fresh evidence after each agent call and on resume. Always check the physical checkout and Git tree at verification boundaries.
 - Before resuming or committing a follow-up, check the routing decisions for all reviewed attempts, including whether the saved destination agrees with the effective outcome. If a decision is missing or invalid, restore the identified routing.json from the original evidence. Planner blockers and execution holds have no review decision. Confirm the originating stage in SQLite. Pending independent readback of an uncertain live operation runs first.
-- Prepare successor evidence under the run lock through `attempts.py`. Stage feedback before committing the next attempt in SQLite. Publish the updated goal only after that commit. A directory alone never establishes the active attempt.
+- Prepare successor evidence under the run lock through `attempts.py`. Stage feedback before committing the next attempt in SQLite. Publish the updated staging goal and refresh its public copy only after that commit. A directory alone never establishes the active attempt.
 - Before repeating a stage, archive incomplete outputs under `history/` and preserve its inputs. Keep superseded structured reports alongside their Markdown and logs. Preserve Executor’s provisional `UNKNOWN` marker during dispatch. Repeated cleanup must be safe even when the previous copy stopped before writing `retry.json`. Reverification keeps Builder output.
 - Apply the same readback validation on receipt and recovery. Verify saved reconciliation against the original Validator report and structured handoff. Missing or inconsistent observations leave the operation uncertain and must never authorize execution or completion.
 - Record possible Executor dispatch in SQLite atomically with the pre-write validation checkpoint. Distinguish direct dispatch from inherited execution results. Never infer that an operation did not run from a missing file. Require independent readback on missing or contradictory execution evidence before allowing a write.

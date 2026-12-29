@@ -9,10 +9,30 @@ from pathlib import Path
 import stat
 
 
+def venv_interpreter(root):
+    """Find the external Python executable recorded by a standard root venv."""
+    config = root / ".venv/pyvenv.cfg"
+    if config.is_symlink() or config.parent.is_symlink() or not config.is_file():
+        return None
+    for line in config.read_text(errors="replace").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() != "executable":
+            continue
+        executable = Path(value.strip())
+        if executable.is_absolute() and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", executable.name):
+            try:
+                target = executable.resolve(strict=True)
+                return target if not target.is_relative_to(root) else None
+            except (OSError, RuntimeError):
+                return None
+    return None
+
+
 def checkout_digest(workspace, *, exclude_git=True):
     """Hash file contents and modes, including ignored files, without staging them."""
     root = workspace.resolve(strict=True)
     digest = hashlib.sha256()
+    interpreter = venv_interpreter(root) if exclude_git else None
     # Reuse one buffer per traversal while still reading every file in full.
     buffer = memoryview(bytearray(256 * 1024))
 
@@ -41,11 +61,21 @@ def checkout_digest(workspace, *, exclude_git=True):
                     target = path.resolve(strict=True)
                 except (OSError, RuntimeError) as error:
                     raise ValueError(f"Cannot verify link {path}: {error}") from error
-                if not target.is_relative_to(root) or (exclude_git and target.is_relative_to(root / ".git")):
-                    raise ValueError(f"Link outside verified checkout: {path}. Use an isolated checkout or remove the link.")
-                # The referent is covered by the regular traversal, even if ignored.
                 record(os.fsencode(os.readlink(name, dir_fd=fd)))
-                record(os.fsencode(target.relative_to(root)))
+                if target.is_relative_to(root) and not (exclude_git and target.is_relative_to(root / ".git")):
+                    # The referent is covered by the regular traversal, even if ignored.
+                    record(os.fsencode(target.relative_to(root)))
+                elif target == interpreter and relative == Path(".venv/bin"):
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    with os.fdopen(os.open(target, flags), "rb") as stream:
+                        executable = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(executable.st_mode) or not executable.st_mode & 0o111:
+                            raise ValueError(f"Invalid virtual-environment interpreter: {target}")
+                        record(os.fsencode(target))
+                        record(str(executable.st_mode).encode())
+                        record(hashlib.file_digest(stream, "sha256").digest())
+                else:
+                    raise ValueError(f"Link outside verified checkout: {path}. Use an isolated checkout or remove the link.")
             elif stat.S_ISREG(info.st_mode):
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                 with os.fdopen(os.open(name, flags, dir_fd=fd), "rb", buffering=0) as stream:

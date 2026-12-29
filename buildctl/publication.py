@@ -19,9 +19,11 @@ def destinations(run, evidence, build):
     if build is None:
         return {evidence / "patch.diff": layout.patch}
     entries = sorted((build / "artifacts").iterdir())
-    reserved = {"summary.md", "solution.md", "staging", "summary.md.tmp"}
-    used = reserved.union(p.name.casefold() for p in entries)
     previous_entries = record(evidence, "publication").get("entries", {})
+    reserved = {"summary.md", "solution.md", "staging", "summary.md.tmp"}
+    if "goal.md" not in previous_entries:
+        reserved.add("goal.md")
+    used = reserved.union(p.name.casefold() for p in entries)
     result = {}
     for source in entries:
         name = source.name

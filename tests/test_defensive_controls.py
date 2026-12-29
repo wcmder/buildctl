@@ -111,6 +111,23 @@ class CheckoutVerification(unittest.TestCase):
         self.file.chmod(0o755)
         self.assertFalse(matches_verification(self.workspace, self.root, tree))
 
+    def test_checkout_fingerprints_declared_virtualenv_interpreter(self):
+        interpreter = self.root / "python3.14"
+        interpreter.write_bytes(b"first")
+        interpreter.chmod(0o755)
+        virtualenv = self.workspace / ".venv"
+        bin_dir = virtualenv / "bin"
+        bin_dir.mkdir(parents=True)
+        (virtualenv / "pyvenv.cfg").write_text(f"executable = {interpreter}\n")
+        (bin_dir / "python3.14").symlink_to(interpreter)
+        (bin_dir / "python").symlink_to("python3.14")
+        first = checkout_digest(self.workspace)
+        interpreter.write_bytes(b"second")
+        self.assertNotEqual(checkout_digest(self.workspace), first)
+        (self.workspace / "unrelated").symlink_to(interpreter)
+        with self.assertRaisesRegex(ValueError, "outside verified checkout"):
+            checkout_digest(self.workspace)
+
     def test_external_and_missing_links_stop_verification(self):
         link = self.workspace / "link"
         link.symlink_to(self.root)

@@ -89,7 +89,7 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 run = root / Path(result.stdout.split("complete: ")[-1].strip()).parent
                 self.assertIn(f"Final files: runs/{run.name}/", result.stdout)
-                self.assertEqual({p.name for p in run.iterdir()}, {"staging", "solution.md", "summary.md"})
+                self.assertEqual({p.name for p in run.iterdir()}, {"goal.md", "staging", "solution.md", "summary.md"})
                 self.assertEqual((run / "solution.md").read_text().strip(), "Recommendation")
                 self.assertIn("## Verified", (run / "summary.md").read_text())
                 self.assertTrue(json.loads((run / "staging/run.json").read_text())["standalone"])
@@ -129,6 +129,39 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
         with self.assertRaises(ValueError):
             resolve_models({"models": {"verify": "invalid"}})
 
+    def test_interactive_check_mode_precedes_goal(self):
+        from buildctl import cli
+        from unittest.mock import patch
+
+        cases = (
+            (["--workspace", "."], ["1", ""], ["check mode", "goal", "target"]),
+            (["--solution-only", "--workspace", "."], ["2", "lab"], ["check mode", "goal", "target"]),
+            (["--solution-only"], ["1"], ["check mode", "goal"]),
+            (["--solution-only", "--live-check"], [], ["goal"]),
+            (["--research-only"], [], ["goal"]),
+        )
+        for flags, inputs, expected in cases:
+            argv = ["buildctl", "run", "--interactive", *flags]
+            if "--workspace" in flags:
+                argv.extend(["--isolated", "--project", "projects/versa.toml"])
+            order = []
+            answers = iter(inputs)
+
+            def input_value(prompt):
+                order.append("check mode" if prompt.startswith("Check mode") else "target")
+                return next(answers)
+
+            def goal_value(prompt):
+                order.append("goal")
+                return "inspect"
+
+            with self.subTest(flags=flags), patch.object(sys, "argv", argv), \
+                    patch("builtins.input", side_effect=input_value), \
+                    patch.object(cli, "prompt_multiline", side_effect=goal_value), \
+                    patch.object(cli, "initialize"), patch.object(cli, "execute", return_value=0):
+                self.assertEqual(cli.main(), 0)
+                self.assertEqual(order, expected)
+
     def test_interactive_solution_mode_selection(self):
         from buildctl import cli
         from unittest.mock import patch
@@ -143,7 +176,7 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
             (["--research-only"], [], "live"),
         ]
         for flags, answers, mode in cases:
-            argv = ["buildctl", "run", "--interactive", "--goal", "inspect", "--name", "aws-vpngw", *flags]
+            argv = ["buildctl", "run", "--interactive", "--goal", "inspect", "--name", "awsvpngw", *flags]
             with self.subTest(flags=flags, mode=mode), patch.object(sys, "argv", argv), \
                     patch("builtins.input", side_effect=answers) as prompt, \
                     patch.object(cli, "initialize") as initialize, patch.object(cli, "execute", return_value=0):

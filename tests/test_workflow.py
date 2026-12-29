@@ -653,14 +653,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                              f"PASS\n[Design]({source / 'solution.md'})")
         self.assertEqual(self.execute(), 0)
         self.assertEqual({p.name for p in root.iterdir()},
-                         {"solution.md", "summary.md", "design.md", "diagram.svg", "assets", "staging"})
+                         {"goal.md", "solution.md", "summary.md", "design.md", "diagram.svg", "assets", "staging"})
         self.assertEqual((root / "solution.md").read_text().strip(), f"[Design]({root / 'design.md'})")
         self.assertEqual((root / "design.md").read_text(), "Detailed comparison")
         self.assertEqual((root / "assets/data.json").read_text(), "{}")
         (root / "diagram.svg").write_text("edited")
         with patch.object(workflow, "prompt_multiline", side_effect=["Revise plan", ""]):
             self.assertEqual(self.execute("BLOCKED", interactive=True), 1)
-        self.assertEqual({p.name for p in root.iterdir()}, {"summary.md", "staging"})
+        self.assertEqual({p.name for p in root.iterdir()}, {"goal.md", "summary.md", "staging"})
         self.assertEqual((source.parent / "published/diagram.svg").read_text(), "edited")
         self.assertEqual((source / "diagram.svg").read_text(), "<svg/>")
 
@@ -2179,6 +2179,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_follow_up_recovers_after_checkpoint(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
+        public = self.run_dir.parent / "goal.md"
+        original_goal = (self.run_dir / "goal.md").read_bytes()
+        self.assertEqual(public.read_bytes(), original_goal)
         self.execute("sources", "READY", "draft", "validated", "PASS\nFirst solution")
         checkpoint = workflow.checkpoint
 
@@ -2189,7 +2192,12 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         with patch.object(workflow, "prompt_multiline", return_value="Revise plan"), \
                 patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute(interactive=True)
+        self.assertEqual(public.read_bytes(), original_goal)
         self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(public.read_bytes(), (self.run_dir / "goal.md").read_bytes())
+        public.unlink()
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(public.read_bytes(), (self.run_dir / "goal.md").read_bytes())
         self.assertEqual((self.run_dir / "goal.md").read_text().count("Revise plan"), 1)
         self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertIn("Attempt 2", (self.run_dir.parent / "summary.md").read_text())
@@ -2255,7 +2263,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
 
         with patch.object(self, "fake_agent", edit):
             self.assertEqual(self.execute("sources", "READY", "built", "PASS"), 0)
-        self.assertEqual({p.name for p in self.run_dir.parent.iterdir()}, {"staging", "workspace", "patch.diff", "summary.md"})
+        self.assertEqual({p.name for p in self.run_dir.parent.iterdir()}, {"goal.md", "staging", "workspace", "patch.diff", "summary.md"})
         self.assertFalse((self.run_dir / "workspace").exists())
         self.assertEqual(Path(runner.git(checkout, "rev-parse", "--show-toplevel").decode().strip()), checkout)
         self.assertEqual((checkout / "example.py").read_text(), "value = 'committed'")

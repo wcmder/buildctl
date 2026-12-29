@@ -1,6 +1,8 @@
 """Stage and recover attempt artifacts under the run lock. SQLite commits the route."""
 
+from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 
 from .layout import RunLayout
 from . import archival, routing
@@ -91,6 +93,21 @@ def prepare_next(meta, previous, stage, feedback=None):
         stage_retry(meta, previous, following, stage)
 
 
+def sync_public_goal(layout, evidence):
+    """Repair the run-root copy without using it as workflow input."""
+    if "goal.md" in record(evidence, "publication").get("entries", {}):
+        # An earlier run may already have published a Builder file with this name.
+        return
+    goal = layout.goal.read_bytes()
+    target = layout.public_goal
+    if not target.is_symlink() and target.is_file() and target.read_bytes() == goal:
+        return
+    with TemporaryDirectory(dir=layout.staging) as temporary:
+        staged = Path(temporary) / target.name
+        staged.write_bytes(goal)
+        staged.replace(target)
+
+
 def publish_goal(run, evidence):
     """Publish only after checkpoint. Rename last so cleanup can be repeated."""
     layout = RunLayout(run)
@@ -99,6 +116,7 @@ def publish_goal(run, evidence):
         archival.archive(layout, layout.attempt(int(evidence.name) - 1))
         layout.summary.unlink(missing_ok=True)
         pending.replace(layout.goal)
+    sync_public_goal(layout, evidence)
 
 
 def publish_review(evidence, report):
