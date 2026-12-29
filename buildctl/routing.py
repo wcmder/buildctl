@@ -201,7 +201,7 @@ def check_direct_retry(meta, evidence, manual_attempts, last, identity):
         raise ValueError(f"Execution retry no longer eligible. Check the original evidence in {previous}")
 
 
-def after_plan(meta, evidence, workspace, snapshot_tree, *, manual=False):
+def after_plan(meta, evidence, workspace, snapshot_tree, *, previous_plan, manual=False):
     """Reuse only a successful live readback path with unchanged criteria."""
     if meta["solution_only"] or meta["check_mode"] != "live" or manual:
         return "build"
@@ -213,8 +213,7 @@ def after_plan(meta, evidence, workspace, snapshot_tree, *, manual=False):
         return "build"
     if not matches_verification(workspace, previous, snapshot_tree()):
         raise ValueError("Checkout changed during readback escalation. Restore the verified files before resuming.")
-    # The shared link still identifies the prior plan until the checkpoint commits.
-    old = record(layout.staging, "plan").get("criteria")
+    old = record(previous_plan, "plan").get("criteria") if previous_plan is not None else None
     current = record(evidence, "plan").get("criteria")
     return "validate" if old and old == current else "build"
 

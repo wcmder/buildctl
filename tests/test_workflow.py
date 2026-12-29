@@ -152,14 +152,16 @@ class Workflow(unittest.TestCase):
         self.assertEqual((self.run_dir / "attempts/1/research.md").read_text(), "research")
 
     def assert_report_owner(self, stage, number):
+        layout = workflow.RunLayout(self.run_dir)
+        state = workflow.read_checkpoint(layout.state)
+        self.assertEqual(getattr(state, f"{stage}_owner"), number)
         for suffix in ("md", "json", "log"):
             name = f"{stage}.{suffix}"
-            link = self.run_dir / name
-            target = Path("attempts") / str(number) / name
-            self.assertTrue(link.is_symlink(), name)
-            self.assertEqual(link.readlink(), target)
-            self.assertTrue(link.samefile(self.run_dir / target))
-            self.assertFalse((self.run_dir / target).is_symlink())
+            target = layout.attempt(number) / name
+            self.assertTrue(target.is_file(), name)
+            self.assertFalse(target.is_symlink(), name)
+            self.assertFalse((self.run_dir / name).exists(), name)
+            self.assertFalse((self.run_dir / name).is_symlink(), name)
 
     def test_plan_revision_keeps_research_in_original_attempt(self):
         self.args.solution_only = True
@@ -170,8 +172,6 @@ class Workflow(unittest.TestCase):
         self.assert_report_owner("plan", 2)
         self.assertFalse(list((self.run_dir / "attempts/2").glob("research.*")))
         self.assertTrue((self.run_dir / "attempts/1/plan.json").is_file())
-        (self.run_dir / "research.md").unlink()
-        (self.run_dir / "plan.json").unlink()
         self.assertEqual(self.execute(), 0)
         self.assert_report_owner("research", 1)
         self.assert_report_owner("plan", 2)
@@ -189,7 +189,6 @@ class Workflow(unittest.TestCase):
                 saved = {p: p.read_bytes() for p in folder.glob(f"{role}.*")}
                 for path in saved:
                     path.unlink()
-                    (self.run_dir / path.name).unlink()
                 self.roles.clear()
                 try:
                     with self.assertRaisesRegex(ValueError, f"Incomplete {role} evidence"):
@@ -206,22 +205,31 @@ class Workflow(unittest.TestCase):
         (self.run_dir / "attempts/2/plan.json").unlink()
         with self.assertRaisesRegex(ValueError, "Incomplete plan evidence"):
             self.execute()
-        self.assertEqual((self.run_dir / "plan.md").readlink(), Path("attempts/2/plan.md"))
+        self.assertEqual(workflow.read_checkpoint(self.run_dir / "state.sqlite").plan_owner, 2)
 
-    def test_resume_repairs_partial_report_links_without_replanning(self):
+    def test_replan_prompt_reads_each_committed_attempt_directly(self):
+        self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
-        replace = Path.replace
+        original = self.fake_agent
+        prompts_seen = {}
 
-        def interrupt(source, target):
-            if target == self.run_dir / "plan.log":
-                raise KeyboardInterrupt
-            return replace(source, target)
+        def capture(workspace, evidence, stage, prompt, *args, **kwargs):
+            if kwargs["attempt"] == 2:
+                prompts_seen[stage] = prompt
+            return original(workspace, evidence, stage, prompt, *args, **kwargs)
 
-        with patch.object(Path, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
-            self.execute("sources", "BLOCKED")
-        self.assertTrue((self.run_dir / "plan.md").is_symlink())
-        self.assertEqual(self.execute(), 1)
-        self.assert_report_owner("plan", 1)
+        with patch.object(self, "fake_agent", capture):
+            self.assertEqual(self.execute("sources", "READY", "draft", "FAIL", "PLAN_REQUIRED",
+                                          "READY", "fixed", "PASS", "PASS\nRecommendation"), 0)
+        first = self.run_dir / "attempts/1"
+        second = self.run_dir / "attempts/2"
+        self.assertIn(str(first / "research.md"), prompts_seen["build"])
+        self.assertIn(str(second / "plan.md"), prompts_seen["build"])
+        for role in ("validate", "review"):
+            self.assertIn(str(second / "plan.json"), prompts_seen[role])
+            self.assertNotIn(str(self.run_dir / "plan.json"), prompts_seen[role])
+        self.assertIn(str(first / "research.md"), prompts_seen["summary"])
+        self.assertIn(str(second / "plan.md"), prompts_seen["summary"])
 
     def test_historical_summary_keeps_original_plan(self):
         cli.initialize(self.args, self.run_dir)
@@ -229,7 +237,7 @@ class Workflow(unittest.TestCase):
 
         def agent(workspace, directory, stage, *args, **kwargs):
             if stage == "summary":
-                link = f"[Plan]({self.run_dir / 'plan.md'})"
+                link = f"[Plan]({directory / 'plan.md'})"
                 return json.dumps(dict.fromkeys(prompts.SUMMARY_FIELDS, link))
             return original(workspace, directory, stage, *args, **kwargs)
 
@@ -241,7 +249,7 @@ class Workflow(unittest.TestCase):
         link = report.read_text().split("[Plan](")[1].split(")")[0]
         self.assertTrue((report.parent / link).samefile(report.parent / "plan.md"))
 
-    def test_interrupted_replan_keeps_old_links_until_checkpoint(self):
+    def test_interrupted_replan_keeps_old_owner_until_checkpoint(self):
         cli.initialize(self.args, self.run_dir)
         checkpoint = workflow.checkpoint
 
@@ -257,7 +265,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.execute("BLOCKED\nnew"), 1)
         self.assert_report_owner("plan", 2)
         self.assertIn("old", (self.run_dir / "attempts/1/plan.md").read_text())
-        self.assertIn("new", (self.run_dir / "plan.md").read_text())
+        self.assertIn("new", (self.run_dir / "attempts/2/plan.md").read_text())
 
     def test_plan_follow_up(self):
         cli.initialize(self.args, self.run_dir)

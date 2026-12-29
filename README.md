@@ -373,15 +373,12 @@ A committed follow-up archives prior deliverables under `staging/attempts/<numbe
 
 ### Working files under `staging/`
 
-The research and plan entries here are relative symbolic links to the latest checkpointed output for each role. For example, after a plan-only revision, `research.md` can point to `attempts/1/research.md` while `plan.md` points to `attempts/2/plan.md`. The logs and JSON handoffs follow the same rule. SQLite records each producing attempt. Resume repairs the links and stops if the recorded report or JSON handoff is missing.
+SQLite records which attempt produced the current research and plan. Later agents read those attempt files directly. A plan-only revision can use the research from attempt 1 and the plan from attempt 2.
 
 | File or folder | Purpose |
 | --- | --- |
 | `run.json` | Saved goal, source path, starting commit, resolved per-role models, project settings, check mode, workflow, and revision budget. |
 | `state.sqlite` | Current stage, attempt origins, report owners and status detail used by `status` and `resume`. |
-| `research.md` | Latest research findings, sources, and open questions. |
-| `plan.md` | Latest plan, including the planner's `READY` or `BLOCKED` verdict. |
-| `research.log`, `plan.log` | Execution transcripts for the latest research and planning sessions. |
 | `goal.md` | Original goal, multiline follow-ups and retry instructions in order by attempt. |
 | `skill.md` | Copy of the configured project skill taken during initialization. |
 | `references/` | Copies of the manifest's configured references taken during initialization. |
@@ -395,6 +392,8 @@ The research and plan entries here are relative symbolic links to the latest che
 
 | File or folder | Purpose |
 | --- | --- |
+| `research.md`, `research.log`, `research.json` | Research findings, transcript and outcome for the producing attempt. |
+| `plan.md`, `plan.log`, `plan.json` | Planner report, transcript and acceptance criteria for the producing attempt. |
 | `execute.md`, `execute.log` | Live operation and transcript. |
 | `<stage>.json` | Machine-readable outcomes. Research and plan outcomes stay in the attempt that produced them. Validation and review include per-criterion evidence. |
 | `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |

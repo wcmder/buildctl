@@ -41,7 +41,7 @@ def save(directory, stage, outcome, **fields):
     return data
 
 
-def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_sha256=None):
+def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution_sha256=None):
     lines = report_lines(report)
     fields = {}
     if stage == "validate" and solution_sha256 is not None:
@@ -52,7 +52,7 @@ def handoff(stage, report, run, evidence, outcome, *, validation=None, solution_
             raise ValueError("expected unique acceptance criteria on line 2")
         fields["criteria"] = criteria
     if stage in {"validate", "review"}:
-        criteria = json.loads((run / "plan.json").read_text())["criteria"]
+        criteria = json.loads((plan / "plan.json").read_text())["criteria"]
         results = json.loads(lines[1] if len(lines) > 1 else "null")
         if not isinstance(results, dict) or set(results) != set(criteria):
             raise ValueError("line 2 must assess every planned criterion")

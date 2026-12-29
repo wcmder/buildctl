@@ -21,13 +21,12 @@ class Routing(unittest.TestCase):
         save(self.first, "execute", "SUCCEEDED")
         save(self.first, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED")
         save(self.first, "plan", "READY", criteria=["original"])
-        (self.run / "plan.json").symlink_to("attempts/1/plan.json")
         save(self.second, "plan", "READY", criteria=["new"])
         with patch.object(routing, "matches_verification", return_value=True) as matches:
-            self.assertEqual(routing.after_plan(self.live, self.second, self.run, str), "build")
+            self.assertEqual(routing.after_plan(self.live, self.second, self.run, str, previous_plan=self.first), "build")
             matches.return_value = False
             with self.assertRaisesRegex(ValueError, "Restore"):
-                routing.after_plan(self.live, self.second, self.run, str)
+                routing.after_plan(self.live, self.second, self.run, str, previous_plan=self.first)
 
     def test_follow_up_intents(self):
         solution = dict(self.live, solution_only=True)

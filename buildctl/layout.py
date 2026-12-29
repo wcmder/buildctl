@@ -60,9 +60,6 @@ class RunLayout:
     def attempts(self):
         return self.staging / "attempts"
 
-    def report_links(self, role):
-        return tuple(self.staging / f"{role}.{ext}" for ext in ("md", "log", "json"))
-
     def attempt(self, number):
         return self.attempts / str(number)
 
@@ -85,18 +82,6 @@ class RunLayout:
     @property
     def skill(self):
         return self.staging / "skill.md"
-
-    @property
-    def plan(self):
-        return self.staging / "plan.md"
-
-    @property
-    def criteria(self):
-        return self.staging / "plan.json"
-
-    @property
-    def research(self):
-        return self.staging / "research.md"
 
     @property
     def scratch_workspace(self):

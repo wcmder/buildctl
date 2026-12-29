@@ -1,8 +1,6 @@
 """Stage and recover attempt artifacts under the run lock. SQLite commits the route."""
 
 import shutil
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from .layout import RunLayout
 from . import archival, routing
@@ -24,8 +22,8 @@ def solution_build_dir(evidence):
     return RunLayout.from_attempt(evidence).attempt(source) if source is not None else evidence
 
 
-def refresh_reports(layout, research_owner, plan_owner):
-    """Restore only the exact report versions committed in SQLite."""
+def require_reports(layout, research_owner, plan_owner):
+    """Require the reports from the producing attempts recorded in SQLite."""
     for role, owner in (("research", research_owner), ("plan", plan_owner)):
         if owner is None:
             continue
@@ -34,24 +32,6 @@ def refresh_reports(layout, research_owner, plan_owner):
             source = folder / f"{role}.{ext}"
             if source.is_symlink() or not source.is_file():
                 raise ValueError(f"Incomplete {role} evidence in {folder}. Restore {source.name} before resuming.")
-        for link in layout.report_links(role):
-            name = link.name
-            source = folder / name
-            target = source.relative_to(layout.staging)
-            if link.is_symlink():
-                if not source.is_file():
-                    link.unlink()
-                    continue
-                if link.readlink() == target:
-                    continue
-            elif link.exists():
-                raise ValueError(f"Move the existing {link} aside before restoring report links")
-            elif not source.is_file():
-                continue
-            with TemporaryDirectory(dir=layout.staging) as tmp:
-                staged = Path(tmp) / name
-                staged.symlink_to(target)
-                staged.replace(link)
 
 
 def require_readback(evidence):
