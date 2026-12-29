@@ -133,12 +133,14 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
               attempt=attempt, run_id=layout.run_id, standalone=meta["standalone"],
               offline=True, allow_network=False, backend_gw=meta.get("backend_gw"))
         data = publish_summary(run, stage, attempt, status, json.loads(response))
-    original = summary_text(run, attempt, status, data["sections"])
     files, durable = {}, {}
     if stage == "complete":
         build = attempts.solution_build_dir(evidence) if meta["solution_only"] else None
         files = publication.destinations(run, evidence, build)
         durable = {target: source for source, target in files.items()}
+    sections = dict(data["sections"])
+    sections["Deliverables"] = markdown_links.unique_deliverables(sections["Deliverables"], files, layout.root)
+    original = summary_text(run, attempt, status, sections)
     # Compare bytes so a damaged Markdown file can be repaired from valid JSON.
     for path in (report, latest):
         expected = markdown_links.render(original, files, root=layout.root, output=path.parent,

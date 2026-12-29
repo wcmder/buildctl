@@ -214,6 +214,7 @@ Reason explains precisely why this verdict applies. Impact states what is usable
 and whether gaps block the recommendation itself or only deployment.
 Recommendation gives the preferred approach and next action. Deliverables lists
 absolute Markdown links to existing outputs, including diagrams and previews.
+Use one list item and one link per deliverable. Use a descriptive label with the file path only in the link destination.
 Use "None" for an empty list. Never invent checks or claim unobserved results.
 Run {layout.run_id}, attempt {attempt}, outcome {stage}. {detail}
 Goal: {meta['goal']}

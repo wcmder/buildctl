@@ -83,6 +83,58 @@ def _mapped(path, mapping):
     return path
 
 
+def _local_path(raw, root):
+    decoded = unquote(re.sub(r"\\([()\\])", r"\1", raw), errors="strict")
+    path = Path(os.path.normpath(decoded))
+    if root is not None and not path.is_absolute():
+        if path.parts[:2] == ("runs", root.name):
+            return root.joinpath(*path.parts[2:])
+        return Path(os.path.normpath(root / path))
+    return path
+
+
+def deliverable_label(label, path, target):
+    """Remove a redundant absolute filename from a visible link label."""
+    for absolute in dict.fromkeys((str(path), str(target))):
+        for suffix in (f"({absolute})", f"`{absolute}`", absolute):
+            if label == suffix or label.endswith(" " + suffix):
+                title = label.removesuffix(suffix).rstrip(" :—–-")
+                return title or ("Final solution" if target.name == "solution.md" else target.name)
+    return label
+
+
+def unique_deliverables(text, files, root):
+    """Normalize labels and remove repeated single-link entries for run files."""
+    seen = set()
+    lines = []
+    for line in text.splitlines(keepends=True):
+        if re.match(r"^ {0,3}(?:[-*+]|[0-9]+[.)])[ \t]+\[", line):
+            links = list(_destinations(line))
+            if len(links) == 1:
+                start, end = links[0]
+                url = line[start:end]
+                if not url.startswith(("#", "?", "//")) and not _SCHEME.match(url):
+                    raw = re.split(r"[?#]", url, maxsplit=1)[0]
+                    try:
+                        path = _local_path(raw, root)
+                    except UnicodeDecodeError:
+                        path = None
+                    if path is not None and path.is_relative_to(root):
+                        target = _mapped(path, files)
+                        key = (target, url[len(raw):])
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        opening = line.index("[") + 1
+                        closing = line.rfind("](", opening, start)
+                        if closing != -1:
+                            label = line[opening:closing]
+                            label = deliverable_label(label, path, target)
+                            line = line[:opening] + label + line[closing:]
+        lines.append(line)
+    return "".join(lines)
+
+
 def render(text, files, *, root=None, output=None, historical=None):
     """Map local destinations through public names and optionally back to fixed evidence."""
     def rewrite(url):
@@ -90,14 +142,11 @@ def render(text, files, *, root=None, output=None, historical=None):
             return url
         raw = re.split(r"[?#]", url, maxsplit=1)[0]
         try:
-            decoded = unquote(re.sub(r"\\([()\\])", r"\1", raw), errors="strict")
+            path = _local_path(raw, root)
         except UnicodeDecodeError:
             return url
-        path = Path(os.path.normpath(decoded))
-        if not path.is_absolute():
-            if root is None:
-                return url
-            path = Path(os.path.normpath(root / path))
+        if root is None and not path.is_absolute():
+            return url
         if root is not None and not path.is_relative_to(root):
             return url
         target = _mapped(path, files)

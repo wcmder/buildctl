@@ -104,6 +104,30 @@ class Publication(unittest.TestCase):
         self.assertEqual((self.images / "map.svg").read_text(), "updated")
         self.assertEqual((self.images / "notes").read_text(), "mine")
 
+    def test_summary_deduplicates_absolute_and_short_deliverable_paths(self):
+        public = self.root / "design.md"
+        staged = self.source / "architecture-solutions.md"
+        files = {staged: public}
+        text = (f"- [Design]({staged})\n"
+                f"- [Same design](runs/{self.root.name}/design.md)\n"
+                f"- [Second page]({public}#page-2)\n"
+                "- [Documentation](https://example.org/design.md)\n")
+        cleaned = markdown_links.unique_deliverables(text, files, self.root)
+        self.assertNotIn("Same design", cleaned)
+        self.assertIn("Second page", cleaned)
+        self.assertIn("Documentation", cleaned)
+        short_only = f"- [Design](runs/{self.root.name}/design.md)"
+        rendered = markdown_links.render(short_only, files, root=self.root, output=self.root)
+        self.assertEqual(rendered, "- [Design](design.md)")
+
+    def test_summary_removes_absolute_path_from_link_label(self):
+        solution = self.root / "solution.md"
+        for label in (str(solution), f"Final solution ({solution})", f"Final solution: {solution}"):
+            with self.subTest(label=label):
+                text = f"- [{label}](runs/{self.root.name}/solution.md)"
+                cleaned = markdown_links.unique_deliverables(text, {}, self.root)
+                self.assertEqual(cleaned, f"- [Final solution](runs/{self.root.name}/solution.md)")
+
     def test_link_mapping_only_matches_complete_path_components(self):
         text = "[Log](/run/staging/log) [Image](/run/sta/map.svg) [Other](/run/sta.svg)"
         links = {Path("/run/sta"): Path("/snapshot")}
