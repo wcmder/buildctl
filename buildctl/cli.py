@@ -78,8 +78,14 @@ def load_project(path, *, solution_only=False):
         if type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX:
             raise ValueError(f"invalid timeout for {name}")
     for collector in project.get("evidence_sources", []):
-        if not isinstance(collector.get("live", False), bool):
-            raise ValueError("evidence source live must be a boolean")
+        for field in ("live", "source_only"):
+            if not isinstance(collector.get(field, False), bool):
+                raise ValueError(f"evidence source {field} must be a boolean")
+        if collector.get("live") and not collector.get("source_only"):
+            raise ValueError("live evidence sources require source_only = true")
+        if collector.get("source_only") and any(
+                "{workspace}" in value for value in [*collector["argv"], *collector.get("env", {}).values()]):
+            raise ValueError("source-only evidence cannot reference the editable workspace")
     return project
 
 

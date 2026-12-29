@@ -9,7 +9,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import signal
 import socket
 import ssl
 import subprocess
@@ -20,6 +19,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from . import rate_limit, web
+from .processes import run_command
 from .terminal import DiagnosticFormatter, display, warn
 
 
@@ -393,20 +393,8 @@ def _probe_sandbox():
 
 
 def run_shell(argv, *, cwd, env, timeout):
-    """Keep shell jobs in a dedicated process group and reap the leader."""
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          start_new_session=True) as process:
-        try:
-            output, _ = process.communicate(timeout=timeout)
-        except BaseException:
-            # Do not wait for inherited pipes held by other processes.
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.kill()
-            process.wait()
-            raise
-        return subprocess.CompletedProcess(argv, process.returncode, output)
+    return run_command(argv, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
 def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False, builder=False):

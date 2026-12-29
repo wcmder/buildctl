@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from buildctl import attempts, markdown_links, publication, prompts, workflow
 from buildctl.layout import RunLayout
+from buildctl.verification import solution_digest
 
 
 class Publication(unittest.TestCase):
@@ -30,6 +31,24 @@ class Publication(unittest.TestCase):
         self.assertEqual((self.images / "map.svg").read_text(), "original")
         self.assertEqual((self.images / "key.svg").read_text(), "edited")
         self.assertEqual((self.images / "notes").read_text(), "mine")
+
+    def test_recovery_publishes_from_validated_snapshot(self):
+        (self.first / "build.md").write_text("draft")
+        fingerprint = solution_digest(self.first)
+        accepted = publication.artifact_digest(b"reviewed", fingerprint)
+        (self.images / "map.svg").unlink()
+        original = publication.accepted_artifact
+
+        def change_source(*args):
+            data = original(*args)
+            (self.source / "images/map.svg").write_text("changed outside snapshot")
+            return data
+
+        with patch.object(publication, "accepted_artifact", side_effect=change_source):
+            publication.publish(self.run, self.first, self.first, accepted=accepted,
+                                solution_fingerprint=fingerprint)
+        self.assertEqual((self.images / "map.svg").read_text(), "original")
+        self.assertEqual((self.source / "images/map.svg").read_text(), "changed outside snapshot")
 
     def test_conflicting_directory_and_link_are_never_followed(self):
         original = self.root / "original"

@@ -288,9 +288,9 @@ def finish_attempt(layout, meta, workspace, state, interactive):
         fingerprint = ""
         if solution_only:
             validation = record(evidence, "validate")
-            if not solution_is_current(evidence, validation):
+            fingerprint = validation.get("solution_sha256")
+            if not fingerprint:
                 raise ValueError("Restore the validated Builder files before publishing final artifacts")
-            fingerprint = validation["solution_sha256"]
         if routing.workflow_mode(meta) == "live":
             identity = attempt_execution_identity(layout, attempt)
             if identity is None:

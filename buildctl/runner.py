@@ -17,6 +17,7 @@ from threading import Event, Thread
 from uuid import uuid4
 
 from . import gateway
+from .processes import run_command
 from .terminal import visible, warn
 
 
@@ -257,8 +258,9 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         if standalone and not offline:
             command.extend(["-c", "mcp_servers={}"])
         if standalone or artifact_build or stage in {"validate", "execute", "research"}:
+            command.append("--skip-git-repo-check")
+        if stage in {"build", "validate", "execute", "research"}:
             command.extend([
-                "--skip-git-repo-check",
                 "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                 "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
             ])
@@ -278,7 +280,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         progress.start()
         try:
             with raw_path.open("wb") as log:
-                subprocess.run(
+                run_command(
                     command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
                     cwd=workspace, check=True, timeout=timeout,
                 )
@@ -329,7 +331,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
             try:
                 label = stage_label("verify", attempt, bracketed=True, run_id=run_id)
                 print_command(shlex.join(argv), label)
-                process = subprocess.run(
+                process = run_command(
                     [*sandbox, *argv], cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                     timeout=check.get("timeout", 300),
                 )
@@ -349,20 +351,40 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
     archive_existing(destination.parent, [destination])
     destination.mkdir(parents=True, exist_ok=True)
     results = []
-    sandbox = gateway.sandbox_command(workspace, writable=False, network=not offline) if backend_gw else [
-        codex_executable(), "sandbox", "-P", "buildctl-evidence",
-        "-c", 'permissions.buildctl-evidence.filesystem= { ":root" = "read" }',
-        "-c", f"permissions.buildctl-evidence.network.enabled={str(not offline).lower()}", "--",
-    ]
-    subprocess.run([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
-                   capture_output=True, check=True, timeout=30)
+    sandboxes = {}
+
+    def collector_sandbox(network):
+        if network not in sandboxes:
+            command = gateway.sandbox_command(workspace, writable=False, network=network) if backend_gw else [
+                codex_executable(), "sandbox", "-P", "buildctl-evidence",
+                "-c", 'permissions.buildctl-evidence.filesystem= { ":root" = "read" }',
+                "-c", f"permissions.buildctl-evidence.network.enabled={str(network).lower()}", "--",
+            ]
+            subprocess.run([*command, sys.executable, "-c", "pass"], cwd=workspace,
+                           capture_output=True, check=True, timeout=30)
+            sandboxes[network] = command
+        return sandboxes[network]
+
     for collector in sources:
         result = {"name": collector["name"], "collected_at": datetime.now(timezone.utc).isoformat()}
-        if offline and collector.get("live", False):
+        live = collector.get("live", False)
+        if offline and live:
             result["status"] = "skipped"
             result["reason"] = "live evidence unavailable in offline mode"
             results.append(result)
             continue
+        if live and not collector.get("source_only"):
+            result.update(status="skipped", reason="live evidence requires a trusted source-only collector")
+            results.append(result)
+            continue
+        collector_cwd = workspace
+        if collector.get("source_only"):
+            original, writable = source.resolve(), workspace.resolve()
+            if original.is_relative_to(writable) or writable.is_relative_to(original):
+                result.update(status="skipped", reason="trusted collector requires a separate checkout")
+                results.append(result)
+                continue
+            collector_cwd = source
         inputs = [*collector["argv"], *collector.get("env", {}).values()]
         if not target and any("{target}" in value for value in inputs):
             result.update(status="skipped", reason="collector requires an explicit target")
@@ -381,12 +403,15 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
         argv = [expand(arg) for arg in collector["argv"]]
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **{key: expand(value) for key, value in collector.get("env", {}).items()}}
+        sandbox = collector_sandbox(live)
+        env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL") if key in os.environ}
+        env.update(PATH=os.defpath, PYTHONDONTWRITEBYTECODE="1")
+        env.update({key: expand(value) for key, value in collector.get("env", {}).items()})
         result.update(argv=argv, log=f"{collector['name']}.log")
         print_command(shlex.join(argv), stage_label("evidence", attempt, bracketed=True, run_id=run_id))
         with filtered_log(destination / result["log"]) as log:
             try:
-                process = subprocess.run([*sandbox, *argv], cwd=workspace, env=env,
+                process = run_command([*sandbox, *argv], cwd=collector_cwd, env=env,
                                          stdout=log, stderr=subprocess.STDOUT,
                                          timeout=collector.get("timeout", 60))
                 result.update(exit_code=process.returncode, status="complete" if process.returncode == 0 else "failed")

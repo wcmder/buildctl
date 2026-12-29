@@ -19,13 +19,13 @@ timeout = 300
 
 [[evidence_sources]]
 name = "schema-inventory"
-argv = ["{source}/.venv/bin/python", "-B", "-c", "import json; from pathlib import Path; root=Path('schemas/director'); print(json.dumps([{'file':str(p), 'version':json.loads(p.read_text()).get('info',{}).get('version')} for p in sorted(root.rglob('*.json'))], indent=2))"]
+argv = ["{source}/.venv/bin/python", "-I", "-B", "-c", "import json; from pathlib import Path; root=Path('schemas/director'); print(json.dumps([{'file':str(p), 'version':json.loads(p.read_text()).get('info',{}).get('version')} for p in sorted(root.rglob('*.json'))], indent=2))"]
 timeout = 60
 
 [[evidence_sources]]
 name = "director-health"
-argv = ["{source}/.venv/bin/python", "-B", "-c", "import json,sys; from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
-env = { PYTHONPATH = "{workspace}/src" }
+argv = ["{source}/.venv/bin/python", "-I", "-B", "-c", "import json,sys; sys.path.insert(0, sys.argv[2] + '/src'); from pathlib import Path; from versa_iac.core import load_config; from versa_iac.client import Client; from versa_iac.doctor import doctor; lab=sys.argv[1]; config,_=load_config(Path(sys.argv[2])/'env'/lab, metadata_only=True); report=doctor(Client(config),config); print(json.dumps(report,indent=2)); sys.exit(0 if report['healthy'] else 1)", "{target}", "{source}"]
+source_only = true
 live = true
 timeout = 60
 

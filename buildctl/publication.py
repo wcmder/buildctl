@@ -10,6 +10,7 @@ from . import markdown_links
 from .evidence import record
 from .handoffs import save
 from .layout import RunLayout
+from .verification import solution_digest
 
 
 def destinations(run, evidence, build):
@@ -61,8 +62,25 @@ def accepted_artifact(path, expected, solution_fingerprint=""):
 
 def publish(run, evidence, build, *, accepted=None, solution_fingerprint=""):
     """Record ownership first, then restore only missing files on each resume."""
-    layout = RunLayout(run)
     files = destinations(run, evidence, build)
+    if build is None or accepted is None:
+        return publish_files(run, evidence, build, files, files, accepted, solution_fingerprint)
+    with TemporaryDirectory(dir=run) as folder:
+        snapshot = Path(folder)
+        draft, artifacts = build / "build.md", build / "artifacts"
+        if draft.is_symlink() or not draft.is_file() or artifacts.is_symlink() or not artifacts.is_dir():
+            raise ValueError("Restore the validated Builder files before publishing final artifacts")
+        shutil.copy2(build / "build.md", snapshot / "build.md", follow_symlinks=False)
+        shutil.copytree(build / "artifacts", snapshot / "artifacts", symlinks=True)
+        if solution_digest(snapshot) != solution_fingerprint:
+            raise ValueError("Restore the validated Builder files before publishing final artifacts")
+        copies = {snapshot / source.relative_to(build) if source.is_relative_to(artifacts) else source: target
+                  for source, target in files.items()}
+        return publish_files(run, evidence, build, copies, files, accepted, solution_fingerprint)
+
+
+def publish_files(run, evidence, build, files, link_files, accepted, solution_fingerprint):
+    layout = RunLayout(run)
     accepted_source = evidence / "patch.diff" if build is None else layout.recommendation(evidence)
     accepted_bytes = None
     if accepted is not None:
@@ -109,7 +127,7 @@ def publish(run, evidence, build, *, accepted=None, solution_fingerprint=""):
                 raise ValueError(f"Conflicting published file at {target}. Move it aside and resume.")
             temp = Path(folder) / "copy"
             if source == layout.recommendation(evidence):
-                temp.write_text(markdown_links.render(accepted_bytes.decode() if accepted_bytes is not None else source.read_text(), files))
+                temp.write_text(markdown_links.render(accepted_bytes.decode() if accepted_bytes is not None else source.read_text(), link_files))
             elif source == accepted_source and accepted_bytes is not None:
                 temp.write_bytes(accepted_bytes)
             else:

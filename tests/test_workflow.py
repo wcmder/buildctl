@@ -315,6 +315,27 @@ class Workflow(unittest.TestCase):
         self.assertFalse((before / "probe.log").exists())
         self.assertEqual((self.root / "evidence/after/probe.log").read_text().strip(), "site-lab")
 
+    def test_source_only_collector_uses_separate_source_and_minimal_environment(self):
+        workspace = self.root / "isolated"
+        workspace.mkdir()
+        collector = {
+            "name": "trusted", "source_only": True, "live": True,
+            "argv": [sys.executable, "-c", "print('fixture')"],
+        }
+        with patch.dict(os.environ, {"BUILDCTL_TEST_SECRET": "dummy", "PYTHONPATH": str(workspace)}), \
+                patch.object(runner, "run_command", return_value=subprocess.CompletedProcess([], 0)) as launch:
+            runner.collect_evidence(workspace, self.source, self.root, [collector], attempt=1, offline=False)
+            self.assertEqual(launch.call_args.kwargs["cwd"], self.source)
+            env = launch.call_args.kwargs["env"]
+            self.assertNotIn("BUILDCTL_TEST_SECRET", env)
+            self.assertNotIn("PYTHONPATH", env)
+            launch.reset_mock()
+            runner.collect_evidence(self.source, self.source, self.root, [collector],
+                                    attempt=1, offline=False, phase="after")
+            launch.assert_not_called()
+        entry, = json.loads((self.root / "evidence/after/index.json").read_text())
+        self.assertEqual(entry["status"], "skipped")
+
     def test_changed_solution_during_validation_cannot_save_pass(self):
         self.args.solution_only = True
         cli.initialize(self.args, self.run_dir)
@@ -408,10 +429,14 @@ class Workflow(unittest.TestCase):
         sandbox = self.root / "mock-codex"
         sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
         sandbox.chmod(0o700)
+        fixture = self.root / "collector-output"
+        fixture.write_text("example-secret")
         with patch.object(runner, "codex_executable", return_value=str(sandbox)), patch.dict(
                 os.environ, LAB_PASSWORD="example-secret"):
             for phase in ("before", "after"):
-                argv = [sys.executable, "-c", "import os; print(os.environ['LAB_PASSWORD'])", phase]
+                argv = [sys.executable, "-c",
+                        "import os,sys; from pathlib import Path; assert 'LAB_PASSWORD' not in os.environ; "
+                        "print(Path(sys.argv[1]).read_text())", str(fixture), phase]
                 runner.collect_evidence(self.source, self.source, self.root,
                     [dict(name="probe", argv=argv)], attempt=1, offline=True, phase=phase)
         for phase in ("before", "after"):

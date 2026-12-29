@@ -53,6 +53,16 @@ class ShellLifecycle(unittest.TestCase):
                 kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
                 process.wait.assert_called_once()
 
+    def test_success_also_cleans_up_its_group(self):
+        with patch.object(subprocess, "Popen") as launch, patch.object(os, "killpg") as kill_group:
+            process = launch.return_value.__enter__.return_value
+            process.communicate.return_value = (b"done", None)
+            process.returncode = 0
+            result = gateway.run_shell(["test"], cwd=".", env={}, timeout=1)
+            self.assertEqual(result.stdout, b"done")
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+            process.wait.assert_called_once()
+
     def test_normal_exit_and_timeout(self):
         result = gateway.run_shell([sys.executable, "-c", "print(123)"], cwd=".", env={}, timeout=5)
         self.assertEqual(result.stdout, b"123\n")

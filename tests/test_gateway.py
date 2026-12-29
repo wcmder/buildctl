@@ -129,7 +129,7 @@ class GatewayTest(unittest.TestCase):
             sandbox.assert_called_once_with(self.root, writable=True, network=False)
             runner.collect_evidence(self.root, self.root, self.root, checks,
                                     attempt=1, offline=False, backend_gw="office")
-            sandbox.assert_called_with(self.root, writable=False, network=True)
+            sandbox.assert_called_with(self.root, writable=False, network=False)
             index = json.loads((self.root / "evidence/before/index.json").read_text())
             self.assertEqual(index[0]["status"], "complete")
 
