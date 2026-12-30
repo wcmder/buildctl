@@ -186,7 +186,7 @@ Use owned subprocesses for direct sandbox preflights. Portable Codex regression 
 
 For each compliance check, including a recheck after fixes, create a new Markdown matrix under `docs/compliance/`. Use the UTC completion time in `YYYY-MM-DDTHHMMSSZ.md`. Create the file exclusively and append a numeric suffix if that name already exists.
 
-Place a two-column `Area` and `Status` summary immediately after the overall result. Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. List the following standard areas in order, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Include the detailed evidence matrix below the summary and label its counts separately.
+Place a two-column `Area` and `Status` summary immediately after the overall result. Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. List the following standard areas in order, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Include the detailed evidence matrix below the summary and label its counts separately. When a review covers macOS and Windows, replace the aggregate Agent role separation row with separate macOS and Windows rows. Assign each status from evidence for that platform.
 
 1. Repository layout and responsibilities
 2. Vendor-neutral orchestration
