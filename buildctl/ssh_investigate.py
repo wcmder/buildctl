@@ -11,6 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from .processes import run_command
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -27,7 +29,7 @@ def main():
     options = []
     if args.config:
         try:
-            connection = json.loads(args.config.read_text())
+            connection = json.loads(args.config.read_text(encoding="utf-8"))
             for section in args.section.split(".") if args.section else []:
                 connection = connection[section]
             ssh = connection.get("ssh", connection)
@@ -40,6 +42,8 @@ def main():
                 raise ValueError("invalid SSH port")
             options = ["-l", username, "-p", str(port)]
             if "password" in ssh:
+                if sys.platform == "win32":
+                    raise ValueError("Windows SSH requires an OpenSSH key or agent; password askpass requires POSIX")
                 reference = ssh["password"]
                 if not isinstance(reference, dict) or set(reference) != {"env"}:
                     raise ValueError("SSH password requires an environment variable reference")
@@ -63,11 +67,11 @@ def main():
             if password_variable:
                 askpass = Path(temporary) / "askpass"
                 code = f"import os,sys; sys.stdout.write(os.environ[{password_variable!r}] + chr(10))"
-                askpass.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-c', code])}\n")
+                askpass.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-c', code])}\n", encoding="utf-8")
                 askpass.chmod(0o700)
                 environment.update(SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force", DISPLAY=environment.get("DISPLAY") or ":0")
                 options.extend(["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"])
-            result = subprocess.run([
+            result = run_command([
                 "ssh", "-T", "-o", f"BatchMode={'no' if password_variable else 'yes'}", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
                 "-o", "ConnectTimeout=10", *options, host, shlex.join(command),

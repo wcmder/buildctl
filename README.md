@@ -2,7 +2,7 @@
 
 `buildctl` is a Python CLI that coordinates AI agents to research questions, design solutions, and implement and verify changes. You can use it to compare technical options, design a network, troubleshoot a deployment, or update application code and infrastructure as code (IaC).
 
-**Platform support** — `buildctl` is supported only on macOS. Windows and Linux are unsupported.
+**Platform support** — macOS supports workflow execution. The Windows preview includes CLI and workflow adapters with a mandatory native Codex preflight at dispatch. Linux is unsupported.
 
 Choose a workflow based on whether you want advice or code changes, then choose which sources the agents can use.
 
@@ -49,6 +49,23 @@ buildctl --help
 ```
 
 In a new shell, run `source .venv/bin/activate` again or invoke `.venv/bin/buildctl` directly. To run from source without installing the package, install `prompt-toolkit` in the virtual environment and run `python -m buildctl.cli` from the workspace root.
+
+### Windows preview
+
+The initial validation target is Windows 11 x64 with a standard user account and a local NTFS checkout. Use PowerShell and Python 3.11 or newer. The Windows package also requires `distlib` for the native Git launcher.
+
+```powershell
+py -3 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -e .
+& .\.venv\Scripts\buildctl.exe --version
+& .\.venv\Scripts\buildctl.exe --help
+```
+
+Use locally available Python packages when installing offline. Windows discovery expects `codex.exe` and, for a workspace agent, `git.exe` in absolute directories on `PATH`. Agent dispatch uses Codex’s elevated Windows sandbox mode and runs a scripted `codex exec` preflight for the stage’s permissions. The preflight uses a disposable checkout and a loopback Responses fixture without account credentials. Checks and collectors use their own direct-command preflights. A missing dependency, unavailable loopback listener, denied Job Object assignment or failed sandbox probe stops the affected operation. On lock contention, wait for the process that owns the run lock to exit before resuming.
+
+Windows checkout verification rejects reparse points such as junctions and symbolic links, special files and case-insensitive filename collisions. Keep the state directory and checkout on local, drive-qualified paths and resume saved runs on the platform that created them. The private gateway uses macOS Keychain and `sandbox-exec`. The Windows SSH adapter is limited to OpenSSH aliases, keys and an SSH agent with a trusted host key. Password askpass requires POSIX.
+
+Native Windows installation, interactive PowerShell, Job Object cleanup, filesystem handling and Codex sandbox enforcement still require verification. A minimum supported Codex version has yet to be established. See the [compliance records](docs/compliance/) for local and simulated evidence.
 
 ## Standalone research
 

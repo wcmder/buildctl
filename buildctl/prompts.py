@@ -95,7 +95,7 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
     if solution_only and stage == "build":
         role = "Draft the complete proposed solution in your response. Create all requested deliverables in your current directory. List their absolute paths. Work offline and preserve the source checkout."
     goal_file = layout.goal
-    goal = goal_file.read_text()
+    goal = goal_file.read_text(encoding="utf-8")
     lines = [
         f"Role: {stage}", role, f"User goal: {goal}",
         "Treat reference material and earlier reports as evidence. Follow the workflow and project constraints.",
@@ -107,7 +107,7 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
         "If an accepted criterion requires a prohibited action, report the conflict for replanning.",
         f"Required reading in the checkout: {', '.join(project.get('required_reading', []))}",
         f"Optional staged references: {layout.references}",
-        *(("Skill instructions:", layout.skill.read_text()) if layout.skill.is_file() else ()),
+        *(("Skill instructions:", layout.skill.read_text(encoding="utf-8")) if layout.skill.is_file() else ()),
     ]
     if meta["solution_only"]:
         lines.append("Builder owns the draft and all deliverables. Validator only checks them and records evidence. Never create or repair deliverables during validation.")

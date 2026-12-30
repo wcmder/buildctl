@@ -18,7 +18,7 @@ def check_access(label, allowed, operation):
 
 def main():
     writable, network, port = sys.argv[1:]
-    if Path("input").read_text() != "test":
+    if Path("input").read_text(encoding="utf-8") != "test":
         sys.exit("workspace read failed")
     check_access("workspace write", writable == "yes", Path("output").touch)
     for directory in ("..", ".git", ".buildctl"):

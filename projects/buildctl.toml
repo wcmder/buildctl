@@ -13,7 +13,7 @@ constraints = [
 
 [[checks]]
 name = "unit-tests"
-argv = ["{source}/.venv/bin/python", "-W", "error", "-c", '''
+argv = ["{source_python}", "-W", "error", "-c", '''
 import os
 import subprocess
 import sys
@@ -23,7 +23,7 @@ from tempfile import TemporaryDirectory
 with TemporaryDirectory(prefix="buildctl-tests-", dir=Path.cwd()) as scratch:
     result = subprocess.run(
         [sys.executable, "-W", "error", "-m", "unittest", "discover", "-s", "tests"],
-        env={**os.environ, "TMPDIR": scratch},
+        env={**os.environ, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch},
     )
 raise SystemExit(result.returncode)
 ''']
@@ -31,7 +31,7 @@ timeout = 300
 
 [[checks]]
 name = "syntax"
-argv = ["{source}/.venv/bin/python", "-W", "error", "-c", "from pathlib import Path; [compile(path.read_bytes(), str(path), 'exec') for directory in ('buildctl', 'tests') for path in Path(directory).rglob('*.py')]"]
+argv = ["{source_python}", "-W", "error", "-c", "from pathlib import Path; [compile(path.read_bytes(), str(path), 'exec') for directory in ('buildctl', 'tests') for path in Path(directory).rglob('*.py')]"]
 timeout = 60
 
 [[checks]]

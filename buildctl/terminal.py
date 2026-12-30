@@ -42,6 +42,14 @@ def warn(message):
     recovery(f"[WARNING] {message}")
 
 
+def configure_windows_streams():
+    if sys.platform == "win32":
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure and not stream.isatty():
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def prompt_multiline(label, *, empty_exits=False, retry=False):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return input(label).strip()
@@ -79,13 +87,15 @@ def prompt_multiline(label, *, empty_exits=False, retry=False):
           + (" Submit a blank follow-up to exit." if empty_exits else ""))
     try:
         # Request distinct modified keys and restore the terminal's prior mode on exit.
-        sys.stdout.write("\x1b[>1u")
-        sys.stdout.flush()
+        if sys.platform != "win32":
+            sys.stdout.write("\x1b[>1u")
+            sys.stdout.flush()
         message = [("ansired", label)] if retry else label
         return prompt(message, multiline=True, key_bindings=bindings).strip()
     finally:
-        sys.stdout.write("\x1b[<u")
-        sys.stdout.flush()
+        if sys.platform != "win32":
+            sys.stdout.write("\x1b[<u")
+            sys.stdout.flush()
         for sequence, original in original_keys.items():
             if original is None:
                 del ANSI_SEQUENCES[sequence]

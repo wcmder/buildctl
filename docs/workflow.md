@@ -2,6 +2,9 @@
 
 [Back to README](../README.md) · [CLI reference](../README.md#cli-reference) · [Run files and evidence](../README.md#run-files-and-attempt-evidence)
 
+
+On Windows, each agent stage requires a successful native `codex exec` permission preflight. Verify and Collect separately check the direct command sandbox before dispatch. Keep saved runs on the platform that created them. See the [Windows preview](../README.md#windows-preview) for platform requirements.
+
 ## Choose a workflow
 
 | Mode | Can edit project files? | Evidence available | Main output |

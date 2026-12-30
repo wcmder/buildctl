@@ -9,7 +9,7 @@ from .handoffs import AGENT_OUTCOMES, saved_readback
 
 def record(directory, name):
     path = directory / f"{name}.json"
-    return json.loads(path.read_text()) if path.is_file() else {}
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
 def handoff_digest(evidence, stage, *context):
@@ -77,7 +77,7 @@ class ReviewEvidence:
             saved = record(self.directory, "reconciliation")
             if not saved:
                 return "UNKNOWN"
-            return saved_readback(saved, self.validation, (self.directory / "validate.md").read_text())
+            return saved_readback(saved, self.validation, (self.directory / "validate.md").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             # Unreadable or inconsistent readback cannot authorize writes or completion.
             return "UNKNOWN"

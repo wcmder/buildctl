@@ -36,7 +36,7 @@ def save(directory, stage, outcome, **fields):
     data = dict(stage=stage, outcome=outcome, **fields)
     path = directory / f"{stage}.json"
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
     return data
 
@@ -52,7 +52,7 @@ def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution
             raise ValueError("expected unique acceptance criteria on line 2")
         fields["criteria"] = criteria
     if stage in {"validate", "review"}:
-        criteria = json.loads((plan / "plan.json").read_text())["criteria"]
+        criteria = json.loads((plan / "plan.json").read_text(encoding="utf-8"))["criteria"]
         results = json.loads(lines[1] if len(lines) > 1 else "null")
         if not isinstance(results, dict) or set(results) != set(criteria):
             raise ValueError("line 2 must assess every planned criterion")

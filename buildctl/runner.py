@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirector
 from threading import Event, Thread
 from uuid import uuid4
 
-from . import gateway
+from . import gateway, windows_runtime
 from .processes import run_command
 from .terminal import visible, warn
 
@@ -73,7 +73,7 @@ def filtered_log(path):
             yield raw
         finally:
             raw.seek(0)
-            with path.open("w") as output:
+            with path.open("w", encoding="utf-8") as output:
                 for line in raw:
                     output.write(redact(line.decode(errors="replace")))
 
@@ -94,7 +94,7 @@ def snapshot(workspace, index):
 
 
 def codex_executable():
-    executable = shutil.which("codex")
+    executable = windows_runtime.executable("codex") if sys.platform == "win32" else shutil.which("codex")
     if executable:
         return executable
     if platform.system() == "Darwin":
@@ -197,6 +197,8 @@ def save_gateway_artifact(path, stream):
 
 
 def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, allow_network=False, offline=False, backend_gw=None, artifact_build=False):
+    if backend_gw:
+        gateway.require_supported_platform()
     offline = offline or stage not in {"research", "execute", "validate"}
     # Only the workflow can promote a validated Reviewer response to review.md.
     answer = evidence / ("review.pending.md" if stage == "review" else f"{stage}.md")
@@ -205,10 +207,11 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
     # Executor already has a newly committed UNKNOWN marker for safe readback.
     if stage != "execute":
         previous.append(evidence / f"{stage}.json")
-    archive_existing(evidence, previous)
+    if sys.platform != "win32":
+        archive_existing(evidence, previous)
     sandbox = "workspace-write" if stage in {"build", "validate", "execute"} or (stage == "research" and allow_network and not offline) else "read-only"
     network_access = "true" if allow_network and not standalone and not offline else "false"
-    git_executable = shutil.which("git")
+    git_executable = windows_runtime.executable("git") if sys.platform == "win32" else shutil.which("git")
     if not git_executable and not standalone:
         raise FileNotFoundError("Git executable not found on PATH")
     with TemporaryDirectory(prefix="buildctl-agent-") as bin_dir:
@@ -216,9 +219,12 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         raw_answer = Path(bin_dir) / "answer"
         git_wrapper = Path(bin_dir) / "git"
         policy = Path(__file__).with_name("git_read_only.py").resolve()
-        invocation = "false" if standalone else shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
-        git_wrapper.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
-        git_wrapper.chmod(0o500)
+        if sys.platform == "win32":
+            windows_runtime.git_launcher(Path(bin_dir), None if standalone else git_executable)
+        else:
+            invocation = "false" if standalone else shlex.join([sys.executable, str(policy), str(Path(git_executable).resolve())])
+            git_wrapper.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n', encoding="utf-8")
+            git_wrapper.chmod(0o500)
         agent_path = os.pathsep.join([bin_dir, os.environ.get("PATH", os.defpath)])
         if backend_gw:
             gateway.logger.debug("Stage=%s attempt=%d sandbox=%s network=%s", stage, attempt, sandbox, network_access)
@@ -248,6 +254,8 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             "--ephemeral", "--sandbox", sandbox, "--output-last-message", str(raw_answer),
             "-c", f"sandbox_workspace_write.network_access={network_access}", "-C", str(workspace),
         ]
+        if sys.platform == "win32":
+            command.extend(["--ignore-rules", "-c", 'windows.sandbox="elevated"'])
         if offline:
             command.extend(["-c", 'web_search="disabled"', "-c", "mcp_servers={}"])
             for feature in ("apps", "browser_use", "computer_use", "hooks", "plugins", "remote_plugin",
@@ -267,6 +275,11 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         if model:
             command.extend(["--model", model])
         command.extend(["-c", f"shell_environment_policy.set.PATH={json.dumps(agent_path)}", "--json", "-"])
+        if sys.platform == "win32":
+            windows_runtime.check_agent_sandbox(
+                command, writable=sandbox == "workspace-write", network=network_access == "true",
+            )
+            archive_existing(evidence, previous)
         finished = Event()
 
         def report_progress():
@@ -287,19 +300,21 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         finally:
             finished.set()
             progress.join()
-            with raw_path.open(errors="replace") as raw, log_path.open("w") as output:
+            with raw_path.open(encoding="utf-8", errors="replace") as raw, log_path.open("w", encoding="utf-8") as output:
                 for line in raw:
                     output.write(redact_event(line))
             if stage != "summary" and raw_answer.exists():
-                answer.write_text(redact(raw_answer.read_text()))
+                answer.write_text(redact(raw_answer.read_text(encoding="utf-8")), encoding="utf-8")
         # Raw summary JSON is private to the agent call until the workflow validates it.
-        result = redact(raw_answer.read_text()).strip() if stage == "summary" else answer.read_text().strip()
+        result = redact(raw_answer.read_text(encoding="utf-8")).strip() if stage == "summary" else answer.read_text(encoding="utf-8").strip()
     if not result:
         raise ValueError(f"{stage} agent returned an empty report")
     return result
 
 
 def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False, backend_gw=None):
+    if backend_gw:
+        gateway.require_supported_platform()
     logs = evidence / "checks"
     archive_existing(evidence, [logs, evidence / "checks.json"])
     logs.mkdir(exist_ok=True)
@@ -310,11 +325,18 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
             "-c", 'permissions.buildctl-offline.extends=":workspace"',
             "-c", "permissions.buildctl-offline.network.enabled=false", "--",
         ]
-        subprocess.run([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
-                       capture_output=True, check=True, timeout=30)
+        if sys.platform == "win32":
+            windows_runtime.check_sandbox(sandbox, writable=True, network=False)
+        else:
+            run_command([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
+                        capture_output=True, check=True, timeout=30)
     results = []
     for check in checks:
-        replacements = {"source": str(source), "workspace": str(workspace)}
+        source_python = Path(source) / (".venv/Scripts/python.exe" if sys.platform == "win32" else ".venv/bin/python")
+        replacements = {"source": str(source), "workspace": str(workspace), "source_python": str(source_python)}
+        inputs = [*check["argv"], *check.get("env", {}).values()]
+        if any("{source_python}" in value for value in inputs) and not source_python.is_file():
+            raise ValueError(f"Create the source virtual environment or restore its interpreter at {source_python}")
 
         def expand(value):
             for key, replacement in replacements.items():
@@ -339,7 +361,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
             except (OSError, subprocess.TimeoutExpired) as error:
                 result["error"] = redact(str(error))
         results.append(result)
-    (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n")
+    (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return all(result.get("exit_code") == 0 for result in results)
 
 
@@ -347,6 +369,8 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
         return
+    if backend_gw:
+        gateway.require_supported_platform()
     destination = evidence / "evidence" / phase
     archive_existing(destination.parent, [destination])
     destination.mkdir(parents=True, exist_ok=True)
@@ -360,8 +384,11 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
                 "-c", 'permissions.buildctl-evidence.filesystem= { ":root" = "read" }',
                 "-c", f"permissions.buildctl-evidence.network.enabled={str(network).lower()}", "--",
             ]
-            subprocess.run([*command, sys.executable, "-c", "pass"], cwd=workspace,
-                           capture_output=True, check=True, timeout=30)
+            if sys.platform == "win32":
+                windows_runtime.check_sandbox(command, writable=False, network=network)
+            else:
+                run_command([*command, sys.executable, "-c", "pass"], cwd=workspace,
+                            capture_output=True, check=True, timeout=30)
             sandboxes[network] = command
         return sandboxes[network]
 
@@ -404,8 +431,11 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
         sandbox = collector_sandbox(live)
-        env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL") if key in os.environ}
-        env.update(PATH=os.defpath, PYTHONDONTWRITEBYTECODE="1")
+        if sys.platform == "win32":
+            env = windows_runtime.collector_environment()
+        else:
+            env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL") if key in os.environ}
+            env.update(PATH=os.defpath, PYTHONDONTWRITEBYTECODE="1")
         env.update({key: expand(value) for key, value in collector.get("env", {}).items()})
         result.update(argv=argv, log=f"{collector['name']}.log")
         print_command(shlex.join(argv), stage_label("evidence", attempt, bracketed=True, run_id=run_id))
@@ -420,5 +450,5 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
         results.append(result)
     # Resume uses the published index as the completion marker for collection.
     temporary = destination / "index.json.tmp"
-    temporary.write_text(json.dumps(results, indent=2) + "\n")
+    temporary.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     temporary.replace(destination / "index.json")

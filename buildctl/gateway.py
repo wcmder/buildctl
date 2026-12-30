@@ -39,7 +39,13 @@ def configure_debug(enabled):
         logger.addHandler(handler)
 
 
+def require_supported_platform():
+    if sys.platform == "win32":
+        raise ValueError("The private gateway backend requires macOS Keychain and sandbox-exec")
+
+
 def profile(name):
+    require_supported_platform()
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
         raise ValueError("invalid --backend-gw name")
     logger.debug("Loading profile %s", name)
@@ -47,7 +53,7 @@ def profile(name):
     if not path.is_file():
         raise ValueError(f"gateway profile not found: {path}")
     try:
-        config = json.loads(path.read_text())
+        config = json.loads(path.read_text(encoding="utf-8"))
     except TimeoutError as error:
         raise ValueError(f"timed out reading gateway profile {path}: {error}") from None
     if not isinstance(config, dict) or not isinstance(config.get("base_url"), str):
@@ -358,6 +364,7 @@ def sandbox_command(workspace, *, writable, network):
 
 
 def check_sandbox():
+    require_supported_platform()
     try:
         _probe_sandbox()
         logger.debug("Sandbox preflight passed")
@@ -371,7 +378,7 @@ def _probe_sandbox():
     with TemporaryDirectory(prefix="buildctl-preflight-") as temp, socket.socket() as listener:
         workspace = Path(temp) / "workspace"
         workspace.mkdir()
-        (workspace / "input").write_text("test")
+        (workspace / "input").write_text("test", encoding="utf-8")
         for directory in (".git", ".buildctl"):
             (workspace / directory).mkdir()
         listener.bind(("127.0.0.1", 0))

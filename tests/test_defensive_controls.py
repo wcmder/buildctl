@@ -41,6 +41,7 @@ class Presentation(unittest.TestCase):
 
 
 class ShellLifecycle(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
     def test_interrupt_cleans_up_group_and_reaps_leader(self):
         for error in (subprocess.TimeoutExpired("test", 1), KeyboardInterrupt()):
             with self.subTest(error=type(error)), patch.object(subprocess, "Popen") as launch, \
@@ -53,6 +54,7 @@ class ShellLifecycle(unittest.TestCase):
                 kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
                 process.wait.assert_called_once()
 
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
     def test_success_also_cleans_up_its_group(self):
         with patch.object(subprocess, "Popen") as launch, patch.object(os, "killpg") as kill_group:
             process = launch.return_value.__enter__.return_value
@@ -64,11 +66,12 @@ class ShellLifecycle(unittest.TestCase):
             process.wait.assert_called_once()
 
     def test_normal_exit_and_timeout(self):
-        result = gateway.run_shell([sys.executable, "-c", "print(123)"], cwd=".", env={}, timeout=5)
-        self.assertEqual(result.stdout, b"123\n")
+        result = gateway.run_shell([sys.executable, "-c", "print(123)"], cwd=".", env=os.environ.copy(), timeout=5)
+        self.assertEqual(result.stdout.splitlines(), [b"123"])
         self.assertEqual(result.returncode, 0)
         with self.assertRaises(subprocess.TimeoutExpired):
-            gateway.run_shell(["/bin/sleep", "5"], cwd=".", env={}, timeout=0.1)
+            gateway.run_shell([sys.executable, "-c", "import time; time.sleep(5)"],
+                              cwd=".", env=os.environ.copy(), timeout=0.1)
 
 
 class CheckoutVerification(unittest.TestCase):
@@ -76,15 +79,10 @@ class CheckoutVerification(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.workspace = self.root / "checkout"
         self.workspace.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=self.workspace, check=True)
         (self.workspace / ".gitignore").write_text("runtime/\n")
         (self.workspace / "runtime").mkdir()
         self.file = self.workspace / "runtime/config"
         self.file.write_text("initial")
-        (self.workspace / "current").symlink_to("runtime/config")
-        subprocess.run(["git", "add", "."], cwd=self.workspace, check=True)
-        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                        "commit", "-qm", "base"], cwd=self.workspace, check=True)
 
     def test_digest_covers_partial_last_chunk_and_empty_files(self):
         prefix = b"x" * (512 * 1024)
@@ -99,8 +97,8 @@ class CheckoutVerification(unittest.TestCase):
         empty.unlink()
         self.assertNotEqual(checkout_digest(self.workspace), original)
 
-    def test_ignored_referent_is_part_of_verification(self):
-        tree = runner.snapshot(self.workspace, self.root / "index")
+    def test_ignored_file_is_part_of_verification(self):
+        tree = "a" * 40
         (self.root / "verified-tree").write_text(tree)
         (self.root / "verify.json").write_text(json.dumps({"checkout_sha256": checkout_digest(self.workspace)}))
         self.assertTrue(matches_verification(self.workspace, self.root, tree))
@@ -108,9 +106,31 @@ class CheckoutVerification(unittest.TestCase):
         self.assertFalse(matches_verification(self.workspace, self.root, tree))
         self.file.write_text("initial")
         self.assertTrue(matches_verification(self.workspace, self.root, tree))
-        self.file.chmod(0o755)
+        # The read-only bit affects verification on both platforms.
+        self.addCleanup(self.file.chmod, 0o600)
+        self.file.chmod(0o400)
         self.assertFalse(matches_verification(self.workspace, self.root, tree))
 
+    @unittest.skipIf(os.name == "nt", "POSIX fingerprint follows contained symlinks")
+    def test_ignored_symlink_referent_is_part_of_verification(self):
+        (self.workspace / "current").symlink_to("runtime/config")
+        original = checkout_digest(self.workspace)
+        self.file.write_text("updated")
+        self.assertNotEqual(checkout_digest(self.workspace), original)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows reparse points")
+    def test_windows_verification_rejects_symlinks(self):
+        link = self.workspace / "current"
+        try:
+            link.symlink_to("runtime/config")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("creating a symlink requires Developer Mode or symlink privileges")
+            raise
+        with self.assertRaisesRegex(ValueError, "Windows reparse point"):
+            checkout_digest(self.workspace)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX virtualenv symlinks")
     def test_checkout_fingerprints_declared_virtualenv_interpreter(self):
         interpreter = self.root / "python3.14"
         interpreter.write_bytes(b"first")
@@ -128,6 +148,7 @@ class CheckoutVerification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside verified checkout"):
             checkout_digest(self.workspace)
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX symlink traversal")
     def test_external_and_missing_links_stop_verification(self):
         link = self.workspace / "link"
         link.symlink_to(self.root)
