@@ -111,6 +111,15 @@ def publish_markdown(path, text, *, temporary):
     temporary.replace(path)
 
 
+def gateway_read_paths(layout, meta):
+    """Supply the run's evidence and selected checkout to gateway agents."""
+    source = Path(meta["source"])
+    checkout = layout.checkout(source=source, in_place=meta["in_place"], solution_only=meta["solution_only"])
+    # The source interpreter is required by workspace commands. Keep other source
+    # files outside the read scope when the selected checkout is isolated.
+    return layout.root, checkout, source / ".venv"
+
+
 def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
     layout = RunLayout(run)
     evidence = layout.attempt(attempt)
@@ -131,7 +140,8 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
         prompt = summary_prompt(run, meta, evidence, stage, attempt, status, state_detail(run, stage, attempt, detail), state=state)
         response = agent(workspace, evidence, "summary", prompt, agent_model(meta, "summary"), meta["timeout"],
               attempt=attempt, run_id=layout.run_id, standalone=meta["standalone"],
-              offline=True, allow_network=False, backend_gw=meta.get("backend_gw"))
+              offline=True, allow_network=False, backend_gw=meta.get("backend_gw"),
+              gateway_read_paths=gateway_read_paths(layout, meta) if meta.get("backend_gw") else ())
         data = publish_summary(run, stage, attempt, status, json.loads(response))
     files, durable = {}, {}
     if stage == "complete":
@@ -503,6 +513,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     agent_model(meta, stage), meta["timeout"], attempt=attempt, run_id=layout.run_id,
                     standalone=meta["standalone"], backend_gw=meta.get("backend_gw"),
                     artifact_build=solution_only and stage == "build",
+                    gateway_read_paths=gateway_read_paths(layout, meta) if meta.get("backend_gw") else (),
                     allow_network=network and not meta["standalone"],
                     offline=not network,
                 )

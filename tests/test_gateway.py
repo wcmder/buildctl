@@ -453,7 +453,12 @@ class GatewayTest(unittest.TestCase):
                 patch.object(gateway, "run", return_value="done") as run:
             runner.agent(self.root, self.root, "build", "goal", "private", 10,
                          attempt=1, allow_network=True, backend_gw="office")
-        sandbox.assert_called_once_with(self.root, writable=True, network=False)
+        sandbox.assert_called_once()
+        self.assertEqual(sandbox.call_args.args, (self.root,))
+        self.assertTrue(sandbox.call_args.kwargs["writable"])
+        self.assertFalse(sandbox.call_args.kwargs["network"])
+        self.assertIn(self.root, sandbox.call_args.kwargs["read_paths"])
+        self.assertNotEqual(run.call_args.kwargs["home"], Path.home())
         self.assertFalse(run.call_args.kwargs["web_enabled"])
 
     def test_builder_generation_recovery_is_bounded(self):

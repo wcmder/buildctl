@@ -196,7 +196,7 @@ def save_gateway_artifact(path, stream):
                 temporary.unlink(missing_ok=True)
 
 
-def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, allow_network=False, offline=False, backend_gw=None, artifact_build=False):
+def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id=None, standalone=False, allow_network=False, offline=False, backend_gw=None, artifact_build=False, gateway_read_paths=()):
     if backend_gw:
         gateway.require_supported_platform()
     offline = offline or stage not in {"research", "execute", "validate"}
@@ -229,14 +229,19 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         if backend_gw:
             gateway.logger.debug("Stage=%s attempt=%d sandbox=%s network=%s", stage, attempt, sandbox, network_access)
             network = network_access == "true"
-            prefix = gateway.sandbox_command(workspace, writable=sandbox == "workspace-write", network=network)
+            home = Path(bin_dir) / "home"
+            home.mkdir(mode=0o700)
+            prefix = gateway.sandbox_command(
+                workspace, writable=sandbox == "workspace-write", network=network,
+                read_paths=(Path(bin_dir), policy.parent, evidence, *gateway_read_paths),
+            )
             label = stage_label(stage, attempt, bracketed=True, run_id=run_id)
             # Keep the run directory's log file closed during the network request.
             with SpooledTemporaryFile(mode="w+", encoding="utf-8", max_size=1024 * 1024) as log:
                 try:
                     report = gateway.run(backend_gw, model, redact(prompt), timeout, workspace,
                                          prefix, agent_path, log, redact, lambda cmd: print_command(cmd, label),
-                                         network=network, builder=stage == "build",
+                                         network=network, builder=stage == "build", home=home,
                                          web_enabled=stage in {"research", "validate"} and not offline)
                     if stage != "summary":
                         gateway.logger.debug("Writing %s report", stage)
@@ -312,6 +317,17 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
     return result
 
 
+def check_environment():
+    """Pass only environment variables needed for local command execution."""
+    keys = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP")
+    if sys.platform == "win32":
+        keys += ("SystemRoot", "WINDIR", "SystemDrive", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    env.setdefault("PATH", os.defpath)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
 def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False, backend_gw=None):
     if backend_gw:
         gateway.require_supported_platform()
@@ -346,7 +362,8 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
         argv = [expand(arg) for arg in check["argv"]]
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **{key: expand(value) for key, value in check.get("env", {}).items()}}
+        env = check_environment()
+        env.update({key: expand(value) for key, value in check.get("env", {}).items()})
         log_path = logs / (check["name"] + ".log")
         result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
         with filtered_log(log_path) as log:

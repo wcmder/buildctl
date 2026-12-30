@@ -326,6 +326,21 @@ class Workflow(unittest.TestCase):
         self.assertFalse((before / "probe.log").exists())
         self.assertEqual((self.root / "evidence/after/probe.log").read_text().strip(), "site-lab")
 
+    def test_verify_does_not_inherit_ambient_credentials(self):
+        check = {
+            "name": "environment",
+            "argv": [sys.executable, "-c",
+                     "import os, sys; "
+                     "assert 'LAB_PASSWORD' not in os.environ; "
+                     "assert 'BUILDCTL_PRIVATE_VALUE' not in os.environ; "
+                     "assert os.environ['CHECK_WORKSPACE'] == sys.argv[1]; "
+                     "assert 'PATH' in os.environ",
+                     "{workspace}"],
+            "env": {"CHECK_WORKSPACE": "{workspace}"},
+        }
+        with patch.dict(os.environ, LAB_PASSWORD="test-password", BUILDCTL_PRIVATE_VALUE="test-value"):
+            self.assertTrue(runner.verify(self.source, self.source, self.root, [check], attempt=1, offline=True))
+
     def test_source_only_collector_uses_separate_source_and_minimal_environment(self):
         workspace = self.root / "isolated"
         workspace.mkdir()

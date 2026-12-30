@@ -147,7 +147,7 @@ All requests still go to the selected gateway. Set `model` to a private fallback
 
 Use the API base URL. The client appends `/chat/completions`. For a private certificate authority, add `ca_pem` containing the PEM certificate. Keep the token in Keychain. Run metadata stores the profile name and model choices. Resume reads credentials from Keychain again. Authentication or gateway errors stop the stage without switching providers.
 
-Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, allowed and denied writes, protection of Git and state directories, and allowed and denied loopback connections. A failed check stops the run before any model request.
+Every agent, including Summarizer, sends its prompt and any tool results to the selected gateway. Gateway mode runs independently of the Codex CLI and uses macOS Keychain and `/usr/bin/sandbox-exec`. The native sandbox enforces stage-specific workspace writes and network access for shell commands, verification checks and evidence collectors. Before creating or resuming a gateway run, buildctl tests all four combinations of write and network access with temporary files and a localhost listener. It checks workspace reads, rejects reads outside the approved paths, and verifies write and loopback restrictions. Gateway agent shell tools read only the run files, selected checkout, source virtual environment, and required system tools. They use a scratch home, so they cannot use the operator’s ambient SSH configuration or credential files. Trusted manifest commands retain their separate sandbox policy. A failed check stops the run before any model request.
 
 ### Gateway rate limits
 
@@ -214,7 +214,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
 buildctl resume RUN_ID --debug 2>gateway-debug.log
 ```
 
-Gateway shell commands run in separate process groups. A timeout or interruption stops the command group before the error returns. Check remote state independently if a command might have changed a target.
+On macOS, gateway shell commands run in separate process groups. Cleanup stops the group after success, timeout, or interruption. It does not guarantee cleanup of descendants that leave the group. Check remote state independently if a command might have changed a target.
 
 To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The gateway recalculates the remaining time before sending the request, waiting for headers and reading the response body. A deadline also interrupts a slow response even when the server keeps sending chunks. Builder restarts from its saved stage with existing files and a fresh conversation.
 
@@ -398,7 +398,7 @@ For solution-only runs, `validate.json` records a fingerprint of the Builder dra
 
 ### Implementation checkout requirements
 
-Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Interpreter links in `.venv/bin` can point to the external executable declared in `.venv/pyvenv.cfg`, and verification fingerprints that executable too. Other external links require an isolated checkout or removal. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`.
+Verification fingerprints the checkout, including ignored files, file modes and internal symlink targets. It excludes the root Git metadata. Interpreter links in `.venv/bin` can point to the external executable declared in `.venv/pyvenv.cfg`, and verification fingerprints that executable too. Other external links require an isolated checkout or removal. Keep generated logs and mutable caches outside the checkout during verification. Checks and collectors default to `PYTHONDONTWRITEBYTECODE=1`. Verify inherits only local runtime settings such as PATH, home, locale, temporary directories, and required Windows variables. Declare additional non-secret settings in the check’s `env` table. Ambient credentials are excluded. If a check needs `PYTHONPATH`, set it explicitly in the manifest.
 
 Broken links, links outside the checkout, links into Git metadata and special files stop verification. If an ignored virtual environment links to an external interpreter, use `--isolated` or move the environment outside the checkout. A separate source configuration directory, system tools and remote state are outside the checkout fingerprint.
 

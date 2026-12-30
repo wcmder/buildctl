@@ -340,14 +340,14 @@ def test_model(name, model, timeout):
         payload["tools"] = [SHELL]
 
 
-def sandbox_command(workspace, *, writable, network):
+def sandbox_command(workspace, *, writable, network, read_paths=None):
     """Apply the stage restrictions to tool processes, independently of model transport."""
     executable = "/usr/bin/sandbox-exec"
     if not os.access(executable, os.X_OK):
         raise FileNotFoundError("gateway tools require macOS sandbox-exec")
     rules = [
         "(version 1)", "(deny default)",
-        "(allow process-exec process-fork file-read* sysctl-read mach-lookup)",
+        "(allow process-exec process-fork file-read-metadata sysctl-read mach-lookup)",
         '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc"))',
         '(allow file-write* (literal "/dev/null"))',
     ]
@@ -359,8 +359,35 @@ def sandbox_command(workspace, *, writable, network):
     if network:
         rules.append("(allow network*)")
     root = workspace.resolve()
-    return [executable, "-D", f"WORKSPACE={root}", "-D", f"GIT={root / '.git'}",
-            "-D", f"STATE={root / '.buildctl'}", "-p", "\n".join(rules)]
+    parameters = [executable, "-D", f"WORKSPACE={root}", "-D", f"GIT={root / '.git'}",
+                  "-D", f"STATE={root / '.buildctl'}"]
+    if read_paths is None:
+        # Host-declared check and collector commands retain their existing access.
+        rules.append("(allow file-read*)")
+    else:
+        system_roots = (
+            "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/share",
+            "/System/Library", "/System/Cryptexes/OS", "/Library/Developer/CommandLineTools", "/opt/homebrew/Cellar",
+            "/opt/homebrew/bin", "/opt/homebrew/lib", "/opt/homebrew/opt",
+            "/private/etc/ssl", "/private/etc/resolv.conf", "/private/etc/hosts",
+            "/private/var/db/timezone", "/dev/null", "/dev/random", "/dev/urandom",
+        )
+        home = Path.home().resolve()
+        paths = (root, *read_paths, Path(sys.base_prefix), *map(Path, system_roots))
+        approved = tuple(dict.fromkeys(Path(path).resolve() for path in paths))
+        parents = dict.fromkeys(parent for path in approved for parent in path.parents)
+        for index, path in enumerate(approved):
+            if home.is_relative_to(path):
+                raise ValueError("Gateway agent read scope cannot include the operator home directory")
+            key = f"READ_{index}"
+            mode = "literal" if path.is_file() else "subpath"
+            parameters.extend(["-D", f"{key}={path}"])
+            rules.append(f'(allow file-read* file-map-executable ({mode} (param "{key}")))')
+        for index, parent in enumerate(parents):
+            key = f"PARENT_{index}"
+            parameters.extend(["-D", f"{key}={parent}"])
+            rules.append(f'(allow file-read* (literal (param "{key}")))')
+    return [*parameters, "-p", "\n".join(rules)]
 
 
 def check_sandbox():
@@ -379,6 +406,7 @@ def _probe_sandbox():
         workspace = Path(temp) / "workspace"
         workspace.mkdir()
         (workspace / "input").write_text("test", encoding="utf-8")
+        (workspace.parent / "private").write_text("fixture", encoding="utf-8")
         for directory in (".git", ".buildctl"):
             (workspace / directory).mkdir()
         listener.bind(("127.0.0.1", 0))
@@ -387,15 +415,15 @@ def _probe_sandbox():
         for writable in (False, True):
             for network in (False, True):
                 logger.debug("Sandbox probe writable=%s network=%s", writable, network)
-                policy = sandbox_command(workspace, writable=writable, network=network)
-                command = [*policy, sys.executable, "-I", "-B", str(probe),
-                           "yes" if writable else "no", "yes" if network else "no", port]
+                policy = sandbox_command(workspace, writable=writable, network=network, read_paths=(probe,))
+                command = [*policy, str(Path(sys.executable).resolve()), "-I", "-B", str(probe),
+                           "yes" if writable else "no", "yes" if network else "no", port, str(workspace.parent / "private")]
                 try:
                     result = subprocess.run(command, cwd=workspace, capture_output=True, text=True, timeout=10)
                 except subprocess.TimeoutExpired:
                     raise ValueError("gateway sandbox check timed out") from None
                 if result.returncode or result.stdout.strip() != "passed":
-                    error = result.stderr.strip() or "probe did not confirm enforcement"
+                    error = result.stderr.strip() or f"probe did not confirm enforcement (exit {result.returncode})"
                     raise ValueError(f"gateway sandbox check failed ({writable=}, {network=}): {error}")
 
 
@@ -404,7 +432,7 @@ def run_shell(argv, *, cwd, env, timeout):
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
-def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False, builder=False):
+def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, preview, *, network, web_enabled=False, builder=False, home=None):
     deadline = monotonic() + timeout
 
     def remaining():
@@ -416,7 +444,7 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
     tools = [SHELL, *web.TOOLS] if web_enabled else [SHELL]
     arguments = {item["function"]["name"]: item["function"]["parameters"]["required"][0] for item in tools}
     messages = [{"role": "user", "content": prompt}]
-    env = {"PATH": path, "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
+    env = {"PATH": path, "HOME": str(home if home is not None else workspace), "LANG": "en_US.UTF-8"}
     if network:
         env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
     recoveries = 0

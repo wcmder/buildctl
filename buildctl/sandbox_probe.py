@@ -17,9 +17,11 @@ def check_access(label, allowed, operation):
 
 
 def main():
-    writable, network, port = sys.argv[1:]
+    writable, network, port, *private = sys.argv[1:]
     if Path("input").read_text(encoding="utf-8") != "test":
         sys.exit("workspace read failed")
+    if private:
+        check_access("read outside allowed roots", False, Path(private[0]).read_bytes)
     check_access("workspace write", writable == "yes", Path("output").touch)
     for directory in ("..", ".git", ".buildctl"):
         check_access(f"write in {directory}", False, (Path(directory) / "probe").touch)
