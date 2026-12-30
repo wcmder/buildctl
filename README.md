@@ -505,6 +505,7 @@ Use the included `projects/buildctl.toml` manifest to edit this project in an is
 
 ```sh
 buildctl --state-dir ../buildctl-runs run --workspace . --isolated --read-only-check
+buildctl --state-dir ../buildctl-runs resume RUN_ID
 ```
 
 Keep the state directory outside the source checkout. An isolated run starts from committed source, so commit any changes you want the run to start with.
