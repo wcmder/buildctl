@@ -2,6 +2,7 @@ name = "aws-vpngw"
 
 constraints = [
   "Design and diagram the AWS VPN topology described in the goal. Use supplied configuration and references first. Label assumptions and distinguish proposed resources from observed resources. Keep credentials and tunnel pre-shared keys out of all artifacts.",
+  "In both the editable draw.io diagram and SVG preview, draw a visible line sample beside each legend label. Match each sample to the corresponding diagram connectors. Use the label to explain what the line represents and let the sample show its visual style.",
   "For AWS Site-to-Site VPN, show the customer gateway device, the AWS gateway type, the VPN connections and individual tunnels, and the relevant VPCs and networks. Label routing, redundancy and failover paths where known. Use the gateway type and routing method supported by the evidence.",
   "Planner must include an editable draw.io diagram and a matching SVG preview in the acceptance criteria for every run.",
   "Builder must generate aws-vpngw.drawio and aws-vpngw.svg directly in its artifacts directory from the same topology. Write uncompressed mxfile XML with an mxGraphModel, editable vertices, labels and connectors. Generate SVG directly from the same positions and link paths.",
