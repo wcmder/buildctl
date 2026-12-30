@@ -20,7 +20,7 @@ from . import attempts, publication, routing
 from . import gateway
 from .runner import AGENT_ROLES, git, redact, sensitive_name
 from .storage import initialize_state, read_checkpoint, read_origins, read_state
-from .terminal import display, display_patch, prompt_multiline, recovery, visible, warn
+from .terminal import configure_windows_streams, display, display_patch, prompt_multiline, recovery, visible, warn
 from .workflow import WORKFLOW_VERSION, execute, load_run, state_detail, terminal_paths, validate_target, workspace_has_changes
 
 
@@ -48,7 +48,7 @@ def validate_project_context(project):
 
 
 def load_project(path, *, solution_only=False):
-    project = tomllib.loads(path.read_text())
+    project = tomllib.loads(path.read_text(encoding="utf-8"))
     validate_project_context(project)
     for field in ("checks", "evidence_sources"):
         entries = project.get(field, [])
@@ -136,7 +136,7 @@ def initialize(args, run):
     source = layout.scratch_workspace if standalone else Path(args.workspace).resolve()
     manifest = Path(args.project).resolve() if args.project else None
     if standalone:
-        context = tomllib.loads(manifest.read_text()) if manifest else {}
+        context = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest else {}
         project = {k: context[k] for k in ("name", "skill", "references", "constraints", "models") if k in context}
         validate_project_context(project)
     else:
@@ -180,7 +180,7 @@ def initialize(args, run):
     if not skill and project.get("skill"):
         skill = manifest.parent / project["skill"]
     if skill:
-        layout.skill.write_text(Path(skill).read_text())
+        layout.skill.write_text(Path(skill).read_text(encoding="utf-8"), encoding="utf-8")
     references = layout.references
     references.mkdir()
     for entry in project.get("references", []):
@@ -190,7 +190,7 @@ def initialize(args, run):
         else:
             shutil.copyfile(original, references / original.name)
     display_goal = " ".join(args.goal.split())
-    layout.goal.write_text(args.goal.rstrip("\n") + "\n")
+    layout.goal.write_text(args.goal.rstrip("\n") + "\n", encoding="utf-8")
     metadata = {
         "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
         "name": getattr(args, "name", None), "run_id": layout.run_id,
@@ -201,7 +201,7 @@ def initialize(args, run):
     }
     if getattr(args, "backend_gw", None):
         metadata["backend_gw"] = args.backend_gw
-    layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n")
+    layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     initialize_state(layout.state)
     attempts.sync_public_goal(layout, layout.attempt(1))
 
@@ -267,6 +267,7 @@ def cli_version():
 
 
 def main():
+    configure_windows_streams()
     parser = argparse.ArgumentParser(prog="buildctl")
     parser.add_argument("--version", action="version",
                         version=f"buildctl {cli_version()} (workflow format {WORKFLOW_VERSION})",
@@ -397,7 +398,7 @@ def main():
         if args.project and args.name is None:
             manifest = Path(args.project)
             try:
-                project_name = tomllib.loads(manifest.read_text()).get("name")
+                project_name = tomllib.loads(manifest.read_text(encoding="utf-8")).get("name")
             except (OSError, ValueError) as error:
                 start.error(visible(error))
             args.name = project_name if isinstance(project_name, str) and re.fullmatch(NAME_PATTERN, project_name) else manifest.stem
@@ -429,7 +430,7 @@ def main():
                     display(f"Skill:     {args.skill}")
                 if args.solution_only:
                     print("Workflow:  solution only")
-                config = tomllib.loads(Path(args.project).read_text()) if args.project else {}
+                config = tomllib.loads(Path(args.project).read_text(encoding="utf-8")) if args.project else {}
                 models = resolve_models(config, args.model, args.agent_model, args.gateway_models)
                 groups = {}
                 for role, model in models.items():

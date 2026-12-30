@@ -7,7 +7,7 @@ name = "buildctl"
 version = "0.1.0"
 description = "Goal-driven research, solution design and implementation workflows"
 requires-python = ">=3.11"
-dependencies = ["prompt-toolkit>=3.0.43,<4"]
+dependencies = ["prompt-toolkit>=3.0.43,<4", "distlib>=0.3.9,<1; sys_platform == 'win32'"]
 
 [project.scripts]
 buildctl = "buildctl.cli:main"

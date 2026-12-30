@@ -14,7 +14,7 @@ def venv_interpreter(root):
     config = root / ".venv/pyvenv.cfg"
     if config.is_symlink() or config.parent.is_symlink() or not config.is_file():
         return None
-    for line in config.read_text(errors="replace").splitlines():
+    for line in config.read_text(errors="replace", encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         if key.strip() != "executable":
             continue
@@ -30,6 +30,10 @@ def venv_interpreter(root):
 
 def checkout_digest(workspace, *, exclude_git=True):
     """Hash file contents and modes, including ignored files, without staging them."""
+    if os.name == "nt":
+        from .windows_files import checkout_digest as windows_digest
+
+        return windows_digest(workspace, exclude_git=exclude_git)
     root = workspace.resolve(strict=True)
     digest = hashlib.sha256()
     interpreter = venv_interpreter(root) if exclude_git else None
@@ -96,8 +100,18 @@ def solution_digest(build):
     artifacts = build / "artifacts"
     if draft.is_symlink() or not draft.is_file() or artifacts.is_symlink() or not artifacts.is_dir():
         raise ValueError(f"Restore the original Builder draft and artifacts directory in {build} before resuming")
-    with draft.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256")
+    if os.name == "nt":
+        from contextlib import ExitStack
+        from .windows_files import Files
+
+        files = Files()
+        with ExitStack() as stack:
+            files.pin(build, stack)
+            handle, _ = stack.enter_context(files.open(draft))
+            digest = files.hash_content(handle)
+    else:
+        with draft.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256")
     digest.update(bytes.fromhex(checkout_digest(artifacts, exclude_git=False)))
     return digest.hexdigest()
 
@@ -110,8 +124,8 @@ class CheckoutIdentity(NamedTuple):
 def verified_identity(evidence, *, require_pass=True):
     """Metadata outside the two identity fields cannot indicate a checkout change."""
     try:
-        report = json.loads((evidence / "verify.json").read_text())
-        tree = (evidence / "verified-tree").read_text().strip()
+        report = json.loads((evidence / "verify.json").read_text(encoding="utf-8"))
+        tree = (evidence / "verified-tree").read_text(encoding="utf-8").strip()
         digest = report["checkout_sha256"]
         if (not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", tree)
                 or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -132,8 +146,8 @@ def verification_digest(evidence):
     """Bind the checked identity, result and structured check observations."""
     try:
         identity = verified_identity(evidence, require_pass=False)
-        outcome = json.loads((evidence / "verify.json").read_text())["outcome"]
-        checks = json.loads((evidence / "checks.json").read_text())
+        outcome = json.loads((evidence / "verify.json").read_text(encoding="utf-8"))["outcome"]
+        checks = json.loads((evidence / "checks.json").read_text(encoding="utf-8"))
         if outcome not in {"PASS", "FAIL"} or not isinstance(checks, list):
             raise ValueError
         return hashlib.sha256(json.dumps((identity, outcome, checks), sort_keys=True).encode()).hexdigest()

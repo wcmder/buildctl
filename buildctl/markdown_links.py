@@ -13,6 +13,7 @@ _START = re.compile(
     r"|(?P<reference>^ {0,3}\[[^\]\n]+\]:[ \t]*)"
     r"|(?P<open>\[)|(?P<close>\](?:\([ \t]*)?)|(?P<blank>\n[ \t]*\n)", re.MULTILINE)
 _END = re.compile(r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)""")
+_WINDOWS_DRIVE = re.compile(r"^[a-zA-Z]:[/\\]")
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
@@ -83,6 +84,12 @@ def _mapped(path, mapping):
     return path
 
 
+def _external(url):
+    return url.startswith(("#", "?", "//")) or (
+        _SCHEME.match(url) and not (os.name == "nt" and _WINDOWS_DRIVE.match(url))
+    )
+
+
 def _local_path(raw, root):
     decoded = unquote(re.sub(r"\\([()\\])", r"\1", raw), errors="strict")
     path = Path(os.path.normpath(decoded))
@@ -113,7 +120,7 @@ def unique_deliverables(text, files, root):
             if len(links) == 1:
                 start, end = links[0]
                 url = line[start:end]
-                if not url.startswith(("#", "?", "//")) and not _SCHEME.match(url):
+                if not _external(url):
                     raw = re.split(r"[?#]", url, maxsplit=1)[0]
                     try:
                         path = _local_path(raw, root)
@@ -138,7 +145,7 @@ def unique_deliverables(text, files, root):
 def render(text, files, *, root=None, output=None, historical=None):
     """Map local destinations through public names and optionally back to fixed evidence."""
     def rewrite(url):
-        if not url or url.startswith(("#", "?", "//")) or _SCHEME.match(url):
+        if not url or _external(url):
             return url
         raw = re.split(r"[?#]", url, maxsplit=1)[0]
         try:
@@ -153,10 +160,14 @@ def render(text, files, *, root=None, output=None, historical=None):
         if historical:
             target = _mapped(target, historical)
         if output is not None:
-            target = os.path.relpath(target, output)
+            try:
+                target = Path(os.path.relpath(target, output))
+            except ValueError:  # Paths on different Windows volumes.
+                return url
         elif target == path:
             return url
-        return quote(str(target), safe="/") + url[len(raw):]
+        safe = "/:" if os.name == "nt" and target.drive else "/"
+        return quote(target.as_posix(), safe=safe) + url[len(raw):]
 
     parts = []
     cursor = 0

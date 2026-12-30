@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from buildctl import attempts, cli, prompts, routing, runner, workflow
+from codex_fixture import run_codex_fixture
 
 
 class Workflow(unittest.TestCase):
@@ -25,16 +26,25 @@ class Workflow(unittest.TestCase):
             subprocess.run(["git", *args], cwd=self.source, check=True)
         self.run_dir = self.root / "run/staging"
         manifest = self.root / "project.toml"
-        manifest.write_text('skill="skill.md"\nlive_targets=["lab"]\n[[checks]]\nname="unit"\nargv=["false"]\n')
         (self.root / "skill.md").write_text("test")
         self.args = cli.argparse.Namespace(workspace=self.source, project=manifest, ref="HEAD",
             goal="inspect", check_mode="live", target="lab", model=None, timeout=10,
             in_place=True, solution_only=False, max_revisions=1)
+        self.write_manifest()
         self.roles = []
-        sandbox = self.root / "sandbox"
-        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
-        sandbox.chmod(0o700)
-        self.enterContext(patch.object(runner, "codex_executable", return_value=str(sandbox)))
+        self.enterContext(patch.object(runner, "codex_executable", return_value="fixture-sandbox"))
+        self.enterContext(patch.object(runner, "run_command", side_effect=run_codex_fixture))
+        self.enterContext(patch.object(runner.windows_runtime, "check_sandbox"))
+        self.enterContext(patch.object(runner.windows_runtime, "check_agent_sandbox"))
+        self.enterContext(patch.object(runner.gateway, "require_supported_platform"))
+
+    def write_manifest(self, *, passing=False):
+        script = "pass" if passing else "raise SystemExit(1)"
+        check = json.dumps([sys.executable, "-c", script])
+        self.args.project.write_text(
+            f'skill="skill.md"\nlive_targets=["lab"]\n[[checks]]\nname="unit"\nargv={check}\n',
+            encoding="utf-8",
+        )
 
     def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
         if stage == "summary":
@@ -72,7 +82,8 @@ class Workflow(unittest.TestCase):
     def test_interrupted_evidence_index_is_recollected_on_resume(self):
         self.args.check_mode = "read-only"
         with self.args.project.open("a") as manifest:
-            manifest.write('\n[[evidence_sources]]\nname="probe"\nargv=["true"]\n')
+            probe = json.dumps([sys.executable, "-c", "pass"])
+            manifest.write(f'\n[[evidence_sources]]\nname="probe"\nargv={probe}\n')
         cli.initialize(self.args, self.run_dir)
         folder = self.run_dir / "attempts/1/evidence"
         write = Path.write_text
@@ -410,9 +421,8 @@ class Workflow(unittest.TestCase):
             self.assertEqual(self.execute("sources", "BLOCKED"), 1)
         stage, attempt, detail = cli.read_state(self.run_dir / "state.sqlite")
         codex = self.root / "fake-codex"
-        codex.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+        codex.write_text("import sys\nfrom pathlib import Path\n"
                          "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('{}')\n")
-        codex.chmod(0o700)
         for backend in (None, "fixture"):
             meta = dict(workflow.load_run(self.run_dir), backend_gw=backend)
             with self.subTest(backend=backend), patch.object(runner, "codex_executable", return_value=str(codex)), \
@@ -426,13 +436,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("## Impact", (self.run_dir.parent / "summary.md").read_text())
 
     def test_snapshots_and_redaction(self):
-        sandbox = self.root / "mock-codex"
-        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
-        sandbox.chmod(0o700)
         fixture = self.root / "collector-output"
         fixture.write_text("example-secret")
-        with patch.object(runner, "codex_executable", return_value=str(sandbox)), patch.dict(
-                os.environ, LAB_PASSWORD="example-secret"):
+        with patch.dict(os.environ, LAB_PASSWORD="example-secret"):
             for phase in ("before", "after"):
                 argv = [sys.executable, "-c",
                         "import os,sys; from pathlib import Path; assert 'LAB_PASSWORD' not in os.environ; "
@@ -452,7 +458,7 @@ class Workflow(unittest.TestCase):
 
         def verify(workspace, source, evidence, checks, **kwargs):
             if kwargs["attempt"] == 2:
-                checks = [dict(name="unit", argv=["true"])]
+                checks = [dict(name="unit", argv=[sys.executable, "-c", "pass"])]
             return real_verify(workspace, source, evidence, checks, **kwargs)
 
         with patch.object(workflow, "verify", verify):
@@ -466,12 +472,10 @@ class Workflow(unittest.TestCase):
         folder = self.run_dir / "attempts/1"
         stub = self.root / "reviewer"
         response = self.root / "response"
-        stub.write_text(f"""#!{sys.executable}
-import sys
+        stub.write_text(f"""import sys
 from pathlib import Path
 Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str(response)!r}).read_text())
 """)
-        stub.chmod(0o700)
         original = self.fake_agent
 
         def dispatch(*args, **kwargs):
@@ -558,13 +562,11 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
 
     def test_agent_log_and_report(self):
         codex = self.root / "fake-codex"
-        codex.write_text(f"""#!{sys.executable}
-import json, sys
+        codex.write_text("""import json, sys
 from pathlib import Path
 Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text('PASS\\npassword=hidden')
 print(json.dumps(dict(type='item.started', item=dict(type='command_execution', command='tool --token hidden'))))
 """)
-        codex.chmod(0o700)
         with patch.object(runner, "codex_executable", return_value=str(codex)):
             for _ in range(2):
                 report = runner.agent(self.source, self.root, "review", "inspect", None, 10, attempt=1)
@@ -591,14 +593,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             cli.validate_target(project, target)
 
     def test_live_failure_cannot_pass(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         with self.assertRaisesRegex(ValueError, "BLOCKED"):
             self.execute("research", "READY", "built", "FAILED", "PASS")
         self.assertEqual(self.roles[-2:], ["execute", "review"])
 
     def test_missing_readback(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         with self.assertRaisesRegex(ValueError, "BLOCKED"):
             self.execute("research", "READY", "built", "SUCCEEDED", "UNVERIFIED", "PASS")
@@ -1338,7 +1340,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertIn("More detail\nSecond line", history)
 
     def live_run(self, limit=5):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         self.args.max_revisions = limit
         cli.initialize(self.args, self.run_dir)
 
@@ -1845,7 +1847,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertFalse(route["budget_exhausted"])
 
     def test_direct_readback_retry(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         with patch.object(workflow, "verify", wraps=workflow.verify) as checks:
             self.assertEqual(self.execute("research", "READY", "built", "SUCCEEDED",
@@ -1904,7 +1906,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.check_checkpointed_execution(False)
 
     def test_transient_execution_retry(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "built", "RETRYABLE",
                                       "EXECUTION_REQUIRED", "SUCCEEDED", "validated", "PASS"), 0)
@@ -1912,7 +1914,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("execute"), 2)
 
     def test_no_replay_for_ambiguous_failure(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         with self.assertRaisesRegex(ValueError, "agent report"):
             self.execute("research", "READY", "built", "FAILED", "EXECUTION_REQUIRED")
@@ -1954,7 +1956,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles, ["validate", "review"])
 
     def test_interrupted_execution_resumes_with_readback(self):
-        self.args.project.write_text(self.args.project.read_text().replace('"false"', '"true"'))
+        self.write_manifest(passing=True)
         cli.initialize(self.args, self.run_dir)
         def interrupt(*args, **kwargs):
             if args[2] == "execute":

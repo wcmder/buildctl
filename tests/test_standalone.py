@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,10 @@ import sys
 import tempfile
 import unittest
 import tomllib
+from unittest.mock import patch
+
+from buildctl import cli, runner
+from codex_fixture import run_codex_fixture
 
 
 class Standalone(unittest.TestCase):
@@ -55,7 +61,7 @@ class Standalone(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             codex = root / "codex"
-            codex.write_text(f"#!{sys.executable}\n" + r'''
+            codex.write_text(r'''
 import sys
 from pathlib import Path
 prompt = sys.stdin.read()
@@ -74,21 +80,24 @@ if "offline case" in prompt and stage != "summarizer":
 result = 'PASS\n{"options":{"status":"PASS","evidence":"fixture"}}\nRecommendation'
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
     {"summarizer":__import__("json").dumps(dict.fromkeys("Completed Verified Outstanding Reason Impact Recommendation Deliverables".split(), "Research summary")),"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
-''')
-            codex.chmod(0o700)
+''', encoding="utf-8")
             (root / "skill.md").write_text("sample guidance")
             (root / "context.toml").write_text('name="advisory"\nrequired_reading=["missing"]\n[[evidence_sources]]\nname="never"\nargv=["false"]')
             for flags in (["--solution-only"], ["--research-only", "--name", "ciscosdwan"],
                           ["--solution-only", "--read-only-check", "--skill", str(root / "skill.md"),
                            "--project", str(root / "context.toml")]):
                 goal = "offline case" if "--read-only-check" in flags else "compare options"
-                result = subprocess.run([sys.executable, "-m", "buildctl.cli", "--state-dir", temp,
-                                         "run", *flags, "--non-interactive", "--goal", goal],
-                                        env={**os.environ, "PATH": temp, "TEST_PROJECT_MODELS": json.dumps(
-                                            tomllib.loads(Path("projects/ciscosdwan.toml").read_text())["models"])}, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                run = root / Path(result.stdout.split("complete: ")[-1].strip()).parent
-                self.assertIn(f"Final files: runs/{run.name}/", result.stdout)
+                argv = ["buildctl", "--state-dir", temp, "run", *flags, "--non-interactive", "--goal", goal]
+                models = tomllib.loads(Path("projects/ciscosdwan.toml").read_text())["models"]
+                output = io.StringIO()
+                with patch.object(sys, "argv", argv), redirect_stdout(output), \
+                        patch.dict(os.environ, PATH=temp, TEST_PROJECT_MODELS=json.dumps(models)), \
+                        patch.object(runner, "codex_executable", return_value=str(codex)), \
+                        patch.object(runner, "run_command", side_effect=run_codex_fixture), \
+                        patch.object(runner.windows_runtime, "check_agent_sandbox"):
+                    self.assertEqual(cli.main(), 0, output.getvalue())
+                run = root / Path(output.getvalue().split("complete: ")[-1].strip()).parent
+                self.assertIn(f"Final files: runs/{run.name}/", output.getvalue())
                 self.assertEqual({p.name for p in run.iterdir()}, {"goal.md", "staging", "solution.md", "summary.md"})
                 self.assertEqual((run / "solution.md").read_text().strip(), "Recommendation")
                 self.assertIn("## Verified", (run / "summary.md").read_text())

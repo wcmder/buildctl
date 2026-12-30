@@ -30,6 +30,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | `buildctl/markdown_links.py` | Resolve local Markdown destinations, map publication and evidence paths, and encode links relative to the destination document. |
 | `buildctl/publication.py` | Map accepted files to public names, inventory nested outputs, snapshot the recommendation and recover missing files individually. |
 | `buildctl/archival.py` | Archive only recorded deliverables after a committed follow-up, preserving edits and unrelated files. |
+| `buildctl/locking.py` | Acquire a nonblocking POSIX or Windows run lock for the dispatch lifetime. |
 | `buildctl/workflow.py` | Dispatch stages, manage the run lock, commit checkpoints, resume interrupted runs and publish results. |
 | `buildctl/prompts.py` | Assemble agent instructions, report formats and guidance for eligible Reviewer verdicts. |
 | `buildctl/evidence.py` | Read saved reports and share them within one decision, including history for budgets and loop detection. |
@@ -40,9 +41,11 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | `buildctl/routing.py` | Stage selection, allowed verdicts, follow-up classification, execution reuse decisions, retry accounting, loop detection and effective routing records. |
 | `buildctl/attempts.py` | Prepare attempts, copy verified evidence, publish committed follow-ups and archive incomplete transitions. |
 | `buildctl/processes.py` | Own process groups for agent commands, checks and collectors and terminate the group on success, failure or interruption. |
+| `buildctl/windows_process.py`, `buildctl/windows_runtime.py`, `buildctl/windows_files.py` | Windows process-tree ownership, runtime capability checks and no-reparse filesystem handles. |
 | `buildctl/runner.py` | Agent execution, Codex subprocesses, sandbox configuration, command event display, Git snapshots, automated checks, and evidence collection. |
 | `buildctl/gateway.py` | Private model requests, Keychain lookup, sandbox policy and tool dispatch. |
 | `buildctl/sandbox_probe.py` | Preflight checks of filesystem and loopback restrictions. |
+| `buildctl/codex_sandbox_fixture.py` | Loopback Responses fixture for exercising the native Windows agent sandbox. |
 | `buildctl/web.py` | Public search and document retrieval for live gateway Researcher and Validator sessions. |
 | `buildctl/rate_limit.py` | Rolling usage budgets shared by local runs of a gateway profile. |
 | `.buildctl/gateways/` | Local gateway profiles and usage counters. Tokens live in Keychain. |
@@ -162,6 +165,14 @@ Revision limits apply to automatic attempts. Manual follow-ups neither consume n
 - Keep database transactions short. Release SQLite connections before agent calls, network waits and rate-limit sleeps. Reopen the existing database after waiting.
 - Measure changes with equivalent workloads. Count report reads separately from elapsed time and model token usage. Preserve the run lock, verification checks and independent readback when optimizing.
 
+## Platform boundaries
+
+Use the same run and in-place lock locations on both platforms. On Windows, start native subprocesses suspended and assign them to a kill-on-close Job Object before resuming. Reject unsafe process ownership and reparse points. Keep Windows filesystem traversal beside the POSIX implementation and preserve the existing POSIX fingerprint format.
+
+Before each Windows agent dispatch, use the same Codex agent sandbox options with a disposable workspace and a credential-free loopback Responses fixture. Require a successful shell probe that demonstrates the stage-specific write permissions, protected paths and network policy. Accept only one completed command event with command text containing the probe, an integer exit code of zero and the expected text output. Check and collector preflights must demonstrate their permissions through the direct command sandbox. A failed preflight stops the affected workload. The private gateway requires macOS. Saved runs use same-platform paths and identities.
+
+Use owned subprocesses for direct sandbox preflights. Portable Codex regression fixtures simulate reports and direct command dispatch with Python. Their results establish orchestration behavior. Record sandbox enforcement separately using the native mechanism for each workload.
+
 ## Project integration rules
 
 - Put vendor-specific commands in the project manifest or project-owned scripts. Generic collectors execute declared argument arrays with explicit timeouts and record outcomes. Give collectors a minimal environment. Only explicitly live, source-only collectors receive network access. Source-only collectors use a trusted checkout disjoint from Builder’s workspace. Skip a collector if its arguments or environment templates require `{target}` and no target is selected.
@@ -175,7 +186,7 @@ Revision limits apply to automatic attempts. Manual follow-ups neither consume n
 
 For each compliance check, including a recheck after fixes, create a new Markdown matrix under `docs/compliance/`. Use the UTC completion time in `YYYY-MM-DDTHHMMSSZ.md`. Create the file exclusively and append a numeric suffix if that name already exists.
 
-Place a two-column `Area` and `Status` summary immediately after the overall result. Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. List the following standard areas in order, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Include the detailed evidence matrix below the summary and label its counts separately.
+Place a two-column `Area` and `Status` summary immediately after the overall result. Use ✅ Pass, ⚠️ Partial, ❌ Fail or ⚪ Unverified based on the current evidence. List the following standard areas in order, then add rows for any distinct failures or unverified checks that would otherwise be hidden. Include the detailed evidence matrix below the summary and label its counts separately. When a review covers macOS and Windows, replace the aggregate Agent role separation row with separate macOS and Windows rows. Assign each status from evidence for that platform.
 
 1. Repository layout and responsibilities
 2. Vendor-neutral orchestration
@@ -206,6 +217,16 @@ For code changes, use the project virtual environment and run the full suite wit
 ```sh
 .venv/bin/python -W error -m unittest discover -s tests
 .venv/bin/python -m compileall -q buildctl tests
+git diff --check
+```
+
+The self-project manifest uses `{source_python}` to resolve the source checkout’s virtual environment interpreter and runs checks in the selected checkout. Disposable test storage sets `TMPDIR`, `TEMP` and `TMP`.
+
+Use PowerShell for equivalent Windows checks in a disposable local workspace.
+
+```powershell
+& .\.venv\Scripts\python.exe -W error -m unittest discover -s tests
+& .\.venv\Scripts\python.exe -m compileall -q buildctl tests
 git diff --check
 ```
 

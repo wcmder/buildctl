@@ -86,7 +86,7 @@ def prepare_next(meta, previous, stage, feedback=None):
     following.mkdir()
     if feedback is not None:
         (following / "goal.md.pending").write_text(
-            layout.goal.read_text() + f"\n## Follow-up after attempt {number}\n\n{redact(feedback)}\n"
+            layout.goal.read_text(encoding="utf-8") + f"\n## Follow-up after attempt {number}\n\n{redact(feedback)}\n", encoding="utf-8"
         )
         save(following, "follow-up", "USER_INPUT", source_attempt=number, next_stage=stage)
     if stage in RETRY_BY_STAGE:

@@ -5,12 +5,15 @@ constraints = [
   "Keep the workflow engine vendor-neutral and follow the repository contracts in structure.md.",
   "Preserve offline sandboxing, read-only Git for agents, run locking, checkpoint recovery, and independent readback before retrying an uncertain live operation.",
   "For platform changes, distinguish native platform evidence from mocked or cross-platform tests. Verify existing macOS behavior and document any platform-specific features that still require validation.",
+  "Run a full compliance check against structure.md before completion. For implementation runs, Builder must save a new dated matrix under docs/compliance/ in the run checkout before Review. For solution-only runs, include the matrix in the Builder deliverables.",
+  "Reviewer must assess the matrix against structure.md and the recorded evidence. If the matrix is missing or incomplete, request a revision. Keep Reviewer read-only.",
+  "Mark native Windows behavior unverified unless it was tested on Windows.",
   "Keep automated checks local. Do not require a private gateway, live target, or deployment credentials for the regression suite.",
 ]
 
 [[checks]]
 name = "unit-tests"
-argv = ["{source}/.venv/bin/python", "-W", "error", "-c", '''
+argv = ["{source_python}", "-W", "error", "-c", '''
 import os
 import subprocess
 import sys
@@ -20,7 +23,7 @@ from tempfile import TemporaryDirectory
 with TemporaryDirectory(prefix="buildctl-tests-", dir=Path.cwd()) as scratch:
     result = subprocess.run(
         [sys.executable, "-W", "error", "-m", "unittest", "discover", "-s", "tests"],
-        env={**os.environ, "TMPDIR": scratch},
+        env={**os.environ, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch},
     )
 raise SystemExit(result.returncode)
 ''']
@@ -28,7 +31,7 @@ timeout = 300
 
 [[checks]]
 name = "syntax"
-argv = ["{source}/.venv/bin/python", "-W", "error", "-c", "from pathlib import Path; [compile(path.read_bytes(), str(path), 'exec') for directory in ('buildctl', 'tests') for path in Path(directory).rglob('*.py')]"]
+argv = ["{source_python}", "-W", "error", "-c", "from pathlib import Path; [compile(path.read_bytes(), str(path), 'exec') for directory in ('buildctl', 'tests') for path in Path(directory).rglob('*.py')]"]
 timeout = 60
 
 [[checks]]

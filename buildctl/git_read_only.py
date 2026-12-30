@@ -31,7 +31,13 @@ def main():
         if remaining[0] in {"diff", "log", "show"}:
             after_command = len(args) - len(remaining) + 1
             args[after_command:after_command] = ["--no-ext-diff", "--no-textconv"]
-    os.execv(executable, [executable, "--no-pager", "--no-optional-locks", *args])
+    argv = [executable, "--no-pager", "--no-optional-locks", *args]
+    if sys.platform == "win32":
+        # The Windows CRT exec family does not preserve argument boundaries.
+        import subprocess
+
+        sys.exit(subprocess.call(argv))
+    os.execv(executable, argv)
 
 
 if __name__ == "__main__":

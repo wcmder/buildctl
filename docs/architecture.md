@@ -8,6 +8,7 @@ Workflow format 11 implements the [repository contracts](../structure.md). The [
 | --- | --- |
 | CLI, terminal, layout | Parse project and target settings, initialize metadata, present results and resolve paths. SQLite schema creation moved from CLI to storage. |
 | Routing, evidence, handoffs | Routing decides eligibility and transitions. Evidence reads one decision’s observations. Handoffs parse reports and reconcile uncertain execution. Discard observations after agent calls. |
+| Locking and Windows adapters | Hold the run lock through checkpoints, pin Windows filesystem traversal and establish Job Object ownership before resuming a child. Platform capability checks precede dispatch. |
 | Workflow, storage | Workflow owns the lock, calls agents and requests checkpoints. Storage now owns initialization, state reads, atomic changes and execution history. Connections close before agent calls. |
 | Attempts, archival, publication, Markdown links | Stage successor inputs before committing, archive superseded files, repair publication per file and pin historical links. These have distinct recovery requirements. |
 | Runner, verification | Runner captures Git state and invokes checks. Verification identifies the physical files including ignored content. The tree and digest together identify the checkout. |

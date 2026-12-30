@@ -1,6 +1,5 @@
 """Dispatch workflow stages and checkpoint recoverable transitions."""
 
-import fcntl
 import json
 from pathlib import Path
 import re
@@ -9,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from .layout import RunLayout
+from .locking import run_lock
 from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
@@ -121,7 +121,7 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
     if stage == "complete" and validation_incomplete(evidence):
         status = "RESEARCH COMPLETE — VALIDATION_INCOMPLETE"
     try:
-        data = json.loads(marker.read_text())
+        data = json.loads(marker.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         data = None
     if (not isinstance(data, dict) or data.get("status") != status or
@@ -155,7 +155,7 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
 
 def load_run(run):
     layout = RunLayout(run)
-    meta = json.loads(layout.metadata.read_text())
+    meta = json.loads(layout.metadata.read_text(encoding="utf-8"))
     if not isinstance(meta, dict) or meta.get("workflow_version") != WORKFLOW_VERSION:
         raise ValueError("Unsupported run format. Reconcile any prior live changes before starting a new run.")
     if meta.get("check_mode") not in ("live", "read-only") or not layout.goal.is_file():
@@ -237,7 +237,7 @@ def verify_checkout(layout, meta, workspace, evidence, state, manual_attempts):
     )
     if snapshot(workspace, index) != tree or checkout_digest(workspace) != runtime:
         raise ValueError("validation changed the checkout, including ignored files")
-    (evidence / "verified-tree").write_text(tree)
+    (evidence / "verified-tree").write_text(tree, encoding="utf-8")
     save(evidence, "verify", "PASS" if passed else "FAIL", checkout_sha256=runtime)
     verification = verification_digest(evidence)
     if not passed or meta["check_mode"] != "live":
@@ -369,11 +369,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
         lock_path = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "buildctl.lock").decode().strip())
     index = layout.index
     state_path = layout.state
-    with lock_path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError(f"another process is already running in {workspace}") from error
+    with run_lock(lock_path, workspace):
         if resume_timeout is not None:
             meta["timeout"] = resume_timeout
         stage, attempt, detail = read_state(state_path)

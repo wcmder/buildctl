@@ -19,6 +19,9 @@ class GatewayTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = root
         self.enterContext(patch.object(gateway, "GATEWAYS", root / ".buildctl/gateways"))
+        # These fixtures simulate the private backend. Platform admission is
+        # covered separately in test_platform.py.
+        self.enterContext(patch.object(gateway, "require_supported_platform"))
         self.profile = root / ".buildctl/gateways/office.json"
         self.profile.parent.mkdir(parents=True)
         self.profile.write_text('{"base_url":"https://example.invalid/v1"}')
@@ -69,6 +72,7 @@ class GatewayTest(unittest.TestCase):
                 patch("buildctl.runner.codex_executable", side_effect=AssertionError("Codex unavailable")), \
                 patch.object(gateway, "check_sandbox") as preflight, \
                 patch.object(gateway, "sandbox_command", return_value=[]), \
+                patch.object(gateway, "run_shell", return_value=subprocess.CompletedProcess([], 0, b"fixture cwd")), \
                 patch.object(gateway, "HTTPSConnection") as https:
             connection = https.return_value
             response = connection.getresponse.return_value
@@ -102,7 +106,7 @@ class GatewayTest(unittest.TestCase):
                 gateway.connect("office")
 
     def test_missing_workspace_profile(self):
-        with self.assertRaisesRegex(ValueError, r"\.buildctl/gateways/missing\.json"):
+        with self.assertRaisesRegex(ValueError, r"\.buildctl[/\\]gateways[/\\]missing\.json"):
             gateway.profile("missing")
 
     def test_custom_keychain_lookup(self):

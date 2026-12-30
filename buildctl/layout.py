@@ -1,6 +1,7 @@
 """Paths shared by initialization, dispatch, publication and recovery."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 
@@ -97,4 +98,5 @@ class RunLayout:
         return self.scratch_workspace if solution_only else self.root / "workspace"
 
     def terminal(self, text):
-        return text.replace(str(self.root) + "/", f"runs/{self.run_id}/")
+        prefix = f"runs/{self.run_id}/"
+        return text.replace(str(self.root) + os.sep, prefix).replace(self.root.as_posix() + "/", prefix)
