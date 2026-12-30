@@ -292,9 +292,9 @@ def main():
     start.add_argument("--ref")
     checkout = start.add_mutually_exclusive_group()
     checkout.add_argument("--in-place", dest="in_place", action="store_true",
-                          help="edit and verify in the source checkout (default)")
+                          help="edit and verify in the source checkout")
     checkout.add_argument("--isolated", dest="in_place", action="store_false",
-                          help="edit and verify in a separate checkout")
+                          help="edit and verify in a separate checkout (default)")
     start.set_defaults(in_place=None)
     check_mode = start.add_mutually_exclusive_group()
     check_mode.add_argument("--live-check", dest="check_mode", action="store_const", const="live",
@@ -383,7 +383,7 @@ def main():
         elif args.skill:
             start.error("--skill is for standalone research. Configure workspace skills in the manifest")
         if args.in_place is None:
-            args.in_place = True
+            args.in_place = False
         args.ref = args.ref or "HEAD"
         if args.name is not None and not re.fullmatch(NAME_PATTERN, args.name):
             start.error("--name must start with a letter or digit and contain up to 64 letters, digits, underscores or hyphens")

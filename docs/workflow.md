@@ -45,7 +45,7 @@ buildctl run --workspace ../sdn/versa --solution-only --read-only-check
 
 **Research → Plan → Build → Validate → Collect → Review**
 
-Researcher can inspect the current checkout, including uncommitted edits. Use `--isolated` to inspect a committed revision. Validator tests the plan from a separate scratch directory using fixtures, simulations or targeted local commands. An optional target selects local configuration. Builder writes only to the attempt’s artifacts directory. The runner skips patch capture and automatic manifest checks. Review assesses the evidence for the proposed solution.
+Researcher inspects an isolated checkout of a committed revision by default. Use `--in-place` to include uncommitted edits in advisory work. Validator tests the plan from a separate scratch directory using fixtures, simulations or targeted local commands. An optional target selects local configuration. Builder writes only to the attempt’s artifacts directory. The runner skips patch capture and automatic manifest checks. Review assesses the evidence for the proposed solution.
 
 ### Live workspace solution
 

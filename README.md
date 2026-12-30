@@ -15,7 +15,7 @@ Choose a workflow based on whether you want advice or code changes, then choose 
 | Implement a change · Offline | `buildctl run --workspace PATH --read-only-check` | Checkout edits, `patch.diff`, local check results and review findings. |
 | Implement a change · Live | `buildctl run --workspace PATH --live-check --target NAME` | Checkout edits, `patch.diff`, local checks, an execution report and independent target validation. |
 
-**Which files can change?** Solution-only runs leave the project checkout unchanged and publish independent copies of final deliverables directly in `.buildctl/runs/RUN_ID/`. The original evidence stays under `staging/`. Implementation runs can edit the checkout even with `--read-only-check`. Workspace runs default to `--in-place`. Use `--isolated` to work from a separate checkout of a committed revision.
+**Which files can change?** Solution-only runs leave the project checkout unchanged and publish independent copies of final deliverables directly in `.buildctl/runs/RUN_ID/`. The original evidence stays under `staging/`. Implementation runs can edit the checkout even with `--read-only-check`. Workspace runs default to `--isolated`, which creates a separate checkout of a committed revision. Use `--in-place` to work directly in the source checkout.
 
 **Which systems can agents reach?** Offline disables agent web and target access. The selected model backend still receives requests. Live enables web research and, with a workspace, checks against `--target NAME`. Only the Executor can make remote changes, and the goal must explicitly authorize them.
 
@@ -337,8 +337,8 @@ For completed or blocked runs, `resume` restores missing or damaged summary Mark
 | `--solution-only` | Research, plan, validate, and review a recommendation without editing the target checkout. |
 | `--interactive` | Use terminal prompts. This is the default. |
 | `--non-interactive` | Supply `--goal`. Workspace runs also require a check mode and, for live checks, `--target`. |
-| `--in-place` | Edit and verify in the source checkout at its current `HEAD`. This is the default and requires a clean working tree and index. |
-| `--isolated` | Edit and verify in a separate checkout. |
+| `--in-place` | Edit and verify in the source checkout at its current `HEAD`. Requires a clean working tree and index for implementation. |
+| `--isolated` | Edit and verify in a separate checkout. This is the default. |
 | `--ref REF` | Select the starting commit. Defaults to `HEAD`. Use `--isolated` to select a different commit. |
 | `--read-only-check` | Use local tests and simulated responses with agent web tools and command network access disabled. The builder can still edit project files. |
 | `--live-check` | Enable public web research. Workspace runs also include target checks and, for implementation runs, authorized execution. |
@@ -387,20 +387,20 @@ Broken links, links outside the checkout, links into Git metadata and special fi
 
 ## Work directly in the Versa checkout
 
-The example edits and verifies directly in `../sdn/versa`. You can watch the changes from your existing Versa editor as the builder works. Start with a clean working tree and index at the current Versa `HEAD`. Run from the `buildctl` directory, or set `--state-dir` to a path outside Versa. You can spell out the default with `--in-place`.
+Use `buildctl run --workspace ../sdn/versa --in-place` to edit and verify directly in the Versa checkout. You can watch the changes from your existing Versa editor as the builder works. Start with a clean working tree and index at the current Versa `HEAD`. Run from the `buildctl` directory, or set `--state-dir` to a path outside Versa.
 
 Builder edits remain in the Versa working tree after completion or interruption. Use `git -C ../sdn/versa status` to see the working tree and `buildctl diff RUN_ID` to export the captured patch after verification. Keep the checkout available to the run until it completes, including when resuming. The Versa manifest still runs the offline test suite in this mode.
 
-Add `--isolated` to build and verify in a separate checkout of a committed revision. It starts at `HEAD` by default, and `--ref` selects a different commit. The separate checkout contains the files tracked at that commit, and the run stores its proposed changes as a patch.
+By default, buildctl builds and verifies in a separate checkout of a committed revision. It starts at `HEAD` by default, and `--ref` selects a different commit. The separate checkout contains the files tracked at that commit, and the run stores its proposed changes as a patch.
 
-If the source checkout has uncommitted changes, interactive setup offers an isolated checkout before asking for the goal or check mode. Choose it to continue from the committed revision, or decline to exit without creating a run. For a noninteractive run with local changes, specify `--isolated` explicitly.
+If you explicitly request `--in-place` for implementation and the source checkout has uncommitted changes, interactive setup offers to switch to an isolated checkout.
 
 Each workspace run requires a check mode. Offline mode disables agent shell networking, web search and external integrations. The selected backend still connects to its model service. Live mode enables targeted investigation and validation. Only Executor may make live changes explicitly authorized in the goal. Automated checks always run offline for new runs.
 
-Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model before asking for the goal and check mode. To start a run at the terminal, use:
+Interactive setup is the default. The CLI shows the workspace, project manifest, checkout mode, and agent model during setup and asks for the mode and target before the goal. To start a run at the terminal, use:
 
 ```sh
-buildctl run --workspace ../sdn/versa
+buildctl run --workspace ../sdn/versa --in-place
 ```
 
 Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For an offline check, you can enter an optional target such as `test` or `dev` to identify the local configuration the agents should consult. In an isolated checkout, that configuration needs to be present at the selected commit or available as a staged reference. For live verification, describe the operation in the goal and enter the required target when prompted. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. For a noninteractive live check, pass `--target test` or another configured identifier and describe the operation in the goal.
@@ -493,8 +493,8 @@ Implementation runs finish with a path to the run folder's `patch.diff`. Solutio
 
 | Run mode | Location of the complete final files |
 | --- | --- |
-| `--in-place` (default) | In the original target workspace. For example, an edited Versa guide is at `../sdn/versa/docs/tool-flow-guide.md`. |
-| `--isolated` implementation | In `.buildctl/runs/RUN_ID/workspace/`. For example, the edited guide is at `.buildctl/runs/RUN_ID/workspace/docs/tool-flow-guide.md`. |
+| `--in-place` | In the original target workspace. For example, an edited Versa guide is at `../sdn/versa/docs/tool-flow-guide.md`. |
+| `--isolated` implementation (default) | In `.buildctl/runs/RUN_ID/workspace/`. For example, the edited guide is at `.buildctl/runs/RUN_ID/workspace/docs/tool-flow-guide.md`. |
 | `--solution-only` | The final recommendation is `.buildctl/runs/RUN_ID/solution.md` after review passes. |
 
 `patch.diff` records the implementation changes relative to the starting commit. The complete edited files remain in the applicable checkout. These example run paths use the default state directory. `--state-dir PATH` places run artifacts under `PATH/runs/RUN_ID/`.

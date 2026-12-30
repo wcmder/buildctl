@@ -12,7 +12,7 @@ git -C ../my-project init
 git -C ../my-project commit --allow-empty -m "Initialize project"
 ```
 
-For an existing workspace, use its current commit. The default in-place mode requires a clean working tree and index when the run starts.
+For an existing workspace, buildctl defaults to an isolated checkout of its current commit. Use `--in-place` to edit the source checkout directly. In-place implementation requires a clean working tree and index.
 
 ## 2. Give the agents a starting point
 

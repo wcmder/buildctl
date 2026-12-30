@@ -190,7 +190,7 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
                 if "lab" in answers:
                     self.assertEqual(args.workspace, ".")
                     self.assertEqual(args.target, "lab")
-                    self.assertTrue(args.in_place)
+                    self.assertFalse(args.in_place)
                 else:
                     self.assertIsNone(args.workspace)
                     self.assertIsNone(args.target)
