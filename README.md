@@ -286,7 +286,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office \
 
 ## CLI reference
 
-Interactive runs ask for offline or live checks before the goal. Set `--read-only-check` or `--live-check` to skip the choice. `--research-only` selects live public web research automatically.
+Interactive runs ask for offline or live checks first. Workspace runs then ask for a target before the goal. You can include additional lab context in the goal. Set `--read-only-check` or `--live-check` to skip the mode choice, and `--target` to skip the target prompt. `--research-only` selects live public web research automatically.
 
 | Command | What it does |
 | --- | --- |

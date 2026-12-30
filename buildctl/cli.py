@@ -217,21 +217,17 @@ def prompt_check_mode(*, standalone):
 
 
 def prompt_run(args):
+    if args.workspace is not None and not args.target:
+        if args.check_mode == "live":
+            args.target = input("Live target: ").strip()
+            if not args.target:
+                raise ValueError("provide a target for live verification")
+        else:
+            args.target = input("Target context for offline checks (Enter to skip): ").strip() or None
     if args.goal is None:
         args.goal = prompt_multiline("Goal: ")
     if not args.goal.strip():
         raise ValueError("provide a goal")
-    if args.workspace is None:
-        return
-    if args.check_mode == "live":
-        target = args.target or input("Live target: ").strip()
-        if not target:
-            raise ValueError("provide a target for live verification")
-        args.target = target
-    else:
-        target = args.target or input("Target context for offline checks (Enter to skip): ").strip()
-        if target:
-            args.target = target
 
 
 NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"

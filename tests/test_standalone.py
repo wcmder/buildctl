@@ -129,13 +129,13 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
         with self.assertRaises(ValueError):
             resolve_models({"models": {"verify": "invalid"}})
 
-    def test_interactive_check_mode_precedes_goal(self):
+    def test_interactive_check_mode_and_target_precede_goal(self):
         from buildctl import cli
         from unittest.mock import patch
 
         cases = (
-            (["--workspace", "."], ["1", ""], ["check mode", "goal", "target"]),
-            (["--solution-only", "--workspace", "."], ["2", "lab"], ["check mode", "goal", "target"]),
+            (["--workspace", "."], ["1", ""], ["check mode", "target", "goal"]),
+            (["--solution-only", "--workspace", "."], ["2", "lab"], ["check mode", "target", "goal"]),
             (["--solution-only"], ["1"], ["check mode", "goal"]),
             (["--solution-only", "--live-check"], [], ["goal"]),
             (["--research-only"], [], ["goal"]),
