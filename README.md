@@ -499,6 +499,30 @@ Implementation runs finish with a path to the run folder's `patch.diff`. Solutio
 
 `patch.diff` records the implementation changes relative to the starting commit. The complete edited files remain in the applicable checkout. These example run paths use the default state directory. `--state-dir PATH` places run artifacts under `PATH/runs/RUN_ID/`.
 
+## Work on buildctl with buildctl
+
+Use the included `projects/buildctl.toml` manifest to edit this project in an isolated run. Install buildctl in the source checkout's `.venv` first. The checks use that interpreter and run against the isolated checkout. The manifest runs the unit tests, checks Python syntax without writing bytecode, and checks the Git diff for whitespace errors.
+
+```sh
+buildctl --state-dir ../buildctl-runs run --workspace . --isolated --read-only-check
+```
+
+Keep the state directory outside the source checkout. An isolated run starts from committed source, so commit any changes you want the run to start with.
+
+## Bring isolated changes into the source checkout
+
+After an isolated implementation run completes, review and apply its `patch.diff` from the original source checkout. Start with a clean working tree and index. Choose a branch name for your change and replace `RUN_ID` with the printed run ID. The commands below use the state directory from the buildctl example above.
+
+```sh
+git switch -c my-change
+git apply --check ../buildctl-runs/runs/RUN_ID/patch.diff
+git apply ../buildctl-runs/runs/RUN_ID/patch.diff
+git status --short
+git diff
+```
+
+Use the state directory from the original run. With the default state directory, the patch is at `.buildctl/runs/RUN_ID/patch.diff`. If `git apply --check` fails, stop and compare your current checkout with the starting revision recorded in `staging/run.json`. The edited files remain in the run’s `workspace/` for comparison. After applying the patch, run the project’s checks and commit the changes.
+
 ## Add a project
 
 ### Collect diagnostic evidence
