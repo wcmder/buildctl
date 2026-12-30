@@ -133,10 +133,14 @@ def agent_probe_passed(output, command):
     if len(executions) != 1:
         return False
     item = executions[0]
+    reported_command = item.get("command")
+    exit_code = item.get("exit_code")
+    output = item.get("aggregated_output")
     # Codex can display the generated shell wrapper in its event.
     return (
-        command in item.get("command", "") and item.get("exit_code") == 0
-        and item.get("aggregated_output", "").strip() == "passed"
+        isinstance(reported_command, str) and command in reported_command
+        and type(exit_code) is int and exit_code == 0
+        and isinstance(output, str) and output.strip() == "passed"
     )
 
 

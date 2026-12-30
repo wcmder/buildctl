@@ -65,7 +65,7 @@ Use locally available Python packages when installing offline. Windows discovery
 
 Windows checkout verification rejects reparse points such as junctions and symbolic links, special files and case-insensitive filename collisions. Keep the state directory and checkout on local, drive-qualified paths and resume saved runs on the platform that created them. The private gateway uses macOS Keychain and `sandbox-exec`. The Windows SSH adapter is limited to OpenSSH aliases, keys and an SSH agent with a trusted host key. Password askpass requires POSIX.
 
-Native Windows installation, interactive PowerShell, Job Object cleanup, filesystem handling and Codex sandbox enforcement still require verification. A minimum supported Codex version has yet to be established. See the [compliance records](docs/compliance/) for local and simulated evidence.
+Native Windows installation, interactive PowerShell, Job Object cleanup, filesystem handling and Codex sandbox enforcement still require verification. A minimum supported Codex version has yet to be established. See the [Windows CI checklist](docs/windows-preview.md) and [compliance records](docs/compliance/) for local and simulated evidence.
 
 ## Standalone research
 

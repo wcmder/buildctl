@@ -97,6 +97,17 @@ class Platform(unittest.TestCase):
         self.assertFalse(windows_runtime.agent_probe_passed(event({**item, "type": "agent_message"}), command))
         self.assertFalse(windows_runtime.agent_probe_passed(event({**item, "command": "echo passed"}), command))
 
+    def test_agent_probe_rejects_malformed_command_events(self):
+        command = "& 'python.exe' 'sandbox_probe.py'"
+        item = {"type": "command_execution", "command": command, "exit_code": 0, "aggregated_output": "passed"}
+        for field, invalid in (
+            ("exit_code", False), ("exit_code", 0.0), ("command", None),
+            ("command", [command]), ("aggregated_output", None),
+        ):
+            with self.subTest(field=field, value=invalid):
+                event = {"type": "item.completed", "item": {**item, field: invalid}}
+                self.assertFalse(windows_runtime.agent_probe_passed(json.dumps(event).encode(), command))
+
     def test_agent_preflight_runs_transcript_against_a_disposable_workspace(self):
         from contextlib import nullcontext
 
@@ -180,6 +191,28 @@ class Platform(unittest.TestCase):
         self.assertEqual(probe_argv[:probe_argv.index("--") + 1], workload_argv[:-3])
         self.assertEqual(workload_argv[-3:], checks[0]["argv"])
         self.assertEqual(probe_argv[-3:], ["yes", "no", "20000"])
+
+    def test_windows_collector_preflight_controls_dispatch(self):
+        sources = [{"name": "fixture", "argv": ["fixture.exe", "café notes"]}]
+        failure = ValueError("probe denied")
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(runner, "codex_executable", return_value="codex.exe"), \
+                patch.object(windows_runtime, "check_sandbox", side_effect=failure) as preflight, \
+                patch.object(windows_runtime, "collector_environment", return_value={}), \
+                patch.object(runner, "run_command", return_value=subprocess.CompletedProcess([], 0)) as command:
+            with self.assertRaisesRegex(ValueError, "probe denied"):
+                runner.collect_evidence(self.root, self.root, self.root, sources, attempt=1, offline=True)
+            command.assert_not_called()
+            index = self.root / "evidence/before/index.json"
+            self.assertFalse(index.exists())
+            preflight.side_effect = None
+            preflight.reset_mock()
+            runner.collect_evidence(self.root, self.root, self.root, sources, attempt=1, offline=True)
+            argv = command.call_args.args[0]
+            preflight.assert_called_once_with(argv[:-2], writable=False, network=False)
+            self.assertIn("permissions.buildctl-evidence.network.enabled=false", argv)
+            self.assertEqual(argv[-2:], sources[0]["argv"])
+            self.assertEqual(json.loads(index.read_text(encoding="utf-8"))[0]["status"], "complete")
 
     @unittest.skipUnless(sys.platform == "win32", "requires a native Windows launcher")
     def test_native_git_launcher_runs_inspection(self):
