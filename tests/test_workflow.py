@@ -2316,3 +2316,81 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         log = self.run_dir / "attempts/1/checks/local.log"
         self.assertEqual(log.read_text().strip(), "committed local configuration")
         self.assertEqual(code.read_text(), "value = 'uncommitted'")
+
+    def test_stage_retry_keeps_both_goals_unchanged(self):
+        cli.initialize(self.args, self.run_dir)
+        goals = [self.run_dir / "goal.md", self.run_dir.parent / "goal.md"]
+        original = [p.read_bytes() for p in goals]
+        with patch.object(workflow, "prompt_multiline", side_effect=[" Retry ", ""]):
+            self.assertEqual(self.execute("research", "INVALID", "BLOCKED", interactive=True), 1)
+        self.assertEqual(self.roles, ["research", "plan", "plan"])
+        self.assertEqual([p.read_bytes() for p in goals], original)
+
+    def test_executor_exception_retained_through_readback(self):
+        self.live_run()
+        self.answers = iter(["sources", "READY", "built"])
+
+        def fail(*args, **kwargs):
+            if args[2] == "execute":
+                self.roles.append("execute")
+                raise ValueError("dispatch failed password=dummy")
+            return self.fake_agent(*args, **kwargs)
+
+        with patch.object(workflow, "agent", fail), self.assertRaises(ValueError):
+            workflow.execute(self.run_dir)
+        stage, attempt, detail = cli.read_state(self.run_dir / "state.sqlite")
+        self.assertEqual((stage, attempt), ("validate", 1))
+        self.assertIn("independent readback", detail)
+        folder = self.run_dir / "attempts/1"
+        self.assertEqual(json.loads((folder / "execute.json").read_text())["outcome"], "UNKNOWN")
+        error = folder / "execute-error.json"
+        self.assertIn("dispatch failed password=[REDACTED]", error.read_text())
+        self.assertIn("dispatch failed", workflow.state_detail(self.run_dir, stage, attempt, detail))
+        self.assertEqual(self.execute("UNVERIFIED", "BLOCKED"), 1)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(self.roles[-2:], ["validate", "review"])
+        self.assertNotIn("dummy", error.read_text())
+
+    def test_summary_error_includes_state_root(self):
+        self.run_dir = self.root / "custom state" / "runs" / "run" / "staging"
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(workflow, "summarize", side_effect=ValueError("summary failed")), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        message = stderr.getvalue()
+        self.assertIn("buildctl --state-dir", message)
+        self.assertIn(str(self.root / "custom state"), message)
+        self.assertIn("resume run", message)
+
+    def test_collectors_report_skips_and_failures_without_stopping(self):
+        sources = [{"name": "probe", "argv": [sys.executable, "-c", "raise SystemExit(3)"]},
+                   {"name": "context", "argv": ["fixture", "{target}"]}]
+        with patch.object(sys, "stderr", io.StringIO()) as stderr:
+            runner.collect_evidence(self.source, self.source, self.root, sources, attempt=1, offline=True)
+        index = self.root / "evidence/before/index.json"
+        self.assertEqual([r["status"] for r in json.loads(index.read_text())], ["failed", "skipped"])
+        for part in ("1 failed", "1 skipped", "probe", "exit 3", "context", "explicit target", str(index)):
+            self.assertIn(part, stderr.getvalue())
+
+    def test_cached_collector_failure_is_visible_without_repeating_collection(self):
+        self.args.check_mode = "read-only"
+        with self.args.project.open("a") as manifest:
+            manifest.write('\n[[evidence_sources]]\nname="probe"\nargv=["fixture"]\n')
+        cli.initialize(self.args, self.run_dir)
+        folder = self.run_dir / "attempts/1/evidence/before"
+        folder.mkdir(parents=True)
+        index = folder / "index.json"
+        index.write_text('[{"name":"probe","status":"failed","exit_code":4}]')
+        with patch.object(workflow, "collect_evidence") as collect, patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        collect.assert_not_called()
+        self.assertIn("exit 4", err.getvalue())
+        self.assertIn(str(index), err.getvalue())
+
+    def test_interrupt_at_follow_up_keeps_terminal_checkpoint(self):
+        cli.initialize(self.args, self.run_dir)
+        with patch.object(workflow, "prompt_multiline", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "BLOCKED", interactive=True)
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 1))
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.roles, ["research", "plan"])

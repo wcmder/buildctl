@@ -136,7 +136,7 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
         if allowed:
             helper = Path(__file__).with_name("ssh_investigate.py").resolve()
             ssh = project.get("ssh", {})
-            invocation = ["python3", str(helper)]
+            invocation = ["python3", "-I", "-B", str(helper)]
             if ssh.get("config"):
                 config = ssh["config"].replace("{source}", meta["source"]).replace("{workspace}", str(checkout))
                 invocation.extend(["--config", config, "--section", ssh.get("section", "")])

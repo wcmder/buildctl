@@ -5,6 +5,8 @@ import os
 import signal
 import subprocess
 
+from .terminal import warn
+
 
 @contextmanager
 def owned_process(argv, **options):
@@ -17,10 +19,34 @@ def owned_process(argv, **options):
     with subprocess.Popen(argv, start_new_session=True, **options) as process:
         try:
             yield process
-        finally:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        except BaseException:
+            finish_group(process, failed=True)
+            raise
+        else:
+            finish_group(process, failed=False)
+
+
+def finish_group(process, *, failed):
+    """Always reap the leader. A secondary cleanup failure cannot replace the primary."""
+    errors = []
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    except OSError as error:
+        errors.append(error)
+        if process.returncode is None:
+            try:
+                process.kill()
+            except OSError as kill_error:
+                errors.append(kill_error)
+    try:
+        process.wait()
+    except OSError as error:
+        errors.append(error)
+    for error in errors:
+        warn(f"Process group cleanup failed ({type(error).__name__}, errno={error.errno})")
+    if errors and not failed:
+        raise errors[0]
 
 
 def run_command(argv, *, timeout, input=None, check=False, capture_output=False, **options):

@@ -37,3 +37,25 @@ class AttemptRecovery(unittest.TestCase):
             (self.current / name).touch()
         attempts.prepare_stage(self.live, self.current, "verify")
         self.assertEqual({p.name for p in self.current.iterdir()}, {"history", "build.md", "build.json"})
+
+    def test_interrupted_history_moves_resume_as_one_group(self):
+        files = [self.current / name for name in ("review.md", "review.log", "review.jsonl")]
+        for path in files:
+            path.write_text(path.name)
+        rename = Path.rename
+
+        def interrupt(path, destination):
+            rename(path, destination)
+            raise KeyboardInterrupt
+
+        with patch.object(Path, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+            attempts.prepare_stage(self.live, self.current, "review")
+        attempts.prepare_stage(self.live, self.current, "review")
+        attempts.prepare_stage(self.live, self.current, "review")
+        group, = (self.current / "history").iterdir()
+        self.assertEqual({p.read_text() for p in group.iterdir()}, {p.name for p in files})
+        self.assertFalse(group.name.startswith("."))
+        files[1].write_text("another attempt")
+        attempts.prepare_stage(self.live, self.current, "review")
+        self.assertEqual(len(list((self.current / "history").iterdir())), 2)
+        self.assertEqual((group / "review.log").read_text(), "review.log")

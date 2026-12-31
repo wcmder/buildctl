@@ -106,3 +106,37 @@ class WebTools(unittest.TestCase):
                 patch.object(web, "read_url", return_value=("", "application/json", body)) as read:
             self.assertEqual(web.lookup("web_search", "example", 5)["results"][0]["title"], "Docs")
             self.assertEqual(read.call_args.kwargs["brave_key"], "fixture")
+
+    def test_lookup_distinguishes_safe_failure_categories(self):
+        for error, label in ((socket.gaierror("private"), "DNS"), (TimeoutError("private"), "timed out"),
+                             (web.HTTPException("private"), "HTTP"), (ConnectionError("private"), "connection"),
+                             (json.JSONDecodeError("private", "", 0), "parse")):
+            with self.subTest(label=label), patch.object(web, "read_url", side_effect=error):
+                message = web.lookup("fetch_url", "https://example.invalid", 5)["error"]
+                self.assertIn(label, message)
+                self.assertNotIn("private", message)
+                self.assertLessEqual(len(message), 200)
+
+    def test_http_retry_hint_omits_body_and_malformed_url_text(self):
+        with patch.object(web, "PublicConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 503
+            response.getheader.return_value = "12"
+            message = web.lookup("fetch_url", "https://example.invalid/", 5)["error"]
+            self.assertIn("HTTP 503", message)
+            self.assertIn("Retry after 12 seconds", message)
+            response.read.assert_not_called()
+        result = web.lookup("fetch_url", "https://example.invalid:private-value/", 5)
+        self.assertNotIn("private-value", result["error"])
+
+    def test_both_close_failures_preserve_http_status(self):
+        with patch.object(web, "PublicConnection") as client, patch("sys.stderr", io.StringIO()) as err:
+            response = client.return_value.getresponse.return_value
+            response.status = 503
+            response.close.side_effect = OSError("private")
+            client.return_value.close.side_effect = OSError("private")
+            message = web.lookup("fetch_url", "https://example.invalid/", 5)["error"]
+            self.assertIn("HTTP 503", message)
+            client.return_value.close.assert_called_once()
+            self.assertIn("close", err.getvalue())
+            self.assertNotIn("private", err.getvalue())

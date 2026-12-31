@@ -45,6 +45,10 @@ def render(event, stream, started):
         section("AGENT" if kind == "agent_message" else kind.upper(), item.get("text", ""))
     elif phase in ("error", "turn.failed", "completion_error"):
         error = event.get("error", event.get("message", event))
-        section("ERROR", error.get("message", error) if isinstance(error, dict) else error)
+        if isinstance(error, dict):
+            error = error.get("message", error)
+        if "phase" in event and "category" in event:
+            error = f"Round {event.get('round')} • {event['phase']} ({event['category']})\n{error}"
+        section("ERROR", error)
     elif phase not in ("turn.started", "thread.started"):
         section(str(kind or "event").upper(), json.dumps(item, ensure_ascii=False, indent=2))

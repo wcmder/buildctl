@@ -6,7 +6,6 @@ import json
 import math
 from pathlib import Path
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -18,75 +17,16 @@ from uuid import uuid4
 from .layout import RunLayout
 from . import attempts, publication, routing
 from . import gateway
-from .runner import AGENT_ROLES, git, redact, sensitive_name
+from .project import check_serializable, validate_project, validate_project_context
+from .runner import AGENT_ROLES, git, redact, diagnostic
 from .storage import initialize_state, read_checkpoint, read_origins, read_state
 from .terminal import configure_windows_streams, display, display_patch, prompt_multiline, recovery, visible, warn
 from .workflow import WORKFLOW_VERSION, execute, load_run, state_detail, terminal_paths, validate_target, workspace_has_changes
 
 
-def validate_project_context(project):
-    for key in ("references", "constraints", "required_reading", "live_targets"):
-        values = project.get(key, [])
-        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
-            raise ValueError(f"{key} must be an array of nonempty strings")
-    for key in ("skill", "target_label_suffix"):
-        if key in project and (not isinstance(project[key], str) or not project[key].strip()):
-            raise ValueError(f"{key} must be a nonempty string")
-    aliases = project.get("target_aliases", {})
-    if not isinstance(aliases, dict) or any(
-        not key.strip() or not isinstance(value, str) or not value.strip() for key, value in aliases.items()
-    ):
-        raise ValueError("target_aliases must map nonempty names to target identifiers")
-    if aliases:
-        normalized = {key.strip().casefold(): value.strip() for key, value in aliases.items()}
-        if len(normalized) != len(aliases):
-            raise ValueError("duplicate target aliases after case normalization")
-        project["target_aliases"] = normalized
-    ssh = project.get("ssh", {})
-    if not isinstance(ssh, dict) or any(not isinstance(ssh.get(k, ""), str) for k in ("config", "section")):
-        raise ValueError("ssh must be a table with string config and section settings")
-
-
 def load_project(path, *, solution_only=False):
     project = tomllib.loads(path.read_text(encoding="utf-8"))
-    validate_project_context(project)
-    for field in ("checks", "evidence_sources"):
-        entries = project.get(field, [])
-        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
-            raise ValueError(f"{field} must be an array of tables")
-    checks = project.get("checks", [])
-    if not checks and not solution_only:
-        raise ValueError("project must declare at least one validation check")
-    names = set()
-    for check in [*checks, *project.get("evidence_sources", [])]:
-        name = check.get("name")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names:
-            raise ValueError(f"invalid or duplicate check name: {name}")
-        argv = check.get("argv")
-        if (not isinstance(argv, list) or not argv or
-                not all(isinstance(arg, str) for arg in argv) or not argv[0].strip()):
-            raise ValueError(f"check {name} must have a nonempty argv array")
-        env = check.get("env", {})
-        if not isinstance(env, dict) or any(not isinstance(value, str) for value in env.values()):
-            raise ValueError(f"{name}: env must be a table of strings")
-        if any(sensitive_name(key) for key in env):
-            raise ValueError(f"{name}: inherit credentials from the environment instead of storing them in the manifest")
-        if redact(shlex.join(check["argv"])) != shlex.join(check["argv"]):
-            raise ValueError(f"{name}: remove credentials from command arguments")
-        names.add(name)
-        timeout = check.get("timeout", 300)
-        if type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX:
-            raise ValueError(f"invalid timeout for {name}")
-    for collector in project.get("evidence_sources", []):
-        for field in ("live", "source_only"):
-            if not isinstance(collector.get(field, False), bool):
-                raise ValueError(f"evidence source {field} must be a boolean")
-        if collector.get("live") and not collector.get("source_only"):
-            raise ValueError("live evidence sources require source_only = true")
-        if collector.get("source_only") and any(
-                "{workspace}" in value for value in [*collector["argv"], *collector.get("env", {}).values()]):
-            raise ValueError("source-only evidence cannot reference the editable workspace")
-    return project
+    return validate_project(project, solution_only=solution_only)
 
 
 def normalize_target(project, target):
@@ -130,10 +70,43 @@ def resolve_models(project, model=None, overrides=(), gateway_models=None):
     return selected
 
 
+def workspace_path(value):
+    if not str(value).strip():
+        raise ValueError("Provide a directory for --workspace.")
+    path = Path(value).resolve()
+    if not path.is_dir():
+        reason = "is not a directory" if path.exists() else "does not exist"
+        raise ValueError(f"Workspace {reason}: {path}. Correct --workspace and try again.")
+    return path
+
+
+def check_reading(workspace, project):
+    for entry in project.get("required_reading", []):
+        if not (workspace / entry).resolve().is_relative_to(workspace) or not (workspace / entry).is_file():
+            raise ValueError(f"required reading missing from checkout: {entry}")
+
+
+def startup_guidance(layout, *, initializing):
+    """Only advertise recovery when both settings and a checkpoint are readable."""
+    if not initializing and not layout.state.is_file():
+        return f"Missing checkpoint at {layout.state}. Check the state directory before attempting recovery."
+    if not layout.root.is_dir():
+        return "No run directory was created."
+    if not layout.state.is_file():
+        return (f"Partial run preserved at {layout.root}. Initialization did not finish. "
+                "This run cannot be resumed. Correct the problem and start a new run.")
+    try:
+        load_run(layout.staging)
+        read_checkpoint(layout.state)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        return f"Run preserved at {layout.root}. Could not verify recovery state: {diagnostic(error)}"
+    return "Resume with " + layout.resume_command()
+
+
 def initialize(args, run):
     layout = RunLayout(run)
     standalone = args.workspace is None
-    source = layout.scratch_workspace if standalone else Path(args.workspace).resolve()
+    source = layout.scratch_workspace if standalone else workspace_path(args.workspace)
     manifest = Path(args.project).resolve() if args.project else None
     if standalone:
         context = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest else {}
@@ -141,6 +114,7 @@ def initialize(args, run):
         validate_project_context(project)
     else:
         project = load_project(manifest, solution_only=args.solution_only)
+    check_serializable(project, manifest)
     models = resolve_models(project, args.model, getattr(args, "agent_model", ()),
                             getattr(args, "gateway_models", None))
     args.target = normalize_target(project, args.target)
@@ -148,9 +122,12 @@ def initialize(args, run):
         validate_target(project, args.target)
     if redact(args.goal) != args.goal or (args.target and redact(args.target) != args.target):
         raise ValueError("remove credentials from the goal")
-    revision = None if standalone else git(
-        source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"
-    ).decode().strip()
+    revision = None
+    if not standalone:
+        try:
+            revision = git(source, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}").decode().strip()
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"Cannot resolve Git --ref {args.ref!r} in workspace {source}: {diagnostic(error)}") from error
     if run.is_relative_to(source):
         raise ValueError("use a state directory outside the source checkout")
     if not standalone and args.in_place:
@@ -160,6 +137,27 @@ def initialize(args, run):
             raise ValueError("--in-place requires --ref to resolve to the current HEAD")
         if not args.solution_only and workspace_has_changes(source):
             raise ValueError("--in-place requires a clean working tree and index; use --isolated to run from the committed revision")
+        check_reading(source, project)
+    skill = getattr(args, "skill", None)
+    if not skill and project.get("skill"):
+        skill = manifest.parent / project["skill"]
+    skill_text = Path(skill).read_text(encoding="utf-8") if skill else None
+    originals = [manifest.parent / entry for entry in project.get("references", [])]
+    for original in originals:
+        if not original.is_file() and not original.is_dir():
+            raise ValueError(f"Missing project reference: {original}")
+    display_goal = " ".join(args.goal.split())
+    metadata = {
+        "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
+        "name": getattr(args, "name", None), "run_id": layout.run_id,
+        "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
+        "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
+        "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
+        "target": args.target, "workflow_version": WORKFLOW_VERSION, "standalone": standalone,
+    }
+    if getattr(args, "backend_gw", None):
+        metadata["backend_gw"] = args.backend_gw
+    saved_metadata = json.dumps(metadata, indent=2) + "\n"
     state_dir = layout.state_dir
     if not state_dir.exists():
         warn(f"Run target folder {state_dir} was not found. Creating it.")
@@ -173,35 +171,18 @@ def initialize(args, run):
         repository = layout.repository
         git(run, "clone", "--quiet", "--no-checkout", "--no-local", "--", str(source), str(repository))
         git(repository, "worktree", "add", "--quiet", "--detach", str(workspace), revision)
-    for entry in project.get("required_reading", []):
-        if not (workspace / entry).resolve().is_relative_to(workspace) or not (workspace / entry).is_file():
-            raise ValueError(f"required reading missing from checkout: {entry}")
-    skill = getattr(args, "skill", None)
-    if not skill and project.get("skill"):
-        skill = manifest.parent / project["skill"]
-    if skill:
-        layout.skill.write_text(Path(skill).read_text(encoding="utf-8"), encoding="utf-8")
+        check_reading(workspace, project)
+    if skill_text is not None:
+        layout.skill.write_text(skill_text, encoding="utf-8")
     references = layout.references
     references.mkdir()
-    for entry in project.get("references", []):
-        original = manifest.parent / entry
+    for original in originals:
         if original.is_dir():
             shutil.copytree(original, references / original.name)
         else:
             shutil.copyfile(original, references / original.name)
-    display_goal = " ".join(args.goal.split())
     layout.goal.write_text(args.goal.rstrip("\n") + "\n", encoding="utf-8")
-    metadata = {
-        "interactive": getattr(args, "interactive", True), "debug": getattr(args, "debug", False),
-        "name": getattr(args, "name", None), "run_id": layout.run_id,
-        "goal": display_goal, "formatted_goal": display_goal != args.goal, "source": str(source), "revision": revision, "project": project,
-        "models": models, "timeout": args.timeout, "max_revisions": args.max_revisions,
-        "in_place": args.in_place, "check_mode": args.check_mode, "solution_only": args.solution_only,
-        "target": args.target, "workflow_version": WORKFLOW_VERSION, "standalone": standalone,
-    }
-    if getattr(args, "backend_gw", None):
-        metadata["backend_gw"] = args.backend_gw
-    layout.metadata.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    layout.metadata.write_text(saved_metadata, encoding="utf-8")
     initialize_state(layout.state)
     attempts.sync_public_goal(layout, layout.attempt(1))
 
@@ -267,6 +248,15 @@ def cli_version():
 
 
 def main():
+    try:
+        return dispatch()
+    except KeyboardInterrupt:
+        # Argument handling and gateway commands have no running workflow.
+        recovery("buildctl: interrupted.")
+        return 130
+
+
+def dispatch():
     configure_windows_streams()
     parser = argparse.ArgumentParser(prog="buildctl")
     parser.add_argument("--version", action="version",
@@ -349,7 +339,7 @@ def main():
                 return 0
             models = gateway.list_models(args.name)
         except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
-            display(f"buildctl: {error}", file=sys.stderr)
+            display(f"buildctl: {diagnostic(error)}", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(models))
@@ -358,6 +348,12 @@ def main():
                 display(model)
         return 0
     if args.command == "run":
+        if args.workspace is not None:
+            try:
+                workspace_path(args.workspace)
+            except (OSError, ValueError) as error:
+                recovery(f"buildctl: {diagnostic(error)}\nNo run directory was created.")
+                return 1
         args.gateway_models = {}
         if args.backend_gw is not None:
             try:
@@ -368,7 +364,7 @@ def main():
                 if not args.model and not args.gateway_models:
                     start.error("set model or models in the gateway JSON or supply --model MODEL")
             except (OSError, ValueError) as error:
-                start.error(visible(error))
+                start.error(visible(diagnostic(error)))
         if args.research_only:
             if args.workspace or args.check_mode:
                 start.error("--research-only uses public web search without a workspace or check flags")
@@ -400,7 +396,7 @@ def main():
             try:
                 project_name = tomllib.loads(manifest.read_text(encoding="utf-8")).get("name")
             except (OSError, ValueError) as error:
-                start.error(visible(error))
+                start.error(visible(diagnostic(error)))
             args.name = project_name if isinstance(project_name, str) and re.fullmatch(NAME_PATTERN, project_name) else manifest.stem
             if not re.fullmatch(NAME_PATTERN, args.name):
                 start.error("provide --name because the project name and filename are unsuitable for a run ID")
@@ -444,9 +440,9 @@ def main():
                 print("buildctl: cancelled before creating a run", file=sys.stderr)
                 return 130
             except (ValueError, OSError) as error:
-                start.error(visible(error))
+                start.error(visible(diagnostic(error)))
             except subprocess.CalledProcessError as error:
-                start.error(visible(error.stderr.decode(errors="replace").strip()) or "could not check workspace status")
+                start.error(visible(diagnostic(error)) or "could not check workspace status")
         if args.goal is None or not args.goal.strip():
             start.error("provide a goal")
         if args.check_mode is None:
@@ -458,6 +454,7 @@ def main():
         parser.error("invalid run ID")
     layout = RunLayout.for_run(args.state_dir, run_id)
     run = layout.staging
+    initializing = args.command == "run"
     try:
         if args.command == "run":
             if args.max_revisions is not None and args.max_revisions < 0:
@@ -465,9 +462,10 @@ def main():
             if args.backend_gw:
                 gateway.check_sandbox()
             initialize(args, run)
+            initializing = False
             return execute(run, interactive=args.interactive)
         if not layout.state.is_file():
-            raise ValueError(f"run {run_id} has no workflow state")
+            raise ValueError(f"run {run_id} has no workflow state at {layout.state}. Check --state-dir and the run ID.")
         saved = load_run(run)
         if args.command == "resume":
             if args.interactive is None:
@@ -501,14 +499,16 @@ def main():
                 display_patch(patch.read_bytes())
         return 0
     except subprocess.CalledProcessError as error:
-        if error.stderr:
-            display(error.stderr.decode(errors="replace").strip(), file=sys.stderr)
-        recovery(f"buildctl: command failed with exit {error.returncode}. See {run} for evidence.")
+        location = f" See {run} for evidence." if not initializing and run.is_dir() else ""
+        recovery(f"buildctl: {diagnostic(error)}{location}")
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
-        recovery(f"buildctl: {error}")
+        recovery(f"buildctl: {diagnostic(error)}")
     except KeyboardInterrupt:
-        recovery(f"buildctl: interrupted. Run {run_id} can be resumed after initialization.")
+        guidance = startup_guidance(layout, initializing=initializing) if args.command in ("run", "resume") else ""
+        recovery(f"buildctl: interrupted. {guidance}".rstrip())
         return 130
+    if initializing:
+        recovery(startup_guidance(layout, initializing=True))
     return 1
 
 

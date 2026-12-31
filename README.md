@@ -182,7 +182,23 @@ buildctl gateway models office --debug
 
 The command prints sorted, unique model IDs, one per line. Use `--json` for a JSON array. You can combine it with `--debug` because diagnostics go to stderr.
 
+### Troubleshoot startup
+
+If buildctl reports that no run directory was created, correct the input and repeat `run`. Check the workspace path and whether `--ref` resolves to a commit there. For manifest errors, check the indicated field. Quote TOML dates and times if they should be saved as strings.
+
+A failure during checkout or initialization can leave a partial run. Buildctl preserves these files and prints the directory. If there is no checkpoint, correct the problem and start a new run. After an interruption, buildctl checks the saved settings and checkpoint before printing a resume command with the original `--state-dir`.
+
+### Troubleshoot saved runs
+
+If `status`, `resume` or `diff` reports invalid saved settings or a damaged checkpoint, preserve the run directory. Restore the original files from a consistent backup before resuming. A malformed evidence message identifies the affected file. Avoid editing checkpoint values or deleting execution records. A potentially completed live operation still requires independent readback.
+
+If Codex exits successfully without a final message, buildctl identifies the stage, attempt and retained log. For a subprocess failure, `status` and interactive recovery include the stage, attempt, exit code or timeout, up to 1,024 characters of sanitized diagnostic text and the stage log path when available. Codex combines standard error with its event stream, so buildctl uses the latest failure or diagnostic event when separate stderr is unavailable.
+
+When a command and a log write both fail, buildctl reports the command failure and warns about the affected files. Diagnostics filter recognized credential values. Keep credentials out of command arguments and sanitize tool output at its source.
+
 ### Troubleshoot SQLite errors
+
+A database error during a stage stops the run. If the workflow database remains writable and the stage has not advanced, `status` shows the latest error. A failure to record that detail produces a separate warning.
 
 If you see `attempt to write a readonly database`, check the operation, SQLite error code and file path in the message. The run checkpoint is `PATH/runs/RUN_ID/staging/state.sqlite` under the selected state directory. Gateway accounting uses `.buildctl/gateways/NAME.usage.sqlite` in the buildctl checkout even when `--state-dir` points elsewhere.
 
@@ -197,7 +213,7 @@ buildctl gateway test office --debug
 buildctl gateway test office --model MODEL_ID --timeout 1.5 --debug
 ```
 
-The default timeout is 1 minute per probe. The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
+The default timeout is 1 minute per probe. The probe sends two short Chat Completions requests, first plain chat and then the same prompt with the agent shell tool advertised. It stops at the first failure. Both requests can consume model quota. The probe sends no project content and executes no tools. It uses the same response checks as a stage. Blank replies, malformed tool arguments and calls to tools that were not advertised fail the probe. If both succeed, compare the run’s model, request size, round number and elapsed time with the probe. A successful second request confirms the server accepted the tool definition. It does not exercise a complete tool call.
 
 Recovery messages and retry prompts appear in red on terminals. Set `NO_COLOR=1` to disable highlighting. Redirected diagnostics and saved stage logs stay plain text.
 
@@ -206,6 +222,10 @@ If the gateway returns `finish_reason=length`, Builder discards the truncated re
 On HTTP 429 (Too Many Requests), buildctl shows the model or endpoint, the sanitized gateway error and the `Retry-After` delay or date when supplied. The agent log records the failed round. A 429 alone does not identify whether requests, tokens, concurrency or another quota caused the rejection. The stage stops without an automatic retry. Wait for capacity, then run `buildctl resume RUN_ID --debug`.
 
 On HTTP 401, buildctl displays the sanitized gateway error message when available, clears the cached credential and stops without retrying. After resolving the authentication issue, use `buildctl resume RUN_ID --debug` to resume the saved run with the current Keychain token.
+
+For other HTTP failures, buildctl reports the status and any valid `Retry-After` hint. It extracts only recognized error fields from a JSON object. Network and response parsing failures identify the request phase. The agent’s `.log` and `.jsonl` files record the failed round, phase and error category. A retry hint does not trigger a new request.
+
+Public web tools distinguish DNS, TLS, timeout, connection, HTTP and parsing failures. HTTP failures include the status and any valid retry hint. Error results omit response bodies.
 
 Add `--debug` to a run or resume command to show timestamped diagnostics on stderr. To save them alongside other errors, redirect stderr to a file.
 
@@ -234,7 +254,7 @@ CLI timeout values are in **minutes**. Project manifest command timeouts are in 
 | Gateway model list | **30 seconds** fixed | The `gateway models` request uses this budget and has no timeout override. |
 | Gateway test | **1 minute per probe** by default | Set `gateway test NAME --timeout MINUTES`. The plain chat and tool-advertising probes have separate budgets. |
 | Keychain credential lookup | **30 seconds** fixed | Applies to the Keychain subprocess when the gateway token is loaded. |
-| Gateway 401 or 429 error body | **3 seconds** maximum | Error details also share the remaining request budget. |
+| Gateway HTTP error body | **3 seconds** maximum | Error details also share the remaining request budget. |
 | Public HTTPS fetch or search fetch | **15 seconds** maximum socket idle timeout | The connection timeout is capped by the remaining budget. After connecting, an absolute deadline covers request, headers, and body across redirects. DNS and TLS setup follow the connection behavior described above. |
 | SQLite quota transaction | **5 seconds** maximum busy timeout per SQLite lock wait | The request's remaining budget can shorten each wait. Rate-limit sleeps close the database connection and also count toward the budget. |
 | Gateway sandbox preflight | **10 seconds** per probe, **2 seconds** for its loopback connection | It tests four write and network combinations. |
@@ -422,6 +442,8 @@ buildctl run --workspace ../sdn/versa --in-place
 
 Edit the goal directly in the terminal. Enter submits, Shift+Enter adds a line, and the arrow keys move between lines. If your terminal sends Shift+Enter as plain Enter, use Ctrl+J for a newline. Press Enter at the check mode prompt to use read-only simulation. For an offline check, you can enter an optional target such as `test` or `dev` to identify the local configuration the agents should consult. In an isolated checkout, that configuration needs to be present at the selected commit or available as a staged reference. For live verification, describe the operation in the goal and enter the required target when prompted. Press Ctrl+C to cancel setup before a run is created. For scripts, pass `--non-interactive`, `--goal`, and a check mode flag. For a noninteractive live check, pass `--target test` or another configured identifier and describe the operation in the goal.
 
+At a stage error prompt, enter `retry` to keep the goal unchanged. Other instructions are appended to the goal. Ctrl-C exits with code 130. If a run can resume, use the printed command with its selected `--state-dir`. When state is missing, check the reported path before starting another run.
+
 When an interactive run completes or is blocked, it asks for follow-up feedback using the same multiline editor. Type what still needs fixing and press Enter to continue under the same run ID and in the same checkout. The [follow-up rules](docs/workflow.md#follow-ups-and-resume) determine which stage runs next. Manual follow-ups neither consume nor reset the automatic revision budget. New evidence goes to Researcher, scope changes and ambiguous requests go to Planner, and specific repairs or checks can go directly to Builder or Validator. Only an explicit `retry execution` can resume a budget-blocked execution retry with evidence of no effect and no pending operation. Press Enter on a blank follow-up to exit.
 
 ## Run files and attempt evidence
@@ -477,6 +499,7 @@ under `history/`. Older logs keep their original format. Check and collector log
 | `execute.md`, `execute.log` | Live operation and transcript. |
 | `<stage>.json` | Machine-readable outcomes. Research and plan outcomes stay in the attempt that produced them. Validation and review include per-criterion evidence. |
 | `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |
+| `execute-error.json` | Redacted Executor failure after the readback checkpoint. Resume continues with Validator. |
 | `reconciliation.json` | Validator’s independent readback for an uncertain operation. The original `execute.json` remains intact. |
 | `reuse.json` | Source attempt of an earlier successful execution reused after matching verification. |
 | `solution.md` | Reviewed recommendation for this attempt. Resume restores a missing public copy from this snapshot. |
@@ -560,15 +583,17 @@ config = "{source}/env/{target}/versa.json"
 section = "director"
 ```
 
-A Cisco project can supply its own config path and section. The helper accepts `--config PATH` and optional `--section NAME` (including dotted nested sections). The connection can have `host`, `username`, and `port` directly, or an `ssh` mapping containing those fields. It can also derive the host from a connection `url`. Passwords use an environment reference such as `"password": {"env": "LAB_SSH_PASSWORD"}`. SSH askpass reads the variable without placing its value in command arguments or the temporary helper file. The project path supports `{source}`, `{workspace}`, and `{target}`. An omitted SSH configuration uses the alias mapping below.
+A Cisco project can supply its own config path and section. The helper accepts `--config PATH` and optional `--section NAME` (including dotted nested sections). The root, each selected section and any nested `ssh` value must be JSON objects. The helper reports the invalid field before attempting a connection. The connection can have `host`, `username`, and `port` directly, or an `ssh` mapping containing those fields. It can also derive the host from a connection `url`. Passwords use an environment reference such as `"password": {"env": "LAB_SSH_PASSWORD"}`. SSH askpass reads the variable without placing its value in command arguments or the temporary helper file. The project path supports `{source}`, `{workspace}`, and `{target}`. An omitted SSH configuration uses the alias mapping below.
 
-Live researchers, executors and validators can use a general SSH investigation helper. Configure an existing SSH alias with `export BUILDCTL_SSH_TEST=director-test` or `export BUILDCTL_SSH_DEV=director-dev`. The agent receives the helper's absolute path and selects diagnostic commands according to the failure. For manual use from the buildctl directory, run:
+Live researchers, executors and validators can use a general SSH investigation helper. Configure an existing SSH alias with `export BUILDCTL_SSH_TEST=director-test` or `export BUILDCTL_SSH_DEV=director-dev`. The agent runs the helper by absolute path with isolated Python imports from its scratch directory. For manual use from the buildctl directory, run:
 
 ```sh
 .venv/bin/python -m buildctl.ssh_investigate test -- ls /opt/versa/vnms/etc/conf/mastertemplates/sdwan/
 ```
 
 The helper accepts a target and a remote command with arguments. It supports investigating source, logs, generated artifacts, and system status. SSH uses existing keys, strict known-host verification, no agent forwarding, and a 60-second timeout. Arguments are shell-quoted before transmission. The helper executes the supplied command, so use a restricted remote account to enforce read-only access. Validators must always use read-only remote operations. Only an implementation Executor can make changes explicitly authorized in the goal. Commands and output appear in the agent log, and agents save sanitized supporting evidence under the attempt folder. Offline agent shells cannot connect through this helper. A target is mapped through `BUILDCTL_SSH_<TARGET>`, with hyphens converted to underscores.
+
+When collectors fail or skip work, buildctl prints counts, reasons and the index path. Resume reports saved before-collection issues once per attempt without repeating the commands. An unreadable saved index produces a warning and remains available for inspection.
 
 Both implementation and solution-only runs support optional `[[evidence_sources]]` entries. Collectors run before Research (or before Build or Validate on retries that skip Research) and again after offline Build, failed Execute or Validate. Each attempt keeps separate snapshots under `staging/attempts/<number>/evidence/before/` and `after/`, with command arguments, UTC collection time, exit status, errors, and log paths in `index.json`. If a collector uses `{target}` in an argument or environment value without a selected target, its index entry records the skip. Collection failures become evidence for investigation. A sandbox startup failure stops the stage.
 

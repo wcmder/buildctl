@@ -9,7 +9,33 @@ from .handoffs import AGENT_OUTCOMES, saved_readback
 
 def record(directory, name):
     path = directory / f"{name}.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as error:
+        raise ValueError(f"Invalid JSON in {path}: {error}") from error
+    if name == "checks":
+        if not isinstance(data, list) or not all(isinstance(check, dict) for check in data):
+            raise ValueError(f"Expected a list of check results in {path}")
+    elif not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    elif name in ("validate", "review") and "criteria" in data:
+        criteria = data["criteria"]
+        if not isinstance(criteria, dict) or any(not isinstance(item, dict) for item in criteria.values()):
+            raise ValueError(f"Invalid criterion results in {path}")
+    elif name == "publication":
+        entries = data.get("entries")
+        shared = data.get("shared", [])
+        if (not isinstance(entries, dict) or any(kind not in ("file", "directory") for kind in entries.values())
+                or not isinstance(shared, list)
+                or any(not isinstance(key, str) or entries.get(key) != "directory" for key in shared)):
+            raise ValueError(f"Invalid publication entries or shared directories in {path}")
+    elif name == "retry":
+        for field in ("source_attempt", "build_attempt"):
+            if field in data and (type(data[field]) is not int or data[field] < 1):
+                raise ValueError(f"Invalid {field} in {path}")
+    return data
 
 
 def handoff_digest(evidence, stage, *context):

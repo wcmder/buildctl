@@ -105,6 +105,8 @@ Before Executor starts, the runner checkpoints Validate so resuming an interrupt
 
 ## How agents share work
 
+Before creating a run, buildctl checks the workspace, Git revision, skill, reference paths and whether the project settings can be saved. It checks required reading against the selected checkout. A printed run ID alone does not establish a checkpoint. If initialization fails before the checkpoint is created, preserve any partial files for diagnosis and start a new run after correcting the error. For interrupted work, use the printed resume command when available.
+
 Working paths in this section are relative to `staging/`. At initialization, `buildctl` records the starting Git commit, goal, project settings, model, and check mode in `run.json`. It copies the configured skill and reference files into the staging directory and saves the stage and attempt number in `state.sqlite`.
 
 The single-line goal in `run.json` is for display. Agents read the formatted goal and follow-ups in `goal.md`. The runner saves agent responses as reports, so a read-only Planner can produce a persistent plan.
@@ -189,7 +191,13 @@ buildctl resume RUN_ID --non-interactive --debug
 
 Resume uses the saved stage, checkout, model assignments, target and revision budget. It preserves the original `--non-interactive` and `--debug` settings. Override them for one invocation with `--interactive`, `--non-interactive`, `--debug` or `--no-debug`. Redirected input or output disables prompts by default.
 
-An interrupted build resumes with the edits already present. The Collect checkpoint lets collection resume independently. At an interactive stage error, type `retry` or provide instructions. Blank input exits with the saved state intact. Live execution uses the [readback rules](#live-implementation).
+A successful Codex process must also supply its final message. If that message is missing, inspect the stage log identified by the error. For failed subprocesses, interactive recovery and saved stage details include the bounded, sanitized cause and the stage log path when available. Gateway failure events identify the round and phase in both log formats.
+
+At the stage error prompt, a bare `retry` preserves the goal. Other instructions are appended. Ctrl-C exits with code 130 and preserves committed checkpoints. Resume commands include the selected state directory.
+
+If archiving stops partway through, leave the `history/.pending-*` directory in place. Retrying the same group moves the remaining files and publishes one history directory. A conflicting file stops the move so both copies survive. Collector failures and skips are advisory. Inspect the reported index for details, including on resume.
+
+An interrupted build resumes with the edits already present. The Collect checkpoint lets collection resume independently. A database error stops dispatch even in interactive mode. Correct the database problem and resume from the saved checkpoint. For stage errors that offer an interactive retry, type `retry` or provide instructions. Blank input exits with the saved state intact. Live execution uses the [readback rules](#live-implementation).
 
 On solution completion, the runner saves a stable recommendation at `staging/attempts/<number>/solution.md`. After completion or a blocker, interactive feedback appends to `goal.md` and starts a new attempt under the same run ID, even when automatic revisions are exhausted. The first applicable rule determines where it goes.
 
@@ -201,6 +209,8 @@ On solution completion, the runner saves a stable recommendation at `staging/att
 6. Ambiguous requests go to Planner. Manual follow-ups start a fresh comparison history for repeated failures.
 
 SQLite records how each attempt started in the same transaction as its checkpoint. Manual follow-ups reset loop comparisons and preserve the remaining automatic revision budget. If a `follow-up.json` marker is missing or conflicts with SQLite, buildctl stops before dispatch. Restore the original evidence before resuming.
+
+After Executor reserves readback, a dispatch error or interrupt is saved in `execute-error.json` in that attempt. Status shows the failure while Validate is pending. The diagnostic remains available after readback and cannot authorize execution.
 
 SQLite records possible execution before Executor starts and distinguishes it from evidence copied for validation. A missing, empty or contradictory `execute.json` on a previously executed attempt requires fresh read-only validation. A follow-up on that attempt goes to Validator first. If an earlier attempt loses its evidence during a rebuild, buildctl stops before another write. Restore the original evidence or reconcile the target independently before proceeding.
 

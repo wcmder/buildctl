@@ -1,15 +1,30 @@
 """Public documentation tools for gateway research and independent validation."""
 
 from contextlib import suppress
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.client import HTTPSConnection, HTTPException
 from ipaddress import ip_address
 import json
 import os
+import re
+import ssl
 import socket
 from threading import Timer
 from time import monotonic
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
+from .terminal import warn
+
+
+def close_http(resource, label):
+    """Keep cleanup failures from replacing a response or causing a retry."""
+    try:
+        resource.close()
+    except (OSError, HTTPException) as error:
+        warn(f"{label} close failed ({type(error).__name__}, errno={getattr(error, 'errno', None)})")
+        return False
+    return True
 
 
 def tool(name, argument, description):
@@ -26,6 +41,10 @@ TOOLS = [
 ]
 
 
+class PublicSourceError(ValueError):
+    """A bounded diagnostic that may be returned to the model."""
+
+
 class PublicConnection(HTTPSConnection):
     def connect(self):
         # Connect to the checked address while retaining the original TLS hostname.
@@ -33,7 +52,7 @@ class PublicConnection(HTTPSConnection):
         for family, kind, protocol, _, address in addresses:
             ip = ip_address(address[0])
             if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
-                raise ValueError("Only public web addresses are allowed")
+                raise PublicSourceError("Only public web addresses are allowed")
         deadline = getattr(self, "deadline", None)
         for family, kind, protocol, _, address in addresses:
             with socket.socket(family, kind, protocol) as sock:
@@ -44,7 +63,7 @@ class PublicConnection(HTTPSConnection):
                     continue
                 self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
                 return
-        raise ValueError("Public web connection failed")
+        raise PublicSourceError("Public web connection failed")
 
 
 def remaining_time(deadline):
@@ -59,12 +78,26 @@ def interrupt_read(sock):
         sock.shutdown(socket.SHUT_RDWR)
 
 
+def retry_after(response):
+    value = response.getheader("Retry-After")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return f"Retry after {int(value)} seconds."
+    try:
+        when = parsedate_to_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        return ""
+    return f"Retry at {when.isoformat()}." if when.tzinfo else ""
+
+
 def read_url(url, deadline, *, brave_key=None):
     for _ in range(5):
         parts = urlsplit(url)
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None
                 or parts.port not in (None, 443) or "%" in parts.hostname or len(url) > 8192):
-            raise ValueError("Expected a public HTTPS URL on port 443 without credentials")
+            raise PublicSourceError("Expected a public HTTPS URL on port 443 without credentials")
         connection = PublicConnection(parts.hostname, 443, timeout=min(remaining_time(deadline), 15))
         connection.deadline = deadline
         headers = {"User-Agent": "buildctl/0.1", "Accept-Encoding": "identity"}
@@ -89,18 +122,19 @@ def read_url(url, deadline, *, brave_key=None):
             if not brave_key and response.status in (301, 302, 303, 307, 308):
                 location = response.getheader("Location")
                 if not location:
-                    raise ValueError("Missing redirect URL")
+                    raise PublicSourceError("Missing redirect URL")
                 url = urljoin(url, location)
                 continue
             if response.status != 200:
-                raise ValueError(f"Public source returned HTTP {response.status}")
+                timing = retry_after(response)
+                raise PublicSourceError(f"Public source returned HTTP {response.status} {timing}".rstrip())
             mime = response.headers.get_content_type()
             if not mime.startswith("text/") and mime not in ("application/json", "application/xhtml+xml"):
-                raise ValueError("Unsupported document format. Use an HTML or text source.")
+                raise PublicSourceError("Unsupported document format. Use an HTML or text source.")
             body = response.read(4 * 1024 * 1024 + 1)
             remaining_time(deadline)
             if len(body) > 4 * 1024 * 1024:
-                raise ValueError("Document exceeds 4 MiB")
+                raise PublicSourceError("Document exceeds 4 MiB")
             return url, mime, body.decode(response.headers.get_content_charset() or "utf-8", "replace")
         except (OSError, HTTPException) as error:
             if monotonic() >= deadline:
@@ -110,9 +144,9 @@ def read_url(url, deadline, *, brave_key=None):
             if watchdog is not None:
                 watchdog.cancel()
             if response is not None:
-                response.close()
-            connection.close()
-    raise ValueError("Too many web redirects")
+                close_http(response, "Public response")
+            close_http(connection, "Public connection")
+    raise PublicSourceError("Too many web redirects")
 
 
 class Page(HTMLParser):
@@ -159,7 +193,7 @@ def search(query, deadline):
     page = Page()
     page.feed(body)
     if not page.results:
-        raise ValueError("Search returned no usable links. Try a known primary source with fetch_url.")
+        raise PublicSourceError("Search returned no usable links. Try a known primary source with fetch_url.")
     return page.results[:8]
 
 
@@ -168,7 +202,7 @@ def lookup(name, value, timeout):
     try:
         if name == "web_search":
             if not 1 <= len(value.strip()) <= 400:
-                raise ValueError("Use a search query of 1 to 400 characters")
+                raise PublicSourceError("Use a search query of 1 to 400 characters")
             return {"results": search(value, deadline)}
         url, mime, body = read_url(value, deadline)
         if mime in ("text/html", "application/xhtml+xml"):
@@ -177,7 +211,19 @@ def lookup(name, value, timeout):
             body = " ".join(page.text)
         text = " ".join(body.split())
         return {"url": url, "text": text[:24000], "truncated": len(text) > 24000}
-    except (HTTPException, OSError, LookupError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError):
-        return {"error": "Unable to retrieve or parse the public source"}
-    except ValueError as error:
+    except socket.gaierror:
+        return {"error": "Public source DNS lookup failed"}
+    except TimeoutError:
+        return {"error": "Public web request timed out"}
+    except ssl.SSLError:
+        return {"error": "Public source TLS negotiation failed"}
+    except HTTPException:
+        return {"error": "Invalid or incomplete public HTTP response"}
+    except OSError:
+        return {"error": "Public source connection failed"}
+    except (LookupError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError):
+        return {"error": "Unable to parse the public source response"}
+    except PublicSourceError as error:
         return {"error": str(error)[:200]}
+    except ValueError:
+        return {"error": "Invalid public URL or response format"}

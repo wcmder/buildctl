@@ -7,6 +7,10 @@ from typing import NamedTuple
 from .verification import CheckoutIdentity
 
 
+ACTIVE_STAGES = {"research", "plan", "build", "collect", "verify", "execute", "validate", "review"}
+CHECKPOINT_STAGES = ACTIVE_STAGES | {"complete", "blocked"}
+
+
 class Checkpoint(NamedTuple):
     stage: str
     attempt: int
@@ -148,14 +152,24 @@ def read_state(path):
 
 def read_checkpoint(path):
     with database(path, "Read workflow state", mode="ro") as db:
-        row = db.execute("""
+        rows = db.execute("""
             SELECT stage, attempt, detail, research_owner, plan_owner, first_stage, restricted,
                    authorized_tree, authorized_digest, artifact_digest, verification_digest, validation_digest,
                    (SELECT owner.plan_digest FROM origins AS owner WHERE owner.attempt = state.plan_owner)
-            FROM state JOIN origins USING (attempt)
-        """).fetchone()
-        if row is None:
-            raise sqlite3.DatabaseError(f"Missing workflow state in {path}")
+            FROM state LEFT JOIN origins USING (attempt)
+        """).fetchmany(2)
+        if len(rows) != 1:
+            raise sqlite3.DatabaseError(f"Expected exactly one workflow state row in {path}")
+        row = rows[0]
+        stage, attempt, detail, research, plan, first_stage, restricted = row[:7]
+        if stage not in CHECKPOINT_STAGES:
+            raise ValueError(f"Invalid checkpoint stage in {path}")
+        if type(attempt) is not int or attempt < 1 or first_stage not in ACTIVE_STAGES or restricted not in (0, 1):
+            raise ValueError(f"Invalid checkpoint attempt or missing origin in {path}")
+        if not isinstance(detail, str) or any(
+                owner is not None and (type(owner) is not int or not 1 <= owner <= attempt)
+                for owner in (research, plan)):
+            raise ValueError(f"Invalid checkpoint detail or report owner in {path}")
         authorization = CheckoutIdentity(*row[-6:-4]) if all(row[-6:-4]) else None
         return Checkpoint(*row[:-6], authorization, *row[-4:])
 

@@ -6,14 +6,16 @@ import re
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import TIMEOUT_MAX
 
+from .project import validate_project
 from .layout import RunLayout
 from .locking import run_lock
 from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, git, redact, snapshot, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, snapshot, stage_diagnostic, stage_label, verify
 from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import CheckoutIdentity, checkout_digest, matches_verification, solution_digest, verified_identity
@@ -67,6 +69,13 @@ def state_detail(run, stage, attempt, detail):
         if validation_incomplete(evidence):
             return f"research complete, validation incomplete\n  {Path(detail).resolve()}"
         return str(Path(detail).resolve())
+    if stage == "validate" and (evidence / "execute-error.json").is_file():
+        try:
+            saved = record(evidence, "execute-error").get("detail")
+            reason = redact(saved) if isinstance(saved, str) else None
+        except (OSError, ValueError, RecursionError):
+            reason = None
+        return f"{detail}\nExecutor failure: {reason or 'see execute-error.json'}\n  {evidence / 'execute-error.json'}"
     if stage != "blocked":
         return detail
     if detail == "planner reported a blocker in plan.md":
@@ -165,13 +174,50 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
 
 def load_run(run):
     layout = RunLayout(run)
-    meta = json.loads(layout.metadata.read_text(encoding="utf-8"))
-    if not isinstance(meta, dict) or meta.get("workflow_version") != WORKFLOW_VERSION:
-        raise ValueError("Unsupported run format. Reconcile any prior live changes before starting a new run.")
-    if meta.get("check_mode") not in ("live", "read-only") or not layout.goal.is_file():
-        raise ValueError("Run is missing its check mode or goal.md")
-    if meta["check_mode"] == "live" and not meta["standalone"]:
-        validate_target(meta["project"], meta["target"])
+    path = layout.metadata
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"Invalid JSON in {path}: {error}") from error
+    if (not isinstance(meta, dict) or type(meta.get("workflow_version")) is not int
+            or meta["workflow_version"] != WORKFLOW_VERSION):
+        raise ValueError(f"Unsupported run format in {path}. Reconcile any prior live changes before starting a new run.")
+
+    def require(field, valid):
+        if not valid:
+            raise ValueError(f"Invalid or missing {field} in {path}. Restore the original run metadata.")
+
+    for key in ("interactive", "debug", "standalone", "solution_only", "in_place"):
+        require(key, type(meta.get(key)) is bool)
+    for key in ("source", "goal"):
+        require(key, isinstance(meta.get(key), str) and meta[key].strip())
+    require("source", Path(meta["source"]).is_absolute())
+    require("check_mode", meta.get("check_mode") in ("live", "read-only"))
+    require("target", "target" in meta and (meta["target"] is None or isinstance(meta["target"], str)))
+    if meta["standalone"]:
+        require("standalone", meta["solution_only"] and not meta["in_place"] and meta["target"] is None)
+    else:
+        require("revision", isinstance(meta.get("revision"), str) and meta["revision"].strip())
+    if "backend_gw" in meta:
+        require("backend_gw", isinstance(meta["backend_gw"], str) and
+                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", meta["backend_gw"]))
+    limit = meta.get("max_revisions")
+    require("max_revisions", "max_revisions" in meta and (limit is None or type(limit) is int and limit >= 0))
+    timeout = meta.get("timeout")
+    require("timeout", type(timeout) in (float, int) and 0 < timeout <= TIMEOUT_MAX)
+    models = meta.get("models")
+    require("models", isinstance(models, dict))
+    for role in AGENT_ROLES.values():
+        require(f"models.{role}", isinstance(models.get(role), str) and models[role].strip())
+    require("project", isinstance(meta.get("project"), dict))
+    try:
+        validate_project(meta["project"], solution_only=meta["solution_only"])
+        if meta["check_mode"] == "live" and not meta["standalone"]:
+            validate_target(meta["project"], meta["target"])
+    except ValueError as error:
+        raise ValueError(f"Invalid project or target in {path}: {error}") from error
+    if not layout.goal.is_file():
+        raise ValueError(f"Run is missing {layout.goal}")
     return meta
 
 
@@ -317,7 +363,7 @@ def finish_attempt(layout, meta, workspace, state, interactive):
     try:
         summarize(run, meta, workspace, stage, attempt, detail, state=state)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-        recovery(f"Summary unavailable ({redact(str(error))}). Retry with buildctl resume {layout.run_id}.")
+        recovery(f"Summary unavailable ({diagnostic(error)}). Retry with {layout.resume_command()}")
     if stage == "complete" and solution_only:
         display(terminal_paths(run, f"Final files: {layout.root}/"))
     display(terminal_paths(run, f"{stage}: {result_detail}"))
@@ -325,7 +371,7 @@ def finish_attempt(layout, meta, workspace, state, interactive):
     if interactive:
         try:
             feedback = prompt_multiline("Follow-up for this run: ", empty_exits=True)
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             print()
     return feedback
 
@@ -386,6 +432,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
         if stage not in {"complete", "blocked"} or interactive:
             check_state_writable(state_path)
         loaded_attempt = None
+        reported_before = None
         while True:
             state = read_checkpoint(state_path)
             stage, attempt, detail = state[:3]
@@ -453,8 +500,13 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 if stage == "verify":
                     verify_checkout(layout, meta, workspace, evidence, state, manual_attempts)
                     continue
-                if not meta["standalone"] and stage in {"research", "build", "validate"} and not (evidence / "evidence/before/index.json").is_file():
-                    collect_attempt_evidence(layout, meta, workspace, evidence, phase="before")
+                if not meta["standalone"] and stage in {"research", "build", "validate"}:
+                    before_index = evidence / "evidence/before/index.json"
+                    if not before_index.is_file():
+                        collect_attempt_evidence(layout, meta, workspace, evidence, phase="before")
+                    elif reported_before != attempt:
+                        report_saved_collection(before_index, attempt)
+                    reported_before = attempt
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"}
                 if solution_only and stage == "build":
@@ -564,7 +616,7 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     recovery("Patch changed during review. Repeating verification.")
                 else:
                     commit_review(layout, meta, workspace, evidence, report, manual_attempts, plan)
-            except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, KeyboardInterrupt) as error:
                 if meta.get("backend_gw") and isinstance(error, OSError):
                     frame = error.__traceback__
                     while frame:
@@ -573,22 +625,33 @@ def execute(run, *, interactive=False, resume_timeout=None):
                                              Path(code.co_filename).name, frame.tb_lineno, code.co_name)
                         frame = frame.tb_next
                 # An interrupt after a committed transition must not rewind the stage.
+                detail = stage_diagnostic(error, stage, attempt, evidence)
                 try:
-                    storage.record_error(state_path, stage, attempt, redact(str(error)) or "interrupted")
+                    if stage == "execute" and read_state(state_path)[:2] == ("validate", attempt):
+                        # Keep the readback reservation and UNKNOWN marker untouched.
+                        try:
+                            save(evidence, "execute-error", "ERROR", attempt=attempt,
+                                 category=type(error).__name__, detail=detail)
+                        except OSError as save_error:
+                            warn(f"Could not save Executor failure in {evidence}: {diagnostic(save_error)}")
+                    else:
+                        storage.record_error(state_path, stage, attempt, detail)
                 except sqlite3.Error as save_error:
-                    warn(str(save_error))
+                    warn(diagnostic(save_error))
                     raise error from save_error
-                if not interactive or isinstance(error, KeyboardInterrupt):
+                if not interactive or isinstance(error, (KeyboardInterrupt, sqlite3.Error)):
                     raise
-                recovery(f"buildctl: {redact(str(error))}\n  {evidence}")
+                recovery(f"buildctl: {detail}\n  {evidence}")
                 if stage == "execute" and read_state(state_path)[0] == "validate":
                     recovery("Execution interrupted. Continuing with read-only validation.")
                     continue
                 try:
                     feedback = prompt_multiline(f"Enter retry or instructions to retry {stage} (blank exits): ", empty_exits=True, retry=True)
-                except (EOFError, KeyboardInterrupt):
+                except EOFError:
                     return 1
                 if not feedback.strip():
                     return 1
-                with layout.goal.open("a") as notes:
+                if feedback.strip().casefold() == "retry":
+                    continue
+                with layout.goal.open("a", encoding="utf-8") as notes:
                     notes.write(f"\n## Retry {stage} attempt {attempt}\n\n{redact(feedback)}\n")

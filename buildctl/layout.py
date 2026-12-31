@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import os
+import shlex
 from pathlib import Path
 
 
@@ -96,6 +97,13 @@ class RunLayout:
         if in_place:
             return Path(source)
         return self.scratch_workspace if solution_only else self.root / "workspace"
+
+    def resume_command(self):
+        """Render a pasteable command for POSIX shells or PowerShell."""
+        if os.name == "nt":
+            directory = str(self.state_dir).replace("'", "''")
+            return f"buildctl --state-dir '{directory}' resume {self.run_id}"
+        return shlex.join(["buildctl", "--state-dir", str(self.state_dir), "resume", self.run_id])
 
     def terminal(self, text):
         prefix = f"runs/{self.run_id}/"

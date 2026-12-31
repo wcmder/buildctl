@@ -65,6 +65,18 @@ class ShellLifecycle(unittest.TestCase):
             kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
             process.wait.assert_called_once()
 
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
+    def test_cleanup_failure_preserves_command_error_and_reaps(self):
+        with patch.object(subprocess, "Popen") as launch, patch.object(os, "killpg", side_effect=PermissionError(1, "private")), \
+                patch.object(sys, "stderr", io.StringIO()) as stderr:
+            process = launch.return_value.__enter__.return_value
+            process.communicate.side_effect = subprocess.TimeoutExpired("fixture", 1)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gateway.run_shell(["fixture"], cwd=".", env={}, timeout=1)
+            process.wait.assert_called_once()
+            self.assertIn("cleanup", stderr.getvalue())
+            self.assertNotIn("private", stderr.getvalue())
+
     def test_normal_exit_and_timeout(self):
         result = gateway.run_shell([sys.executable, "-c", "print(123)"], cwd=".", env=os.environ.copy(), timeout=5)
         self.assertEqual(result.stdout.splitlines(), [b"123"])

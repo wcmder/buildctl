@@ -1,7 +1,6 @@
 """OpenAI-compatible Chat Completions backend for named Keychain profiles."""
 
-from contextlib import suppress
-from email.utils import parsedate_to_datetime
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
 import json
@@ -10,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -110,7 +110,7 @@ def contains_token(value, token):
     return isinstance(value, str) and token in value
 
 
-def gateway_error_message(response, token):
+def gateway_error_message(response, token, *, structured_only=False):
     from .runner import redact
 
     try:
@@ -123,9 +123,11 @@ def gateway_error_message(response, token):
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
-        if text.startswith(("<", "{", "[")):
+        if structured_only or text.startswith(("<", "{", "[")):
             return ""
         data = text
+    if structured_only and not isinstance(data, dict):
+        return ""
     if isinstance(data, dict):
         error = data.get("error")
         nested = error.get("message") if isinstance(error, dict) else None
@@ -140,20 +142,6 @@ def gateway_error_message(response, token):
     message = redact(data.replace(token, "[REDACTED]"))
     message = "".join(char if char.isprintable() else " " for char in message)
     return " ".join(message.split())[:512]
-
-
-def retry_after(response):
-    value = response.getheader("Retry-After")
-    if not isinstance(value, str):
-        return ""
-    value = value.strip()
-    if re.fullmatch(r"[0-9]{1,10}", value):
-        return f"Retry after {int(value)} seconds."
-    try:
-        when = parsedate_to_datetime(value)
-    except (ValueError, TypeError, OverflowError):
-        return ""
-    return f"Retry at {when.isoformat()}." if when.tzinfo else ""
 
 
 def _request_json(name, method, endpoint, timeout, payload=None):
@@ -205,7 +193,7 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         refresh_timeout()
         response = connection.getresponse()
         logger.debug("HTTP %s elapsed=%.3fs", response.status, monotonic() - started)
-        if response.status in (401, 429):
+        if response.status != 200:
             target = f"model {payload['model']}" if payload and "model" in payload else endpoint
             if response.status == 401:
                 connect.cache_clear()
@@ -217,16 +205,19 @@ def _request_json(name, method, endpoint, timeout, payload=None):
                 watchdog = Timer(3, interrupt, args=(request_socket,))
                 watchdog.daemon = True
                 watchdog.start()
-            detail = gateway_error_message(response, token) if remaining > 0 else ""
+            detail = gateway_error_message(
+                response, token, structured_only=response.status not in (401, 429)
+            ) if remaining > 0 else ""
             if response.status == 429:
                 reason = f"gateway {name} returned HTTP 429 (Too Many Requests) for {target}"
                 detail = detail or "The gateway did not specify which limit was reached."
-                timing = retry_after(response)
+                timing = web.retry_after(response)
                 raise CompletionError(f"{reason}: {detail}" + (f" {timing}" if timing else ""))
-            reason = f"gateway {name} returned HTTP 401 for {target}"
-            raise ValueError(f"{reason}: {detail}" if detail else reason)
-        if response.status != 200:
-            raise ValueError(f"gateway {name} returned HTTP {response.status}")
+            reason = f"gateway {name} returned HTTP {response.status} for {target}"
+            if detail:
+                reason += f": {detail}"
+            timing = web.retry_after(response)
+            raise ValueError(f"{reason} {timing}" if timing else reason)
         phase = "reading the response body"
         logger.debug("%s", phase)
         refresh_timeout()
@@ -246,23 +237,19 @@ def _request_json(name, method, endpoint, timeout, payload=None):
         return data
     except TimeoutError as error:
         logger.debug("Timeout during %s elapsed=%.3fs", phase, monotonic() - started)
+        cause = f"Errno {error.errno}" if error.errno is not None else "request budget exhausted"
         raise ValueError(f"gateway {name} ({url.hostname}:{url.port or 443}) timed out while {phase} "
-                         f"(socket timeout {timeout:.1f}s): {error}") from None
+                         f"(socket timeout {timeout:.1f}s): {cause}") from None
     except (HTTPException, OSError, UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
         if isinstance(error, (HTTPException, OSError)) and monotonic() >= deadline:
             raise ValueError(f"gateway {name} timed out while {phase} (request budget exhausted)") from None
         logger.debug("%s during %s errno=%s elapsed=%.3fs", type(error).__name__, phase,
                      getattr(error, "errno", None), monotonic() - started)
-        raise ValueError(f"gateway {name} request failed or returned an invalid response") from None
+        raise ValueError(f"gateway {name} failed while {phase} ({type(error).__name__})") from None
     finally:
         if watchdog is not None:
             watchdog.cancel()
-        try:
-            connection.close()
-        except TimeoutError as error:
-            # Cleanup must not discard a parsed response or mask the request error.
-            logger.debug("Gateway connection close timed out errno=%s", error.errno)
-        else:
+        if web.close_http(connection, "Gateway connection"):
             logger.debug("Gateway connection closed")
 
 
@@ -327,6 +314,55 @@ SHELL = {"type": "function", "function": {
 }}
 
 
+def validate_message(message, tools):
+    """Validate the entire reply before any tool can run, including in probes."""
+    if not isinstance(message, dict):
+        raise CompletionError("invalid gateway message")
+    content = message.get("content")
+    if content is None:
+        content = ""
+    calls = message.get("tool_calls")
+    if calls is None:
+        calls = []
+    if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:
+        raise CompletionError("invalid gateway message")
+    if not calls and not content.strip():
+        raise CompletionError("empty gateway report")
+    arguments = {tool["function"]["name"]: tool["function"]["parameters"]["required"][0] for tool in tools}
+    parsed = []
+    for call in calls:
+        try:
+            function = call["function"]
+            name = function["name"]
+            argument = arguments[name]
+            args = json.loads(function["arguments"])
+            if (call["type"] != "function" or not isinstance(call["id"], str) or not call["id"].strip()
+                    or not isinstance(args, dict) or set(args) != {argument}
+                    or not isinstance(args[argument], str) or not args[argument].strip()):
+                raise CompletionError("invalid gateway tool call")
+        except (KeyError, TypeError, json.JSONDecodeError, RecursionError):
+            raise CompletionError("invalid or unavailable gateway tool") from None
+        parsed.append((call["id"], name, argument, args[argument]))
+    return content, parsed
+
+
+@contextmanager
+def log_failure(log, turn, phase):
+    from .runner import diagnostic
+
+    try:
+        yield
+    except (ValueError, OSError, HTTPException, sqlite3.Error, subprocess.SubprocessError) as error:
+        event = {"type": "completion_error" if isinstance(error, CompletionError) else "error",
+                 "round": turn, "phase": phase, "category": type(error).__name__,
+                 "error": diagnostic(error)[:1024]}
+        try:
+            print(json.dumps(event), file=log, flush=True)
+        except (OSError, ValueError) as save_error:
+            warn(f"Could not log gateway failure: {diagnostic(save_error)}")
+        raise
+
+
 def test_model(name, model, timeout):
     """Compare basic inference with the tool schema used by real stages."""
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with OK only."}]}
@@ -334,8 +370,10 @@ def test_model(name, model, timeout):
         started = monotonic()
         display(f"Testing {model} ({label}, timeout {timeout / 60:g} min)")
         message = request(name, payload, timeout)
-        if not message.get("content") and not message.get("tool_calls"):
-            raise ValueError(f"{label} returned an empty message")
+        try:
+            validate_message(message, payload.get("tools", []))
+        except CompletionError as error:
+            raise CompletionError(f"{label}: {error}") from error
         print(f"Received a response in {monotonic() - started:.2f}s", flush=True)
         payload["tools"] = [SHELL]
 
@@ -442,19 +480,19 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
         return seconds
 
     tools = [SHELL, *web.TOOLS] if web_enabled else [SHELL]
-    arguments = {item["function"]["name"]: item["function"]["parameters"]["required"][0] for item in tools}
     messages = [{"role": "user", "content": prompt}]
     env = {"PATH": path, "HOME": str(home if home is not None else workspace), "LANG": "en_US.UTF-8"}
     if network:
         env.update((key, value) for key, value in os.environ.items() if key.startswith("BUILDCTL_SSH_"))
     recoveries = 0
     for turn in range(1, 101):
-        logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
         try:
-            message = request(name, {"model": model, "messages": messages, "tools": tools}, remaining())
+            with log_failure(log, turn, "request"):
+                logger.debug("Request round=%d model=%s remaining=%.1fs", turn, model, remaining())
+                message = request(name, {"model": model, "messages": messages, "tools": tools}, remaining())
+            with log_failure(log, turn, "response validation"):
+                content, calls = validate_message(message, tools)
         except CompletionError as error:
-            print(json.dumps({"type": "completion_error", "round": turn, "error": str(error)}),
-                  file=log, flush=True)
             if not builder or not isinstance(error, GenerationLimit) or turn == 100:
                 raise
             if recoveries >= 2:
@@ -472,57 +510,42 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
                 "their contents. Preserve all required deliverables and acceptance criteria."
             )})
             continue
-        content = message.get("content") or ""
-        calls = message.get("tool_calls") or []
-        if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 32:
-            raise ValueError("invalid gateway message")
         logger.debug("Validated message characters=%d tool_calls=%d", len(content), len(calls))
         if not calls:
-            if not content.strip():
-                raise ValueError("empty gateway report")
             answer = redact(content)
             logger.debug("Buffering agent response for stage log")
             print(json.dumps({"type": "agent_message", "text": answer}), file=log, flush=True)
             return answer
-        messages.append({"role": "assistant", "content": content, "tool_calls": calls})
-        for call in calls:
-            try:
-                function = call["function"]
-                args = json.loads(function["arguments"])
-                tool_name = function["name"]
-                argument = arguments[tool_name]
-                if (call["type"] != "function" or not isinstance(call["id"], str)
-                        or not isinstance(args, dict) or set(args) != {argument}
-                        or not isinstance(args[argument], str)):
-                    raise ValueError("invalid gateway tool call")
-            except (KeyError, TypeError, json.JSONDecodeError):
-                raise ValueError("invalid or unavailable gateway tool") from None
+        messages.append({"role": "assistant", "content": content, "tool_calls": message["tool_calls"]})
+        for call_id, tool_name, argument, value in calls:
             if tool_name != "shell":
-                value = args[argument]
-                preview(tool_name)
-                if redact(value) != value:
-                    result = {"error": "Remove credentials from the public request"}
-                else:
-                    result = web.lookup(tool_name, value, remaining())
+                with log_failure(log, turn, tool_name):
+                    preview(tool_name)
+                    if redact(value) != value:
+                        result = {"error": "Remove credentials from the public request"}
+                    else:
+                        result = web.lookup(tool_name, value, remaining())
                 error = result.get("error")
                 event = {"tool": tool_name, argument: redact(value),
                          "error": redact(str(error)) if error is not None else None}
                 print(json.dumps(event), file=log, flush=True)
-                messages.append({"role": "tool", "tool_call_id": call["id"],
+                messages.append({"role": "tool", "tool_call_id": call_id,
                                  "content": json.dumps({"untrusted_web_evidence": redact(json.dumps(result))})})
                 continue
-            command = args["command"]
-            if redact(command) != command:
-                raise ValueError("Remove credentials from shell commands and use configured credential references.")
-            logger.debug("Starting sandboxed shell tool round=%d", turn)
-            preview(command)
-            result = run_shell([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
-                               env=env, timeout=remaining())
+            command = value
+            with log_failure(log, turn, "shell"):
+                if redact(command) != command:
+                    raise ValueError("Remove credentials from shell commands and use configured credential references.")
+                logger.debug("Starting sandboxed shell tool round=%d", turn)
+                preview(command)
+                result = run_shell([*sandbox, "/bin/sh", "-c", command], cwd=workspace,
+                                   env=env, timeout=remaining())
             output = redact(result.stdout[:65536].decode(errors="replace"))
             print(f"    Command finished (exit {result.returncode})", flush=True)
             if len(result.stdout) > 65536:
                 output += "\n[truncated]"
             event = {"command": redact(command), "exit_code": result.returncode, "output": output}
             print(json.dumps(event), file=log, flush=True)
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(event)})
-    raise ValueError("gateway exceeded 100 tool rounds")
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(event)})
+    with log_failure(log, turn, "tool limit"):
+        raise ValueError("gateway exceeded 100 tool rounds")

@@ -11,7 +11,44 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from .processes import run_command
+if __package__:
+    from .processes import run_command
+else:
+    # Live prompts invoke this file by absolute path from a stage scratch directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from buildctl.processes import run_command
+
+
+def connection_settings(connection, section):
+    """Validate the selected connection before building SSH arguments."""
+    if not isinstance(connection, dict):
+        raise ValueError("configuration root must be a JSON object")
+    for key in section.split(".") if section else ():
+        if not key or not isinstance(connection.get(key), dict):
+            raise ValueError(f"section {section!r} must identify a JSON object")
+        connection = connection[key]
+    ssh = connection.get("ssh", connection)
+    if not isinstance(ssh, dict):
+        raise ValueError("ssh must be a JSON object")
+    host = ssh.get("host", connection.get("host"))
+    if host is None and "host" not in ssh and "host" not in connection:
+        url = connection.get("url", "")
+        if not isinstance(url, str):
+            raise ValueError("url must be a string")
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            raise ValueError("invalid connection url") from None
+    if (not isinstance(host, str) or not host or host.startswith("-")
+            or not host.isprintable() or any(c.isspace() for c in host)):
+        raise ValueError("invalid SSH host or missing url hostname")
+    username = ssh.get("username")
+    if not isinstance(username, str) or not username.strip() or not username.isprintable():
+        raise ValueError("invalid SSH username")
+    port = ssh.get("port", 22)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid SSH port")
+    return ssh, host, username, port
 
 
 def main():
@@ -30,16 +67,7 @@ def main():
     if args.config:
         try:
             connection = json.loads(args.config.read_text(encoding="utf-8"))
-            for section in args.section.split(".") if args.section else []:
-                connection = connection[section]
-            ssh = connection.get("ssh", connection)
-            host = ssh.get("host") or connection.get("host") or urlsplit(connection.get("url", "")).hostname
-            username = ssh["username"]
-            port = ssh.get("port", 22)
-            if not host or host.startswith("-") or not isinstance(username, str) or not username:
-                raise ValueError("invalid SSH host or username")
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError("invalid SSH port")
+            ssh, host, username, port = connection_settings(connection, args.section)
             options = ["-l", username, "-p", str(port)]
             if "password" in ssh:
                 if sys.platform == "win32":
@@ -52,8 +80,8 @@ def main():
                     raise ValueError("invalid password environment variable name")
                 if not os.environ.get(password_variable):
                     raise ValueError(f"set the password environment variable {password_variable}")
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            parser.error(f"could not load SSH configuration: {error}")
+        except (OSError, ValueError) as error:
+            parser.error(f"could not load SSH configuration {args.config}: {error}")
     elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host):
         parser.error(f"set {variable} to an SSH config alias or user@host")
     command = args.command
@@ -77,7 +105,10 @@ def main():
                 "-o", "ConnectTimeout=10", *options, host, shlex.join(command),
             ], timeout=60, env=environment, stdin=subprocess.DEVNULL)
         return result.returncode
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        print("SSH investigation timed out after 60 seconds", file=sys.stderr)
+        return 1
+    except OSError as error:
         print(f"SSH investigation failed: {error}", file=sys.stderr)
         return 1
 

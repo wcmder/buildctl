@@ -267,7 +267,9 @@ class GatewayTest(unittest.TestCase):
         self.profile.write_text(json.dumps({"base_url": "https://example.invalid/v1",
                                             "model": "base", "models": {"researcher": "private"}}))
         replies = [{"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]},
-                   {"choices": [{"message": {"tool_calls": [{"id": "ignored"}]}, "finish_reason": "tool_calls"}]}]
+                   {"choices": [{"message": {"tool_calls": [
+                       {"id": "ignored", "type": "function", "function": {
+                           "name": "shell", "arguments": '{"command":"pwd"}'}}]}, "finish_reason": "tool_calls"}]}]
         with patch.object(sys, "argv", ["buildctl", "gateway", "test", "office"]), \
                 patch.object(gateway, "_request_json", side_effect=replies) as send, \
                 patch.object(subprocess, "run") as shell:
@@ -495,3 +497,82 @@ class GatewayTest(unittest.TestCase):
                 gateway.run("office", "model", "test", 10, self.root, [], "", io.StringIO(),
                             runner.redact, str, network=False)
             shell.assert_not_called()
+
+    def test_stage_transport_failure_is_logged_once(self):
+        with patch.object(gateway, "request", side_effect=ValueError("connection failed password=dummy")) as send, \
+                patch.object(gateway, "sandbox_command", return_value=[]), self.assertRaises(ValueError):
+            runner.agent(self.root, self.root, "research", "private prompt", "fixture", 10,
+                         attempt=1, standalone=True, backend_gw="office")
+        send.assert_called_once()
+        raw = (self.root / "research.jsonl").read_text()
+        log = (self.root / "research.log").read_text()
+        event = json.loads(raw)
+        self.assertEqual((event["round"], event["phase"], event["category"]), (1, "request", "ValueError"))
+        self.assertIn("[ERROR]", log)
+        self.assertIn("connection failed", log)
+        self.assertNotIn("dummy", log + raw)
+        self.assertNotIn("private prompt", log + raw)
+
+    def test_probe_and_stage_reject_invalid_messages(self):
+        for message in ({"content": "  "}, {"content": []}, {"tool_calls": [{"id": "bad"}]},
+                        {"tool_calls": "bad"}, {"content": "ok", "tool_calls": {}}):
+            with self.subTest(message=message), patch.object(gateway, "request", return_value=message), \
+                    patch.object(gateway, "run_shell") as shell:
+                with self.assertRaises(ValueError):
+                    gateway.test_model("office", "fixture", 10)
+                with self.assertRaises(ValueError):
+                    gateway.run("office", "fixture", "goal", 10, self.root, [], "", io.StringIO(),
+                                runner.redact, str, network=False)
+                shell.assert_not_called()
+
+    def test_service_unavailable_reports_safe_reason_without_replay(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
+                patch.object(gateway, "HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 503
+            response.getheader.return_value = "5"
+            response.read.return_value = b'{"error":{"message":"Busy fixture-token password=dummy"},"body":"private"}'
+            with self.assertRaisesRegex(ValueError, "HTTP 503.*Busy.*Retry after 5 seconds") as caught:
+                gateway.request("office", {"model": "fixture"}, 10)
+            for secret in ("fixture-token", "dummy", "private"):
+                self.assertNotIn(secret, str(caught.exception))
+            https.return_value.request.assert_called_once()
+
+    def test_invalid_second_call_rejects_entire_batch(self):
+        valid = {"id": "one", "type": "function", "function": {"name": "shell", "arguments": '{"command":"pwd"}'}}
+        reply = {"tool_calls": [valid, {"id": "bad"}]}
+        with patch.object(gateway, "request", side_effect=[{"content": "OK"}, reply, reply]), \
+                patch.object(gateway, "run_shell") as shell:
+            with self.assertRaisesRegex(ValueError, "chat with shell tool advertised"):
+                gateway.test_model("office", "fixture", 10)
+            with self.assertRaises(ValueError):
+                gateway.run("office", "fixture", "goal", 10, self.root, [], "", io.StringIO(),
+                            runner.redact, str, network=False)
+            shell.assert_not_called()
+
+    def test_http_error_drops_unstructured_and_oversized_bodies(self):
+        response = unittest.mock.Mock(status=502)
+        for body in (b"private response", b'"private string"', b"<html>private</html>",
+                     json.dumps({"message": "x"*17000}).encode()):
+            response.read.return_value = body
+            self.assertEqual(gateway.gateway_error_message(response, "fixture-token", structured_only=True), "")
+        response.read.return_value = json.dumps({"message": "x"*600}).encode()
+        self.assertEqual(len(gateway.gateway_error_message(response, "fixture-token", structured_only=True)), 512)
+
+    def test_close_error_preserves_result_and_primary_failure(self):
+        url = gateway.urlsplit("https://example.invalid/v1")
+        with patch.object(gateway, "connect", return_value=(url, None, "fixture-token", rate_limit.Limits())), \
+                patch.object(gateway, "HTTPSConnection") as https, patch.object(sys, "stderr", io.StringIO()) as stderr:
+            client = https.return_value
+            client.close.side_effect = OSError(5, "private text")
+            response = client.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"data":[]}'
+            self.assertEqual(gateway.list_models("office"), [])
+            response.status = 503
+            with self.assertRaisesRegex(ValueError, "HTTP 503"):
+                gateway.list_models("office")
+            self.assertEqual(client.request.call_count, 2)
+            self.assertIn("close", stderr.getvalue())
+            self.assertNotIn("private text", stderr.getvalue())

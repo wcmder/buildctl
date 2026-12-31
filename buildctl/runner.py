@@ -1,8 +1,10 @@
 """Subprocess boundaries for Git and the Codex agent runner."""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +45,33 @@ def redact(text):
     )
 
 
+def diagnostic(error):
+    """Prefer captured diagnostics over a subprocess exception's full argv."""
+    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        stderr = error.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        cause = redact((stderr or "").strip())
+        if len(cause) > 1024:
+            cause = cause[:1021] + "..."
+        if isinstance(error, subprocess.TimeoutExpired):
+            message = f"Command timed out after {error.timeout} seconds"
+        else:
+            message = f"Command failed with exit {error.returncode}"
+        return f"{message}: {cause}" if cause else message
+    return redact(str(error))
+
+
+def stage_diagnostic(error, stage, attempt, evidence):
+    message = diagnostic(error) or "interrupted"
+    if isinstance(error, subprocess.SubprocessError):
+        message = f"{stage} (attempt {attempt}): {message}"
+        log = evidence / f"{stage}.log"
+        if log.is_file():
+            message += f"\nLog: {log}"
+    return message
+
+
 def redact_event(line):
     try:
         event = json.loads(line)
@@ -60,24 +89,41 @@ def redact_event(line):
 
 
 def archive_existing(directory, paths):
-    existing = [path for path in paths if path.exists()]
-    if existing:
-        archive = directory / "history" / uuid4().hex
-        archive.mkdir(parents=True)
-        for path in existing:
-            path.rename(archive / path.name)
+    """Resume a partially moved group under the run lock before publishing it."""
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return
+    history = directory / "history"
+    # Derive the pending name from the full requested group, including paths
+    # already moved before an interruption. Each completed group gets a new ID.
+    names = sorted(os.path.relpath(path, directory) for path in paths)
+    key = hashlib.sha256(json.dumps(names).encode()).hexdigest()
+    pending = history / f".pending-{key}"
+    existing = [path for path in paths if path.exists() or path.is_symlink()]
+    if not existing and not pending.exists():
+        return
+    if pending.is_symlink() or (pending.exists() and not pending.is_dir()):
+        raise ValueError(f"Invalid pending archive at {pending}")
+    pending.mkdir(parents=True, exist_ok=True)
+    for path in existing:
+        target = pending / path.name
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Cannot overwrite archived evidence at {target}. Resolve the conflict with {path}.")
+        path.rename(target)
+    pending.rename(history / uuid4().hex)
 
 
 @contextmanager
 def filtered_log(path):
-    with TemporaryFile() as raw:
-        try:
-            yield raw
-        finally:
+    with TemporaryFile() as raw, ExitStack() as saves:
+        def save_output():
             raw.seek(0)
             with path.open("w", encoding="utf-8") as output:
                 for line in raw:
                     output.write(redact(line.decode(errors="replace")))
+
+        finalize_artifact(saves, path, save_output)
+        yield raw
 
 
 def git(cwd, *args, env=None):
@@ -150,7 +196,7 @@ def print_command(command, label):
     print(prefix + command_preview(command, budget), flush=True)
 
 
-def show_command_events(events, stage, attempt, run_id, transcript, records, started, *, final=False):
+def show_command_events(events, stage, attempt, run_id, transcript, records, started, *, final=False, failures=None):
     while True:
         offset = events.tell()
         line = events.readline()
@@ -160,6 +206,14 @@ def show_command_events(events, stage, attempt, run_id, transcript, records, sta
         record = redact_event(line.decode("utf-8", errors="replace"))
         records.write(record)
         event = json.loads(record)
+        if failures is not None and isinstance(event, dict):
+            kind = event.get("type")
+            if kind in ("error", "turn.failed", "diagnostic"):
+                cause = event.get("error") or event.get("message") or event.get("text")
+                if isinstance(cause, dict):
+                    cause = cause.get("message")
+                if isinstance(cause, str) and cause.strip():
+                    failures.append(cause.strip()[:1024])
         render(event, transcript, started)
         item = event.get("item") if isinstance(event, dict) else None
         if not isinstance(item, dict) or item.get("type") != "command_execution":
@@ -175,6 +229,19 @@ def show_command_events(events, stage, attempt, run_id, transcript, records, sta
                 exit_code = f"\033[31m{exit_code}\033[0m"
             status = f"exit {exit_code}" if exit_code is not None else visible(item.get("status", "finished"))
             print(f"    Command finished ({status}).", flush=True)
+
+
+def finalize_artifact(stack, path, action):
+    """Run each finalizer even if another save failed. Keep the first failure."""
+    def finish(exc_type, exc, traceback):
+        try:
+            action()
+        except Exception as error:
+            if exc is None:
+                raise
+            warn(f"Could not save {path}: {diagnostic(error)}")
+
+    stack.push(finish)
 
 
 def save_gateway_artifact(path, stream):
@@ -251,16 +318,19 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                         save_gateway_artifact(answer, StringIO(report))
                         gateway.logger.debug("Saved %s report", stage)
                 finally:
-                    with SpooledTemporaryFile(mode="w+", encoding="utf-8", max_size=1024 * 1024) as transcript:
-                        log.seek(0)
-                        started = set()
-                        for line in log:
-                            render(json.loads(line), transcript, started)
-                        for path, stream in ((log_path, transcript), (records_path, log)):
-                            try:
-                                save_gateway_artifact(path, stream)
-                            except OSError as error:
-                                warn(f"Could not save {path}: {error}")
+                    try:
+                        with SpooledTemporaryFile(mode="w+", encoding="utf-8", max_size=1024 * 1024) as transcript:
+                            log.seek(0)
+                            started = set()
+                            for line in log:
+                                render(json.loads(line), transcript, started)
+                            save_gateway_artifact(log_path, transcript)
+                    except (OSError, ValueError) as error:
+                        warn(f"Could not save {log_path}: {diagnostic(error)}")
+                    try:
+                        save_gateway_artifact(records_path, log)
+                    except OSError as error:
+                        warn(f"Could not save {records_path}: {diagnostic(error)}")
             return report.strip()
         command = [
             codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
@@ -297,33 +367,56 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
 
         started = set()
         raw_path.touch()
-        with raw_path.open("rb") as events, log_path.open("x", encoding="utf-8", buffering=1) as transcript, \
-                records_path.open("x", encoding="utf-8", buffering=1) as records:
+        with raw_path.open("rb") as events, ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as saves:
+            transcript = log_path.open("x", encoding="utf-8", buffering=1)
+            finalize_artifact(saves, log_path, transcript.close)
+            records = records_path.open("x", encoding="utf-8", buffering=1)
+            finalize_artifact(saves, records_path, records.close)
+
+            # Codex combines stderr with its JSON event stream. Only retain
+            # the latest sanitized diagnostic, never a model reply or tool output.
+            failures = deque(maxlen=1)
+
+            def capture_cause(exc_type, error, traceback):
+                if (failures and isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired))
+                        and not error.stderr):
+                    error.stderr = failures[0].encode("utf-8", errors="replace")
+
             def drain(final=False):
-                show_command_events(events, stage, attempt, run_id, transcript, records, started, final=final)
+                show_command_events(events, stage, attempt, run_id, transcript, records, started,
+                                    final=final, failures=failures)
 
             def report_progress():
                 while not finished.wait(0.25):
                     drain()
 
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                progress = pool.submit(report_progress)
-                try:
-                    with raw_path.open("wb") as log:
-                        run_command(
-                            command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
-                            cwd=workspace, check=True, timeout=timeout,
-                        )
-                finally:
-                    finished.set()
-                    progress.result()
-                    drain(final=True)
-                    if stage != "summary" and raw_answer.exists():
-                        answer.write_text(redact(raw_answer.read_text(encoding="utf-8")), encoding="utf-8")
-        # Raw summary JSON is private to the agent call until the workflow validates it.
-        result = redact(raw_answer.read_text(encoding="utf-8")).strip() if stage == "summary" else answer.read_text(encoding="utf-8").strip()
+            def save_answer():
+                if stage != "summary" and raw_answer.exists():
+                    answer.write_text(redact(raw_answer.read_text(encoding="utf-8")), encoding="utf-8")
+
+            # ExitStack unwinds in reverse order. Stop the reader before the
+            # final drain, then save the report independently of either log.
+            progress = pool.submit(report_progress)
+            saves.push(capture_cause)
+            finalize_artifact(saves, answer, save_answer)
+            finalize_artifact(saves, log_path, lambda: drain(final=True))
+            finalize_artifact(saves, log_path, progress.result)
+            saves.callback(finished.set)
+            log = raw_path.open("wb")
+            finalize_artifact(saves, raw_path, log.close)
+            run_command(
+                command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
+                cwd=workspace, check=True, timeout=timeout,
+            )
+        # Only the temporary final message proves this dispatch produced a report.
+        if not raw_answer.is_file():
+            raise ValueError(f"{stage} (attempt {attempt}): Codex exited without a final message. See {log_path}")
+        report_path = raw_answer if stage == "summary" else answer
+        result = report_path.read_text(encoding="utf-8").strip()
+        if stage == "summary":
+            result = redact(result)
     if not result:
-        raise ValueError(f"{stage} agent returned an empty report")
+        raise ValueError(f"{stage} (attempt {attempt}): empty final message. See {log_path}")
     return result
 
 
@@ -386,7 +479,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
                 )
                 result["exit_code"] = process.returncode
             except (OSError, subprocess.TimeoutExpired) as error:
-                result["error"] = redact(str(error))
+                result["error"] = diagnostic(error)
         results.append(result)
     (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return all(result.get("exit_code") == 0 for result in results)
@@ -473,9 +566,37 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
                                          timeout=collector.get("timeout", 60))
                 result.update(exit_code=process.returncode, status="complete" if process.returncode == 0 else "failed")
             except (OSError, subprocess.TimeoutExpired) as error:
-                result.update(status="failed", error=redact(str(error)))
+                result.update(status="failed", error=diagnostic(error))
         results.append(result)
     # Resume uses the published index as the completion marker for collection.
     temporary = destination / "index.json.tmp"
     temporary.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(destination / "index.json")
+    index = destination / "index.json"
+    temporary.replace(index)
+    report_collection(index, results, phase, attempt)
+
+
+def report_saved_collection(index, attempt):
+    try:
+        results = json.loads(index.read_text(encoding="utf-8"))
+        if not isinstance(results, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str)
+            or item.get("status") not in ("complete", "failed", "skipped") for item in results
+        ):
+            raise ValueError
+    except (OSError, ValueError, RecursionError) as error:
+        warn(f"Cannot verify saved collection ({type(error).__name__}). Inspect {index}")
+        return
+    report_collection(index, results, "before", attempt)
+
+
+def report_collection(index, results, phase, attempt):
+    problems = [item for item in results if item["status"] in ("failed", "skipped")]
+    if problems:
+        failed = sum(item["status"] == "failed" for item in problems)
+        lines = [f"Evidence collection ({phase}, attempt {attempt}): {failed} failed, {len(problems) - failed} skipped."]
+        for item in problems:
+            reason = item.get("reason") or item.get("error") or f"exit {item.get('exit_code')}"
+            lines.append(f"  {item['name']} {item['status']}: {reason}")
+        lines.append(f"  Index: {index}")
+        warn(redact("\n".join(lines)))

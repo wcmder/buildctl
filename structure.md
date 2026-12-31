@@ -26,6 +26,7 @@ The orchestration engine must remain reusable across those projects. Vendor know
 | Path | Responsibility |
 | --- | --- |
 | `buildctl/cli.py` | Command-line setup, project loading, user input and run initialization. |
+| `buildctl/project.py` | Validate manifest settings at initialization and when loading saved project data. |
 | `buildctl/layout.py` | RunLayout resolves run IDs, staging paths, worktrees, state, attempts, terminal paths and public outputs. |
 | `buildctl/markdown_links.py` | Resolve local Markdown destinations, map publication and evidence paths, and encode links relative to the destination document. |
 | `buildctl/publication.py` | Map accepted files to public names, inventory nested outputs, snapshot the recommendation and recover missing files individually. |
@@ -132,7 +133,19 @@ After a run completes or becomes blocked, a read-only Summarizer uses the saved 
 
 Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Root summary links refer to the current published files. Historical summary links refer to the accepted Builder originals, the attempt’s recommendation snapshot or its captured patch. A later publication with identical filenames must not change those links. Interpret relative summary destinations from the run root. Decode local path components before mapping and encode the resulting relative paths once. Preserve query strings, fragments, external URLs, code examples and surrounding prose. Each terminal attempt retains `summary.md`, `summary.log`, `summary.jsonl` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available. Publish summary Markdown only after validating the seven sections. Never write raw model output to either summary Markdown path.
 
+### Failure reporting and cleanup
+
+Treat a bare stage-error `retry` as control input. Preserve the goal and append only new instructions. Return 130 for Ctrl-C across CLI entry points. Include the selected state directory in resume commands and identify missing state by path. Save Executor failures after the readback reservation separately in `execute-error.json`. Keep the committed Validator checkpoint and execution evidence authoritative.
+
+Resume interrupted archive groups under a stable pending directory and publish each group together. Never overwrite conflicting evidence. Report failed and skipped collectors with counts, reasons and index location. Surface saved before-collection issues once per attempt on resume without rerunning published collection. Warn on unreadable indexes. Preserve primary errors during POSIX process cleanup and HTTP close. Report cleanup failures without disclosing response data or repeating requests.
+
 ### Transition and recovery rules
+
+Check workspace paths before prompting or invoking Git. Resolve the selected revision, validate settings for JSON storage, read the skill and check reference paths before creating a run directory. Check required reading in the selected checkout, including the actual isolated worktree after creation. Preserve any partial run after a late failure. Only point to evidence that exists. Offer a resume command after interruption only when the run metadata and checkpoint are readable, using the original state directory.
+
+Validate the saved workflow settings, model choices, limits and project before dispatch. Require one checkpoint row with a recognized stage, a positive attempt and a matching origin. Report the path of malformed evidence and preserve it for inspection. Keep the independent readback path for uncertain live execution.
+
+Sanitize subprocess diagnostics before display and persistence. Keep the original command failure when saving logs or reports also fails. Attempt the remaining saves independently and warn about secondary failures. Record stage database failures only against the unchanged stage and attempt. Stop on a database failure without prompting for a stage retry or rewinding a committed transition.
 
 See the [architecture review and transition table](docs/architecture.md) for the component boundaries and failure cases.
 
@@ -160,6 +173,8 @@ Revision limits apply to automatic attempts. Manual follow-ups neither consume n
 
 ### Evidence and efficiency
 
+- Require a nonempty Codex final message from the current dispatch. Identify the retained stage log when it is missing. Include the stage, attempt, exit code or timeout, up to 1,024 characters of sanitized cause and any available stage log path in saved subprocess errors. Use the same detail for interactive recovery.
+- Validate gateway messages and every requested tool call against the advertised tools before executing a batch. Apply the same checks to diagnostic probes without executing tools. Log failed gateway requests, response validation and tool dispatch with the round, phase, category and bounded sanitized reason. Preserve existing generation-limit recovery. HTTP errors may provide bounded service diagnostics and validated retry hints without triggering additional requests. Never include raw public error bodies or URL parser input in tool errors.
 - Save each agent stage’s readable `<stage>.log` and redacted `<stage>.jsonl` together in its producing attempt and archive both on repetition. Stream complete Codex events, wrapping non-JSON diagnostics as events. Buffer gateway logs until dispatch ends and retry local saves independently of model requests. Leave check and collector output in plain text.
 
 - Read each relevant report at most once within a review decision. Stream history newest first in one pass for revision accounting and loop detection. At a manual follow-up, stop comparing earlier failures and continue counting older attempts. Keep caches local to that decision.
@@ -178,6 +193,7 @@ Use owned subprocesses for direct sandbox preflights. Portable Codex regression 
 
 ## Project integration rules
 
+- The SSH helper must start from an agent scratch directory with isolated Python imports, and also support package invocation. Validate the connection object, dotted sections, SSH settings, host or URL, username and port before launching SSH. Test argument parsing without contacting a remote host.
 - Put vendor-specific commands in the project manifest or project-owned scripts. Verify checks receive only allowlisted local runtime settings and explicit non-secret manifest overrides. Generic collectors execute declared argument arrays with explicit timeouts and record outcomes. Give collectors a minimal environment. Only explicitly live, source-only collectors receive network access. Source-only collectors use a trusted checkout disjoint from Builder’s workspace. Skip a collector if its arguments or environment templates require `{target}` and no target is selected.
 - Configure connection file locations and JSON sections per project. Shared SSH code must support vendor-neutral host, username, port, and credential references.
 - Prefer existing vendor tooling and established configuration loaders when they preserve the requested checkout's code and the selected target.
@@ -208,6 +224,9 @@ Place a two-column `Area` and `Status` summary immediately after the overall res
 15. macOS gateway sandbox preflight
 16. Project integration rules
 17. Documentation consistency
+18. Error handling
+
+For Error handling, include evidence for invalid startup inputs and saved state, command and gateway failures, collector warnings, interrupted retries, and failures during evidence publication or cleanup. Check exit codes, redaction, preservation of the original cause and evidence, and recovery instructions that point to the correct state directory and existing artifacts. Verify that resuming an uncertain live operation requires readback before another write. Record any gaps separately in the detailed matrix. See [Failure reporting and cleanup](#failure-reporting-and-cleanup) and [Transition and recovery rules](#transition-and-recovery-rules).
 
 Record the Git revision, whether the working tree includes uncommitted changes, the scope and environment, and the evidence for each result. Distinguish passed, failed, partial and unverified checks. Include commands, test counts, reproducible findings, recommended corrections and any limits on live verification. Omit credentials, private target details and raw logs. Link the saved matrix in the response.
 
