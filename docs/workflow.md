@@ -101,7 +101,7 @@ Recovery checks the saved observation against the original Validator report and 
 
 Verify compares the Git tree and a SHA-256 fingerprint of the checkout before and after checks. The fingerprint covers ignored files and internal symlink targets. Links outside the checkout stop verification. The runner checks both identities again before live execution, validation and review, and after review. These are point-in-time checks. Keep other writers out of the checkout throughout the run.
 
-Before Executor starts, the runner checkpoints Validate so resuming an interrupted operation starts with readback. If the checkout changes after execution, restore the verified files before resuming. Before execution, a changed patch returns to Verify.
+Before Executor starts, the runner checkpoints Validate so resuming an interrupted operation starts with readback. An interruption before that commit leaves Execute authorized. After the commit, even an interruption before dispatch requires readback. If an Executor report was written but its result was never committed, the runner archives the conflicting report and treats the outcome as unknown. A committed success still requires independent validation. A placeholder such as `TBD` in new or saved readback cannot establish completion or authorize a retry. If the checkout changes after execution, restore the verified files before resuming. Before execution, a changed patch returns to Verify.
 
 ## How agents share work
 
@@ -125,6 +125,30 @@ Workspace agent shells get a read-only `git` command. Inspection commands such a
 | **Execute** | Executor | In a live implementation run, works from a scratch directory and runs the verified code against the configured target. Checks current state and pending tasks first. Remote changes require explicit authorization in the goal. Stops when an operation's outcome is uncertain. | Records sanitized requests, responses, and task status in `execute.md`. Success proceeds to Validate. Failed and retryable results go to Collect and Review. Unknown results require readback. |
 | **Validate** | Validator | Works from a scratch directory and evaluates each acceptance criterion independently. In live implementation runs, obtains fresh target evidence through read-only operations. In solution-only runs, checks the recommendation against available evidence. | Records `PASS`, `FAIL`, or `UNVERIFIED` and the supporting evidence in `validate.md` and `validate.json`. |
 | **Review** | Reviewer | Reads the plan and available evidence in a read-only sandbox. Reviews the patch and checks for implementation runs, or the recommendation and validation for solution-only runs. | Records a verdict in `review.md` and `review.json`. Can approve, route a revision, or identify a blocker. A solution-only run can also return a recommendation with incomplete validation. |
+
+### Verification before implementation
+
+Researcher checks the environment before treating an observed failure as a product defect. Relevant details include the runtime, dependencies, Git discovery, scratch permissions, sandbox restrictions and whether a fixture can reproduce the failure in isolation. Record what was observed, what could not run and a control that would distinguish the suspected causes. The Runner host identifies where the workflow runs. It does not prove a platform-specific check passed.
+
+Planner reconciles the goal, constraints and required evidence. A new implementation plan starts with these three lines, followed by the plan narrative. This example assumes a declared check named `unit`.
+
+```text
+READY
+["An invalid path stops initialization"]
+{"An invalid path stops initialization":{"via":"verify:unit","method":"Run the missing-path fixture and confirm no run directory is created."}}
+```
+
+Use `review` for read-only inspection, `verify:<name>` for a declared offline manifest check or `validate` for independent readback in a live implementation. Identify any required native platform proof and distinguish it from simulation. These labels describe how to establish each criterion. All configured checks and existing safety gates still apply.
+
+A missing, duplicate or invalid mapping stops at Plan. Resume to obtain a corrected plan. If mandatory evidence has no permitted path, Planner should return `BLOCKED` and explain what would resolve the conflict. Optional limitations alone do not block advisory work. Solution-only plans keep their existing format.
+
+If a check references `{source_python}`, Runner checks the source interpreter file before Builder starts and again at Verify. Restore a missing interpreter at the reported path and resume the saved stage. This file check does not run the interpreter or prove its dependencies are installed.
+
+### Interpreting verification results
+
+Builder reports preliminary results from its own shell. A command can fail there because Git is read-only or a nested sandbox cannot start. Runner Verify runs the manifest separately against the selected checkout. If its sandbox preflight fails, no manifest check has started. Correct the setup and resume Verify. If a check runs and exits nonzero, inspect its log to distinguish a fixture error from a product failure.
+
+In a new implementation summary, the first part of **Verified** comes directly from the committed Runner evidence. A validation retry can show verification from an earlier attempt. For example, three manifest checks may include one suite with 318 tests and four skips. That suite accounts for 314 passes. Do not add earlier Builder checks, focused reruns or the other two manifest commands to that test count. A failed suite can report errors and assertion failures separately, and a setup error can prevent any tests from running.
 
 ### Evidence and logs
 
@@ -160,10 +184,22 @@ Put the verdict alone on line 1 and the criterion assessments as one JSON object
 | Verdict | Line 3 | Line 4 | From line 5 |
 | --- | --- | --- | --- |
 | `PASS` | Begin the assessment and any required recommendation | Continue as needed | Continue as needed |
-| `BLOCKED` or any revision | One of `implementation`, `design`, `vendor`, `environment`, `evidence` | Specific next action and expected result | Supporting detail as needed |
+| `BLOCKED` or any revision | One of `implementation`, `design`, `vendor`, `environment`, `evidence` | `Next action:` with a concrete step | `Expected outcome:` on line 5 with an observable result. Supporting notes start on line 6. |
 | `VALIDATION_INCOMPLETE` | `Prerequisite:` with the missing input | `Retry limitation:` with the reason another attempt cannot help | Recommendation and limitations |
 
-A missing or blank action on line 4, or a placeholder such as `N/A` or `TBD`, stops Review before a route is saved. Instructions on line 5 cannot substitute for line 4.
+For example, a Reviewer requesting a fixture repair could return the following report.
+
+```text
+CHANGES_REQUESTED
+{"Invalid path is reported":{"status":"FAIL","evidence":"The test inherited the parent Git checkout."}}
+implementation
+Next action: Isolate the non-repository fixture from parent Git discovery and rerun the startup test.
+Expected outcome: Git reports that the fixture is outside a repository and no run directory is created.
+```
+
+Use each label once. Missing lines, blank values, placeholders such as `TBD` and a repeated action in the outcome field stop Review before routing. The rejected report stays in `review.pending.md` until the next Review archives it. Resume to retry Review.
+
+`review.json` preserves the requested `next_action` and `expected_outcome`. The next agent consults the effective fields in `routing.json`. A required independent check can supplement the action. Escalation, a budget stop or uncertain execution can replace both instructions. No instruction authorizes a live write. Previously committed routes without an expected outcome remain readable.
 
 ### Retry limits and evidence reuse
 
@@ -185,7 +221,7 @@ Direct validation and execution retries record the source attempt in `retry.json
 
 ### Incomplete validation
 
-For each recoverable advisory gap, Validator or Reviewer includes a nonempty `retry_check` string on the `UNVERIFIED` criterion describing a permitted check available now. Reviewer requests `VALIDATION_REQUIRED` for these gaps and for any criterion it changes from Validator’s `UNVERIFIED` to `PASS`. If Reviewer submits `VALIDATION_INCOMPLETE` with either signal, routing automatically sends the existing deliverables back to Validator for independent confirmation. The original verdict stays in `requested`. Loop detection uses `route_request` so automatic and explicit retries share the same history and revision budget.
+For each recoverable advisory gap, Validator or Reviewer includes a concrete `retry_check` string on the `UNVERIFIED` criterion describing a permitted check available now. Omit the field when no check is available. Blank values and placeholders such as `TBD` and `N/A` are rejected. Preserve distinct checks from both reports for each criterion. If Reviewer promotes the criterion to `PASS`, Validator must independently confirm the finding and still perform the original applicable check. Reviewer requests `VALIDATION_REQUIRED` for these gaps and for any criterion it changes from Validator’s `UNVERIFIED` to `PASS`. If Reviewer submits `VALIDATION_INCOMPLETE` with either signal, routing automatically sends the existing deliverables back to Validator for independent confirmation. The original verdict stays in `requested`. Loop detection uses `route_request` so automatic and explicit retries share the same history and revision budget.
 
 When no actionable check remains, document unavailable capabilities and their impact. Useful advisory work can finish with limitations. Explicitly prohibited checks are outside the validation scope. Planner excludes them from acceptance criteria. Validator and Reviewer still verify required outcomes using permitted methods. Skipping a prohibited check alone never warrants a retry or incomplete validation. Missing access alone does not waive required evidence. Summarizer omits excluded checks from outstanding work. For example, the AWS VPN project checks editable XML and SVG structure without requiring a draw.io import or visual inspection.
 

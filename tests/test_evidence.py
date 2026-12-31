@@ -1,5 +1,6 @@
 from collections import Counter
 from itertools import product
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         data = dict(outcome="VALIDATION_REQUIRED",
                     criteria={"x": {"status": "UNVERIFIED", "evidence": "new"}})
         with self.assertRaisesRegex(ValueError, "route_request"):
-            routing.decide(self.live, evidence.ReviewEvidence(self.folder), data, "")
+            routing.decide(self.live, evidence.ReviewEvidence(self.folder), data)
 
     def test_decision_reads_each_report_once(self):
         for n in range(1, 9):
@@ -36,7 +37,7 @@ class ReviewEvidenceTests(unittest.TestCase):
             folder.mkdir()
             save(folder, "routing", "CHANGES_REQUESTED", requested="CHANGES_REQUESTED", route_request="CHANGES_REQUESTED",
                  failure="implementation", unresolved=["x"], checkout_sha256=str(n))
-        report = 'CHANGES_REQUESTED\n{"x":{"status":"FAIL","evidence":"missing"}}\nimplementation\nRepair'
+        report = 'CHANGES_REQUESTED\n{"x":{"status":"FAIL","evidence":"missing"}}\nimplementation\nNext action: Repair the fixture\nExpected outcome: The fixture loads'
         with patch.object(evidence, "record", wraps=evidence.record) as reader:
             workflow.review_decision(self.live, self.run, self.folder, report)
         reads = Counter(call.args for call in reader.call_args_list)
@@ -54,7 +55,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         save(self.folder.parent / "8", "follow-up", "USER_INPUT")
         data = dict(outcome="VALIDATION_REQUIRED", failure="evidence",
                     criteria={"x": {"status": "UNVERIFIED", "evidence": "new"}})
-        decision = routing.decide(self.live, evidence.ReviewEvidence(self.folder, manual_attempts={8}), data, "")
+        decision = routing.decide(self.live, evidence.ReviewEvidence(self.folder, manual_attempts={8}), data)
         self.assertEqual(decision["outcome"], "VALIDATION_REQUIRED")
         self.assertEqual(decision["automatic_revisions"], 7)
         self.assertEqual(decision["targeted_retries"], 8)
@@ -99,4 +100,85 @@ class ReviewEvidenceTests(unittest.TestCase):
         lines = prompts.review_instructions(dict(self.live, solution_only=True), self.folder)
         self.assertTrue(any("For PASS" in line and "line 3" in line for line in lines))
         self.assertTrue(any("line 4" in line and "next action" in line for line in lines))
+        self.assertTrue(any("Next action:" in line and "Expected outcome:" in line for line in lines))
         self.assertTrue(any("Retry limitation:" in line and "line 5" in line for line in lines))
+
+    def test_structured_instructions_are_separate_from_supporting_notes(self):
+        for verdict in ("BLOCKED", *routing.REVISIONS):
+            with self.subTest(verdict=verdict):
+                save(self.folder, "execute", "RETRYABLE" if verdict == "EXECUTION_REQUIRED" else "SUCCEEDED")
+                report = (verdict + '\r\n{"x":{"status":"FAIL","evidence":"missing"}}\r\nevidence'
+                          '\r\nNext action: Inspect the saved record.\r\nExpected outcome: The record includes an ID.'
+                          '\r\nNotes about historical checks.')
+                route = workflow.review_decision(dict(self.live, max_revisions=None), self.run, self.folder, report)
+                review = evidence.record(self.folder, "review")
+                for result in (review, route):
+                    self.assertEqual(result["next_action"], "Inspect the saved record.")
+                    self.assertEqual(result["expected_outcome"], "The record includes an ID.")
+
+    def test_missing_ambiguous_or_placeholder_review_instructions_stop_dispatch(self):
+        header = 'CHANGES_REQUESTED\n{"x":{"status":"FAIL","evidence":"missing"}}\nimplementation\n'
+        for suffix in ("Repair the path", "Next action: Repair the path",
+                       "Next action: TBD\nExpected outcome: The path exists",
+                       "Next action: Repair the path\nExpected outcome: N/A",
+                       "Next action: Repair the path\n\nExpected outcome: The path exists",
+                       "Next action: Repair the path\nExpected outcome: Repair the path.",
+                       "Next action: Repair the path\nExpected outcome: The path exists\nNext action: Delete it"):
+            with self.subTest(suffix=suffix):
+                with self.assertRaises(ValueError):
+                    workflow.review_decision(self.live, self.run, self.folder, header + suffix)
+                for name in ("review.json", "routing.json"):
+                    self.assertFalse((self.folder / name).exists())
+
+    def test_budget_override_preserves_original_review_instructions(self):
+        report = ('CHANGES_REQUESTED\n{"x":{"status":"FAIL","evidence":"missing"}}\nimplementation'
+                  '\nNext action: Repair the path.\nExpected outcome: The file opens.')
+        route = workflow.review_decision(dict(self.live, max_revisions=0), self.run, self.folder, report)
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertEqual(route["next_action"], "Await user input.")
+        self.assertNotEqual(route["expected_outcome"], "The file opens.")
+        self.assertEqual(evidence.record(self.folder, "review")["expected_outcome"], "The file opens.")
+
+    def test_uncertain_execution_overrides_both_reviewer_fields(self):
+        save(self.folder, "execute", "UNKNOWN")
+        report = ('BLOCKED\n{"x":{"status":"UNVERIFIED","evidence":"no readback"}}\nevidence'
+                  '\nNext action: Repeat the operation.\nExpected outcome: The operation succeeds.')
+        route = workflow.review_decision(self.live, self.run, self.folder, report)
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertIn("read-only", route["next_action"])
+        self.assertIn("readback", route["expected_outcome"])
+        self.assertNotIn("Repeat", route["next_action"])
+
+    def test_targeted_validation_keeps_check_and_expected_outcome(self):
+        save(self.folder, "validate", "UNVERIFIED", criteria={"x": {
+            "status": "UNVERIFIED", "evidence": "missing", "retry_check": "Inspect the saved ID"}})
+        report = ('VALIDATION_REQUIRED\n{"x":{"status":"UNVERIFIED","evidence":"missing"}}\nevidence'
+                  '\nNext action: Compare the target record.\nExpected outcome: Both IDs match.\nAdditional notes')
+        route = workflow.review_decision(dict(self.live, max_revisions=None), self.run, self.folder, report)
+        self.assertEqual(route["next_action"], "x: Inspect the saved ID\nCompare the target record.")
+        self.assertEqual(route["expected_outcome"], "Both IDs match.")
+
+    def test_saved_placeholder_readback_cannot_authorize_completion_or_retry(self):
+        save(self.folder, "execute", "UNKNOWN")
+        for status, outcome in (("COMPLETED", "PASS"), ("NO_EFFECT", "FAIL")):
+            for placeholder in ("TBD", " n/a. ", "TODO", "...", "<observation>"):
+                with self.subTest(status=status, placeholder=placeholder):
+                    criteria = {"x": {"status": outcome, "evidence": "fixture"}}
+                    readback = {"status": status, "pending": False, "evidence": placeholder}
+                    save(self.folder, "validate", outcome, criteria=criteria)
+                    save(self.folder, "reconciliation", status, pending=False, evidence=placeholder)
+                    report = f"{outcome}\n{json.dumps(criteria)}\nReconciliation: {json.dumps(readback)}"
+                    (self.folder / "validate.md").write_text(report)
+                    facts = evidence.ReviewEvidence(self.folder)
+                    self.assertEqual(facts.execution, "UNKNOWN")
+                    self.assertEqual(routing.allowed_verdicts(self.live, facts), ["BLOCKED"])
+
+    def test_distinct_retry_checks_are_retained_once_per_criterion(self):
+        item = {"status": "UNVERIFIED", "evidence": "missing"}
+        save(self.folder, "validate", "UNVERIFIED", criteria={"x": dict(item, retry_check="Inspect the draft")})
+        for check in ("Inspect the draft", "Compare the source"):
+            with self.subTest(check=check):
+                actions = routing.validation_actions(evidence.ReviewEvidence(self.folder),
+                                                     {"criteria": {"x": dict(item, retry_check=check)}})
+                self.assertEqual(actions["x"].count("Inspect the draft"), 1)
+                self.assertEqual(actions["x"].count(check), 1)

@@ -13,13 +13,13 @@ from .layout import RunLayout
 from .locking import run_lock
 from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
-from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict
+from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict, verification_routes
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, snapshot, stage_diagnostic, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, require_check_inputs, snapshot, stage_diagnostic, stage_label, verify
 from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import CheckoutIdentity, checkout_digest, matches_verification, solution_digest, verified_identity
-from .verification import require_verification, verification_digest
+from .verification import require_verification, verification_digest, verification_summary
 
 
 WORKFLOW_VERSION = 11
@@ -146,12 +146,18 @@ def summarize(run, meta, workspace, stage, attempt, detail, *, state=None):
             data.get("attempt") != attempt or data.get("outcome") != stage or
             not valid_summary(data.get("sections"))):
         print(stage_label("summary", attempt), f"[{visible(agent_model(meta, 'summary'))}]", flush=True)
-        prompt = summary_prompt(run, meta, evidence, stage, attempt, status, state_detail(run, stage, attempt, detail), state=state)
+        state = state if state is not None else read_checkpoint(layout.state)
+        verification = None if meta["solution_only"] else verification_summary(evidence, state.verification_digest)
+        prompt = summary_prompt(run, meta, evidence, stage, attempt, status, state_detail(run, stage, attempt, detail),
+                                state=state, verification=verification)
         response = agent(workspace, evidence, "summary", prompt, agent_model(meta, "summary"), meta["timeout"],
               attempt=attempt, run_id=layout.run_id, standalone=meta["standalone"],
               offline=True, allow_network=False, backend_gw=meta.get("backend_gw"),
               gateway_read_paths=gateway_read_paths(layout, meta) if meta.get("backend_gw") else ())
-        data = publish_summary(run, stage, attempt, status, json.loads(response))
+        sections = json.loads(response)
+        if verification and valid_summary(sections):
+            sections["Verified"] = verification + "\n\n" + sections["Verified"]
+        data = publish_summary(run, stage, attempt, status, sections)
     files, durable = {}, {}
     if stage == "complete":
         build = attempts.solution_build_dir(evidence) if meta["solution_only"] else None
@@ -241,7 +247,7 @@ def review_decision(meta, plan, evidence, report, *, manual_attempts=()):
             line.strip() for line in report_lines(report)[2:]):
         raise ValueError("passing solution review must include the final recommendation")
     data = handoff("review", report, plan, evidence, requested, validation=facts.validation)
-    return routing.decide(meta, facts, data, report)
+    return routing.decide(meta, facts, data)
 
 
 def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None):
@@ -487,6 +493,8 @@ def execute(run, *, interactive=False, resume_timeout=None):
                 if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
                     if workspace_has_changes(workspace):
                         raise ValueError("in-place workspace changed before build")
+                if stage == "build" and not solution_only:
+                    require_check_inputs(meta["source"], meta["project"]["checks"])
                 attempts.prepare_stage(meta, evidence, stage)
                 if live and stage == "validate" and routing.after_execution(execution(evidence)) == "collect":
                     # Executor saved a definite failure after the provisional
@@ -580,7 +588,8 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     outcome = agent_outcome(stage, report)
                     if solution_hash is not None and solution_hash != solution_digest(attempts.solution_build_dir(evidence)):
                         raise ValueError("Solution files changed during validation. Resume to validate the current files.")
-                    handoff(stage, report, plan, evidence, outcome, solution_sha256=solution_hash)
+                    routes = verification_routes(meta) if stage == "plan" and not solution_only else None
+                    handoff(stage, report, plan, evidence, outcome, solution_sha256=solution_hash, routes=routes)
                     if stage == "execute":
                         record_execution_result(state_path, attempt, outcome)
                     if stage == "validate" and requires_readback(evidence):

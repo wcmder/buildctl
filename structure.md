@@ -66,6 +66,12 @@ The orchestration engine must remain reusable across those projects. Vendor know
 
 Use `RunLayout` for paths shared by initialization, dispatch, prompts and recovery. Resolve the state directory and run ID once at CLI entry. Keep path calculations free of filesystem mutations. The staging directory is the internal workflow base. Only publication and summary rendering produce final documents. Mirror the committed goal at the run root during initialization and resume, keeping the staging copy authoritative. Create the isolated implementation worktree at its final location before dispatch.
 
+### Research and planning prerequisites
+
+Researcher checks applicable runtime, dependencies, permissions, fixture isolation and sandbox constraints before attributing failures to the product. Record observations, unavailable checks and a control for suspected causes. Supply Researcher and Planner with the Runner host, applicable verification routes and the presence of any required source interpreter. Keep manifest environment values out of this context. Planner reconciles mandatory evidence with constraints, mode and native platform requirements before returning `READY`. Use `BLOCKED` when a mandatory outcome has no permitted verification path. Preserve advisory limitations and the existing live authorization boundaries.
+
+For new implementation plans, require one JSON object on line 3 of a `READY` report. Map every line 2 criterion to a `via` route and nonempty `method` describing the check and expected result. Allow `review`, `verify:<declared check name>` and, for live implementations only, `validate`. Reject duplicate keys and invalid mappings before committing Plan. Save the mapping in `plan.json` as `verification` under the existing plan digest. The mapping describes evidence and never changes dispatch or authorizes execution. Retain compatibility with previously committed plans and the solution-only format. Check the source interpreter file before each implementation Build and again at Verify if any check references `{source_python}` in its arguments or environment.
+
 ### Implementation
 
 - Offline runs follow Researcher → Planner → Builder → Collect → Verify → Reviewer.
@@ -73,6 +79,8 @@ Use `RunLayout` for paths shared by initialization, dispatch, prompts and recove
 - Failed verification goes directly to Reviewer. A saved `FAILED` or `RETRYABLE` execution goes to Collect and Reviewer. An uncertain execution requires independent readback before Review.
 
 Builder edits the checkout offline. Verify always runs offline. Only Executor may make explicitly authorized live changes after checking existing state. Live Researcher and Validator use read-only remote operations. Validator requires independent readback. Automated Verify captures the patch and runs the manifest's checks. Review assesses the implementation and its evidence. Review classifies failed automated checks. A failed check prevents PASS. A confirmed external prerequisite can block the run. Implementation findings return to Build. Findings requiring new evidence return through Research and Plan before another build.
+
+Builder labels local checks as preliminary and identifies the attempt, command, checkout and launcher. Distinguish fixture and sandbox setup errors from assertion failures. Runner Verify owns the manifest result. A failed sandbox preflight stops before manifest dispatch. Record the source attempt, launcher, status, exit code or sanitized error and log path per check in `checks.json`. A recognized final unittest footer may supply additional counts. Keep check exit codes authoritative and never infer passing test counts from a failed suite.
 
 ### Solution-only
 
@@ -87,8 +95,8 @@ Fingerprint the original Builder draft and the entire deliverable tree before an
 ### Review decision order
 
 1. **Determine eligibility.** `routing.allowed_verdicts` supplies the list for the Reviewer prompt. When the report returns, `workflow.review_decision` reads fresh evidence and checks the verdict against the list again. Stage the response in `review.pending.md`. Reject an ineligible verdict before publishing `review.md`, saving a structured review or advancing the attempt.
-2. **Validate the report.** `handoffs.py` checks every planned criterion and its supporting evidence. A passing report must mark every criterion `PASS`. A completed solution must include a recommendation. For every revision verdict and `BLOCKED`, require a failure class on line 3 and a specific next action with its expected result on line 4. Reject a missing, blank or placeholder action before saving the review or route. For `PASS`, prose starts on line 3. For `VALIDATION_INCOMPLETE`, reserve lines 3 and 4 for the prerequisite and retry limitation and start the recommendation on line 5.
-3. **Resolve the route.** `routing.decide` records the Reviewer's `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage` after the revision budget is applied. Use the recorded `route_request` for loop detection and the effective `outcome` for completion. Stop on missing required routing evidence. Dispatch the effective route. Preserve the reason for any override in `routing.json`.
+2. **Validate the report.** `handoffs.py` checks every planned criterion and its supporting evidence. A passing report must mark every criterion `PASS`. A completed solution must include a recommendation. For every new revision verdict and `BLOCKED`, require a failure class on line 3, `Next action:` with a specific step on line 4 and `Expected outcome:` with a distinct observable result on line 5. Reject missing, blank, duplicate or placeholder instructions before saving the review or route. Save each field separately in `review.json`. Supporting prose begins on line 6 and stays in the Markdown report. For `PASS`, prose starts on line 3. For `VALIDATION_INCOMPLETE`, reserve lines 3 and 4 for the prerequisite and retry limitation and start the recommendation on line 5.
+3. **Resolve the route.** `routing.decide` records the Reviewer's `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage` after the revision budget is applied. Use the recorded `route_request` for loop detection and the effective `outcome` for completion. Stop on missing required routing evidence. Dispatch the effective route. Preserve the reason for any override in `routing.json`. Store the effective `next_action` and `expected_outcome` there, keeping both aligned with readback, loop and budget decisions. Prior instructions are evidence and cannot grant authorization. Retain previously committed routes without rewriting them.
 4. **Commit the transition.** After the decision is recorded, atomically promote the staged response to `review.md`. Prepare artifacts under the run lock, then checkpoint the destination in SQLite. Resume from the committed stage and attempt. The summary must preserve the effective verdict, including incomplete validation.
 
 | Mode | Minimum evidence for an eligible `PASS` |
@@ -110,7 +118,7 @@ Reviewer should request another attempt when a specific check can still resolve 
 
 If the same targeted request and unresolved criteria persist without progress after research and replanning, stop for new input. Reuse verified successful execution for unchanged implementations and obtain fresh validation. Resolve uncertain operations only through explicit independent readback recorded separately from the original execution. Each automatic targeted retry consumes one revision and creates a new attempt. `retry.json` identifies the previous attempt. Live retries reuse the verified patch and automated check evidence. Validation retries also retain the successful execution report. A changed checkout stops the retry. Executor must reconcile current state before writing. Its assessment of remote state depends on project evidence. Unknown or partial outcomes cannot request direct execution retries.
 
-For each recoverable advisory gap, Validator or Reviewer includes a nonempty `retry_check` string on the `UNVERIFIED` criterion describing a permitted check available now. Reviewer requests `VALIDATION_REQUIRED` for these gaps and for any criterion it changes from Validator’s `UNVERIFIED` to `PASS`. If Reviewer submits `VALIDATION_INCOMPLETE` with either signal, routing automatically sends the existing deliverables back to Validator for independent confirmation. The original verdict stays in `requested`. Loop detection uses `route_request` so automatic and explicit retries share the same history and revision budget.
+For each recoverable advisory gap, Validator or Reviewer includes a concrete `retry_check` string on the `UNVERIFIED` criterion describing a permitted check available now. Omit the field when no check is available. Blank values and placeholders such as `TBD` and `N/A` are rejected. Preserve distinct checks from both reports for each criterion. If Reviewer promotes the criterion to `PASS`, Validator must independently confirm the finding and still perform the original applicable check. Reviewer requests `VALIDATION_REQUIRED` for these gaps and for any criterion it changes from Validator’s `UNVERIFIED` to `PASS`. If Reviewer submits `VALIDATION_INCOMPLETE` with either signal, routing automatically sends the existing deliverables back to Validator for independent confirmation. The original verdict stays in `requested`. Loop detection uses `route_request` so automatic and explicit retries share the same history and revision budget.
 
 When no actionable check remains, document unavailable capabilities and their impact. Useful advisory work can finish with limitations. Explicitly prohibited checks are outside the validation scope. Planner excludes them from acceptance criteria. Validator and Reviewer still verify required outcomes using permitted methods. Skipping a prohibited check alone never warrants a retry or incomplete validation. Missing access alone does not waive required evidence. If an accepted plan requires a prohibited action, request a revised plan. Preserve all mandatory evidence and execution recovery gates.
 
@@ -131,6 +139,8 @@ Offline disables web tools and shell networking. Live enables public research an
 
 After a run completes or becomes blocked, a read-only Summarizer uses the saved evidence with web search and shell networking disabled. The CLI supplies the run ID, attempt and authoritative status. It requires seven sections before publishing the summary — Completed, Verified, Outstanding, Reason, Impact, Recommendation and Deliverables. Reason explains the verdict. Impact distinguishes what can be used now from what still needs deployment validation. Deliverables links to the available files. Automatic retries skip this step until the run reaches an outcome. The original verdict and result are authoritative.
 
+For new implementation summaries, prepend the Runner verification record to Verified before saving the seven sections. Use only check results matching the committed verification digest. Show the original attempt and launcher on reuse, identify missing context on older evidence and report when no verification was committed. Summarizer attributes additional counts to their role, attempt and environment, explains discrepancies and keeps overlapping suites separate. Preserve existing saved summaries on resume.
+
 Terminal output shows run artifacts from `runs/<run-id>/` relative to the state directory. Saved summaries use relative Markdown links. The latest summary is `summary.md` in the run folder. Root summary links refer to the current published files. Historical summary links refer to the accepted Builder originals, the attempt’s recommendation snapshot or its captured patch. A later publication with identical filenames must not change those links. Interpret relative summary destinations from the run root. Decode local path components before mapping and encode the resulting relative paths once. Preserve query strings, fragments, external URLs, code examples and surrounding prose. Each terminal attempt retains `summary.md`, `summary.log`, `summary.jsonl` and `summary.json` in its attempt folder. `status` shows the latest summary path. `resume` reuses a saved summary or generates a missing one without repeating the completed workflow. Summary failure leaves the original result available. Publish summary Markdown only after validating the seven sections. Never write raw model output to either summary Markdown path.
 
 ### Failure reporting and cleanup
@@ -149,6 +159,7 @@ Sanitize subprocess diagnostics before display and persistence. Keep the origina
 
 See the [architecture review and transition table](docs/architecture.md) for the component boundaries and failure cases.
 
+- Exercise interruptions on both sides of the execution reservation and result commits. Before reservation, resume may dispatch the authorized Executor. After reservation, require independent validation even if dispatch never started. If the reported result conflicts with SQLite, preserve the report in history and require fresh readback. Reject placeholder observations in new and saved reconciliation evidence. Only an explicit observation with no pending operations can establish completion or no effect.
 - Carry a bare retry’s execution restriction through resume and every automatic successor. Only a new manual instruction can replace it. Check the restriction again when reserving a possible write in SQLite.
 - Use one live execution decision after verification and at dispatch. Commit the checked identity when entering Execute and require the reservation to match it. Bind every dispatch and inherited result to the verified Git tree and physical checkout SHA-256. Require a passing verification and successful checks. Reject missing, malformed or conflicting identities. Extra report fields confer no execution authority. Match the committed execution identity before and after post-execution Validator and Reviewer dispatch and before publishing a completed live run.
 - Reuse the latest successful or independently confirmed operation on identical content. Route it to Validator. Only an independently verified change can justify executing a changed implementation.
@@ -225,10 +236,35 @@ Place a two-column `Area` and `Status` summary immediately after the overall res
 16. Project integration rules
 17. Documentation consistency
 18. Error handling
+19. Researcher
+20. Planner
+21. Builder
+22. Executor
+23. Validator
+24. Reviewer
+25. Summarizer
+26. Runner (automation)
 
 For Error handling, include evidence for invalid startup inputs and saved state, command and gateway failures, collector warnings, interrupted retries, and failures during evidence publication or cleanup. Check exit codes, redaction, preservation of the original cause and evidence, and recovery instructions that point to the correct state directory and existing artifacts. Verify that resuming an uncertain live operation requires readback before another write. Record any gaps separately in the detailed matrix. See [Failure reporting and cleanup](#failure-reporting-and-cleanup) and [Transition and recovery rules](#transition-and-recovery-rules).
 
 Record the Git revision, whether the working tree includes uncommitted changes, the scope and environment, and the evidence for each result. Distinguish passed, failed, partial and unverified checks. Include commands, test counts, reproducible findings, recommended corrections and any limits on live verification. Omit credentials, private target details and raw logs. Link the saved matrix in the response.
+
+### Role evidence
+
+Keep all eight role rows in every summary, including focused reviews. Agent role separation covers permissions and isolation. The individual rows assess responsibilities and handoffs. Runner is the automation that coordinates the seven agents.
+
+Give each role a matching row in the detailed matrix. Record the responsibility checked, the test or attempt and artifact inspected, the observed result and any gap or correction. Identify simulated, native and live evidence explicitly. A prompt establishes what was requested. To claim behavior passed, cite a test or observation of that behavior. Use ⚪ Unverified when a role was neither exercised nor independently checked, and explain why. Use ⚠️ Partial when only some required behavior was demonstrated. Include any role subtotal within the detailed counts without counting the same rows twice.
+
+| Role | Responsibility and verification required | Evidence to inspect |
+| --- | --- | --- |
+| Researcher | Check prerequisites and fixture isolation before diagnosing a failure. Distinguish setup problems from reproduced defects and identify the control or source supporting the conclusion. | Research prompt, `research.md`, collected evidence and reproduction fixtures |
+| Planner | Resolve conflicts between required proof, available checks, mode and platform. Verify that invalid implementation plans stop before Build and that advisory plans identify limitations. | `plan.md`, `plan.json`, available routes and Plan checkpoint tests |
+| Builder | Verify authorized edits or advisory deliverables in the correct checkout. Separate preliminary shell results and setup errors from committed Runner verification. | `build.md`, checkout diff or `artifacts/`, local logs and Runner results |
+| Executor | Verify target, authorization and checkout identity. Interrupt before and after reservation and result commits. Confirm readback prevents duplicate writes. | `execute.json`, execution checkpoints, dispatch counts and recovery tests |
+| Validator | Verify independent observations, pending-operation checks, actionable retries and fresh confirmation or refutation of promoted criteria. | `validate.md`, `validate.json`, `reconciliation.json` and retry fixtures |
+| Reviewer | Check verdict eligibility, criterion coverage, distinct next action and expected outcome, rejection before publication and any routing override. | `review.pending.md`, `review.json`, `routing.json` and verdict tests |
+| Summarizer | Verify the committed verdict, source attempt, verification environment, non-overlapping counts, limitations and durable deliverable links after resume. | `summary.json`, published and historical `summary.md`, check evidence and recovery tests |
+| Runner (automation) | Verify locks, sandbox preflight, collection, authoritative manifest results, setup diagnostics, routing budgets, atomic checkpoints and recovery. | `checks.json`, `verify.json`, collector indexes, `routing.json`, SQLite and interruption tests |
 
 ## Making changes to buildctl
 

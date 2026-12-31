@@ -41,7 +41,69 @@ def save(directory, stage, outcome, **fields):
     return data
 
 
-def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution_sha256=None):
+def verification_routes(meta):
+    """A plan may cite only evidence available in the selected implementation mode."""
+    routes = ["review", *("verify:" + check["name"] for check in meta["project"]["checks"])]
+    if meta["check_mode"] == "live":
+        routes.append("validate")
+    return routes
+
+
+def plan_verification(lines, criteria, routes):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate verification field")
+        return result
+
+    try:
+        mapping = json.loads(lines[2], object_pairs_hook=unique_fields) if len(lines) > 2 else None
+    except (ValueError, RecursionError):
+        mapping = None
+    if not isinstance(mapping, dict) or set(mapping) != set(criteria):
+        raise ValueError("expected a verification method for every planned criterion on line 3")
+    for criterion, item in mapping.items():
+        if not isinstance(item, dict) or item.get("via") not in routes:
+            raise ValueError(f"invalid verification route on line 3 for {criterion!r}. Choose from {', '.join(routes)}")
+        method = item.get("method")
+        if not isinstance(method, str) or method.strip().casefold() in {"", "none", "n/a", "unknown", "tbd"}:
+            raise ValueError(f"expected a concrete verification method on line 3 for {criterion!r}")
+    return mapping
+
+
+def normalized_text(value):
+    return " ".join(value.casefold().split()).rstrip(".!?")
+
+
+def concrete_text(value):
+    """Reject empty, placeholder and unfilled template values at handoff boundaries."""
+    if not isinstance(value, str):
+        return False
+    text = normalized_text(value)
+    return (text not in {"", "none", "n/a", "unknown", "tbd", "todo", "pending"}
+            and any(char.isalnum() for char in text)
+            and not (text.startswith("<") and text.endswith(">")))
+
+
+def parse_review_instructions(lines):
+    """Parse only the two protocol lines. Later explanations stay in review.md."""
+    labels = ("Next action:", "Expected outcome:")
+
+    values = []
+    for index, label in enumerate(labels, start=3):
+        line = lines[index] if len(lines) > index else ""
+        value = line.removeprefix(label).strip() if line.startswith(label) else ""
+        if not concrete_text(value) or any(marker in value for marker in labels):
+            raise ValueError(f"expected a concrete {label[:-1].lower()} on line {index + 1} prefixed with {label}")
+        values.append(value)
+    if any(line.lstrip().startswith(labels) for line in lines[5:]):
+        raise ValueError("duplicate Reviewer instruction after line 5")
+    if normalized_text(values[0]) == normalized_text(values[1]):
+        raise ValueError("expected outcome on line 5 must differ from the next action")
+    return {"next_action": values[0], "expected_outcome": values[1]}
+
+
+def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution_sha256=None, routes=None):
     lines = report_lines(report)
     fields = {}
     if stage == "validate" and solution_sha256 is not None:
@@ -51,6 +113,8 @@ def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution
         if not isinstance(criteria, list) or not criteria or not all(isinstance(x, str) and x.strip() for x in criteria) or len(set(criteria)) != len(criteria):
             raise ValueError("expected unique acceptance criteria on line 2")
         fields["criteria"] = criteria
+        if routes is not None:
+            fields["verification"] = plan_verification(lines, criteria, routes)
     if stage in {"validate", "review"}:
         criteria = json.loads((plan / "plan.json").read_text(encoding="utf-8"))["criteria"]
         results = json.loads(lines[1] if len(lines) > 1 else "null")
@@ -62,7 +126,7 @@ def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution
             if outcome == "PASS" and value["status"] != "PASS":
                 raise ValueError("unresolved criterion prevents PASS")
             if "retry_check" in value and (value["status"] != "UNVERIFIED"
-                    or not isinstance(value["retry_check"], str) or not value["retry_check"].strip()):
+                    or not concrete_text(value["retry_check"])):
                 raise ValueError("retry_check requires an unverified criterion and a concrete check")
             if not isinstance(value.get("evidence"), str) or not value["evidence"].strip():
                 raise ValueError("each criterion needs evidence or an explanation")
@@ -92,8 +156,7 @@ def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution
         if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
             if len(lines) < 3 or lines[2] not in ("implementation", "design", "vendor", "environment", "evidence"):
                 raise ValueError("expected failure class on line 3")
-            if len(lines) < 4 or lines[3].strip().casefold() in {"", "none", "n/a", "unknown", "tbd"}:
-                raise ValueError("expected a specific next action and expected result on line 4")
+            fields.update(parse_review_instructions(lines))
             fields["failure"] = lines[2]
     return save(evidence, stage, outcome, **fields)
 
@@ -108,7 +171,7 @@ def validate_readback(item, outcome):
         raise ValueError("invalid reconciliation status")
     status = item["status"]
     observation = item.get("evidence")
-    if not isinstance(observation, str) or observation.strip().casefold() in {"", "none", "unknown", "n/a"}:
+    if not concrete_text(observation):
         raise ValueError("reconciliation needs independent target evidence")
     if status in {"COMPLETED", "NO_EFFECT"} and item.get("pending") is not False:
         raise ValueError("reconciliation must explicitly rule out pending operations")

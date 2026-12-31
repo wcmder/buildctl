@@ -9,7 +9,7 @@ from pathlib import Path
 from .layout import RunLayout
 from .storage import attempt_validation, attempt_verification, blocked_at, latest_execution, route_history
 from .evidence import ReviewEvidence, execution, matches_execution, record, validation_matches
-from .handoffs import report_lines, save, unresolved
+from .handoffs import concrete_text, save, unresolved
 from .verification import CheckoutIdentity, matches_verification, verified_identity
 
 
@@ -314,14 +314,19 @@ def validation_actions(facts, data):
     actions = {}
     for name, review in data["criteria"].items():
         validation = facts.validation.get("criteria", {}).get(name, {})
+        checks = []
         if validation.get("status") == "UNVERIFIED" and review["status"] == "PASS":
-            actions[name] = "Independently confirm the Reviewer evidence in review.json"
-        elif check := review.get("retry_check") or validation.get("retry_check"):
-            actions[name] = check
+            checks.append("Independently confirm the Reviewer evidence in review.json")
+        for item in (validation, review):
+            check = item.get("retry_check")
+            if item.get("status") == "UNVERIFIED" and concrete_text(check) and check.strip() not in checks:
+                checks.append(check.strip())
+        if checks:
+            actions[name] = "\n  ".join(checks)
     return actions
 
 
-def decide(meta, facts, data, report):
+def decide(meta, facts, data):
     requested = data["outcome"]
     key = progress_key(data, facts)
     gap = unresolved(data)
@@ -337,17 +342,26 @@ def decide(meta, facts, data, report):
     if exhausted:
         reason = f"Revision budget exhausted before {outcome}."
         outcome = "BLOCKED"
-    action = "\n".join(report_lines(report)[3:]).strip()
+    action = data.get("next_action")
+    expected = data.get("expected_outcome")
     if outcome == "BLOCKED" and facts.uncertain:
         reason = "Execution outcome is partial or uncertain after readback."
         action = "Resolve pending operations and provide new evidence for read-only validation."
+        expected = "Independent readback establishes the operation's effect and whether anything remains pending."
     elif actions and outcome == "VALIDATION_REQUIRED":
         reason = "Independent validation is still achievable."
         action = "\n".join(f"{name}: {check}" for name, check in actions.items())
-        if requested == "VALIDATION_REQUIRED" and report_lines(report)[3:]:
-            action += "\n" + "\n".join(report_lines(report)[3:]).strip()
+        if requested == "VALIDATION_REQUIRED" and data.get("next_action"):
+            action += "\n" + data["next_action"]
+        if requested == "VALIDATION_INCOMPLETE":
+            expected = "Validator independently confirms or refutes the cited findings for each flagged criterion."
     elif outcome != requested:
-        action = "Await user input." if outcome == "BLOCKED" else reason
+        if outcome == "BLOCKED":
+            action = "Await user input."
+            expected = "New input resolves the blocker or clarifies how to proceed."
+        else:
+            action = reason
+            expected = "Research identifies new evidence or a specific missing prerequisite for replanning."
     elif outcome == "PASS":
         action = "Complete the run."
     elif outcome == "VALIDATION_INCOMPLETE":
@@ -356,7 +370,7 @@ def decide(meta, facts, data, report):
         reason = "; ".join(f"{k}: {data['criteria'][k]['evidence']}" for k in gap) or reason
     return save(facts.directory, "routing", outcome, requested=requested, route_request=route_request,
                 proposed=proposed, failure=data.get("failure"),
-                unresolved=gap, reason=reason, next_action=action or reason,
+                unresolved=gap, reason=reason, next_action=action or reason, expected_outcome=expected,
                 next_stage=review_destination(outcome),
                 budget_exhausted=exhausted, max_revisions=limit, progress_key=key,
                 checkout_sha256=facts.checkout, **counts)

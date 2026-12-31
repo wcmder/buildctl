@@ -56,6 +56,8 @@ class Workflow(unittest.TestCase):
         answer = next(self.answers)
         if stage == "plan" and answer == "READY":
             answer += '\n["resource"]'
+            if not self.args.solution_only:
+                answer += '\n{"resource":{"via":"review","method":"Inspect the patch for the required resource."}}'
         if stage in {"review", "validate"}:
             if answer == "validated":
                 answer = "PASS"
@@ -67,7 +69,7 @@ class Workflow(unittest.TestCase):
             answer = outcome + "\n" + json.dumps({"resource": {"status": status, "evidence": "test fixture"}})
             if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
                 answer += "\nimplementation"
-                body = body or "Restore the missing resource and verify it passes the planned check."
+                answer += "\nNext action: Restore the missing resource.\nExpected outcome: The planned resource check passes."
             if outcome == "VALIDATION_INCOMPLETE":
                 answer += "\nPrerequisite: authorized fabric\nRetry limitation: no live access"
             answer += "\n" + body
@@ -519,7 +521,9 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
                 return runner.agent(*args, **dict(kwargs, backend_gw=backend))
 
         with patch.object(self, "fake_agent", dispatch):
-            for report, message in [("PASS", "agent report must begin"), ("BLOCKED\n{}", "every planned criterion")]:
+            missing = 'BLOCKED\n{"resource":{"status":"FAIL","evidence":"check failed"}}\nenvironment\nNext action: Restore fixture'
+            for report, message in [("PASS", "agent report must begin"), ("BLOCKED\n{}", "every planned criterion"),
+                                    (missing, "expected outcome.*line 5")]:
                 response.write_text(report)
                 with self.assertRaisesRegex(ValueError, message):
                     self.execute("sources", "READY", "built")
@@ -527,12 +531,12 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
                 for name in ("review.md", "review.json", "routing.json"):
                     self.assertFalse((folder / name).exists(), name)
                 self.assertEqual((folder / "review.pending.md").read_text(), report)
-            valid = 'BLOCKED\n{"resource":{"status":"FAIL","evidence":"check failed"}}\nenvironment\nRestore fixture'
+            valid = 'BLOCKED\n{"resource":{"status":"FAIL","evidence":"check failed"}}\nenvironment\nNext action: Restore fixture\nExpected outcome: The fixture loads'
             response.write_text(valid)
             self.assertEqual(self.execute(), 1)
         self.assertEqual((folder / "review.md").read_text(), valid)
         self.assertFalse((folder / "review.pending.md").exists())
-        self.assertEqual({p.read_text() for p in folder.glob("history/*/review.pending.md")}, {"PASS", "BLOCKED\n{}"})
+        self.assertEqual({p.read_text() for p in folder.glob("history/*/review.pending.md")}, {"PASS", "BLOCKED\n{}", missing})
         self.assertEqual(self.roles.count("build"), 1)
 
     def test_codex_review_publication(self):
@@ -542,7 +546,7 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
         self.check_review_publication("fixture")
 
     def test_gateway_review_preserves_crlf_during_publication(self):
-        report = 'BLOCKED\r\n{"resource":{"status":"FAIL","evidence":"missing"}}\r\nevidence\r\nNeed data'
+        report = 'BLOCKED\r\n{"resource":{"status":"FAIL","evidence":"missing"}}\r\nevidence\r\nNext action: Supply data\r\nExpected outcome: Records are readable'
         with patch.object(runner.gateway, "sandbox_command", return_value=[]), \
                 patch.object(runner.gateway, "run", return_value=report):
             returned = runner.agent(self.source, self.root, "review", "inspect", "model", 10,
@@ -664,6 +668,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 (directory / "review.pending.md").write_text(report)
             if stage == "validate" and kwargs["attempt"] == 2:
                 self.assertIn("routing.json", prompt)
+                self.assertIn("expected_outcome", prompt)
             return report
 
         with patch.object(workflow, "agent", agent):
@@ -672,6 +677,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         route = json.loads((self.run_dir / "attempts/1/routing.json").read_text())
         self.assertEqual(route["requested"], "VALIDATION_INCOMPLETE")
         self.assertEqual(route["outcome"], "VALIDATION_REQUIRED")
+        self.assertIn("independently", route["expected_outcome"])
         self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(), "Confirmed")
         final = self.run_dir.parent / "solution.md"
         final.unlink()
@@ -728,14 +734,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             directory.mkdir()
             (directory / "validate.json").write_text(json.dumps({"outcome": "UNVERIFIED", "criteria": {"x": item}}))
             facts = routing.ReviewEvidence(directory)
-            route = routing.decide(meta, facts, data, "")
+            route = routing.decide(meta, facts, data)
             self.assertEqual(route["outcome"], expected)
             if number == 1:
                 self.assertIn("parse XML", route["next_action"])
-                limited = routing.decide(dict(meta, max_revisions=0), facts, data, "")
+                limited = routing.decide(dict(meta, max_revisions=0), facts, data)
                 self.assertTrue(limited["budget_exhausted"])
                 self.assertEqual(limited["outcome"], "BLOCKED")
-                routing.decide(meta, facts, data, "")
+                routing.decide(meta, facts, data)
 
     def test_advisory_solution_with_missing_access(self):
         self.args.solution_only = True
@@ -1895,6 +1901,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("execute"), 1)
         self.assertEqual(self.roles.count("validate"), 2)
         self.assertTrue((self.run_dir / "attempts/2/patch.diff").exists())
+        self.assertIn("Runner Verify (attempt 1", (self.run_dir.parent / "summary.md").read_text())
 
     def check_checkpointed_execution(self, manual):
         self.live_run(limit=0 if manual else 1)
@@ -2395,3 +2402,305 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 1))
         self.assertEqual(self.execute(), 1)
         self.assertEqual(self.roles, ["research", "plan"])
+
+    def test_runner_summary_distinguishes_builder_and_check_counts(self):
+        self.args.check_mode = "read-only"
+        self.write_manifest(passing=True)
+        script = "print('Ran 318 tests in 84.082s\\n\\nOK (skipped=4)')"
+        manifest = self.args.project
+        manifest.write_text(manifest.read_text().replace('"pass"', json.dumps(script)))
+        cli.initialize(self.args, self.run_dir)
+        original = self.fake_agent
+        seen = {}
+
+        def capture(workspace, directory, stage, prompt, *args, **kwargs):
+            seen[stage] = prompt
+            return original(workspace, directory, stage, prompt, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", capture):
+            self.assertEqual(self.execute("sources", "READY", "157 setup errors in Builder shell", "PASS"), 0)
+        self.assertIn("preliminary", seen["build"])
+        self.assertIn("Do not add", seen["summary"])
+        folder = self.run_dir / "attempts/1"
+        verified = json.loads((folder / "summary.json").read_text())["sections"]["Verified"]
+        for text in ("Runner Verify", "attempt 1", "Codex", "1/1 manifest check", "318 tests", "314 passed", "4 skipped"):
+            self.assertIn(text, verified)
+            self.assertIn(text, seen["summary"])
+        self.assertNotIn("157", verified)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual((self.run_dir.parent / "summary.md").read_text().count("318 tests"), 1)
+
+    def test_sandbox_setup_failure_never_counts_as_check(self):
+        error = subprocess.CalledProcessError(71, ["private"], stderr=b"sandbox_apply: denied token=private")
+        with patch.object(runner, "run_command", side_effect=error) as command, patch.object(sys, "platform", "darwin"):
+            with self.assertRaisesRegex(ValueError, "sandbox preflight.*no manifest checks") as caught:
+                runner.verify(self.source, self.source, self.root, [{"name": "unit", "argv": ["never"]}],
+                              attempt=3, offline=True)
+        self.assertEqual(command.call_count, 1)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertIn("exit 71", str(caught.exception))
+        self.assertFalse((self.root / "checks.json").exists())
+
+    def test_runner_distinguishes_timeout_launch_and_nonzero_exit(self):
+        checks = [dict(name=name, argv=["fixture"]) for name in ("launch", "timeout", "exit", "runtime")]
+        errors = [FileNotFoundError("fixture"), subprocess.TimeoutExpired(["fixture"], 5),
+                  subprocess.CompletedProcess([], 1), OSError("cleanup failed")]
+        with patch.object(runner, "run_command", side_effect=errors):
+            self.assertFalse(runner.verify(self.source, self.source, self.root, checks, attempt=2))
+        results = json.loads((self.root / "checks.json").read_text())
+        self.assertEqual([r["status"] for r in results], ["launch_error", "timeout", "nonzero_exit", "runtime_error"])
+        self.assertTrue(all(r["attempt"] == 2 for r in results))
+
+    def test_failed_suite_does_not_infer_passes_from_errors(self):
+        self.args.check_mode = "read-only"
+        script = "print('Ran 10 tests in 0.12s\\n\\nFAILED (failures=1, errors=3, skipped=2)'); raise SystemExit(1)"
+        manifest = self.args.project
+        manifest.write_text(manifest.read_text().replace('"raise SystemExit(1)"', json.dumps(script)))
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "built", "BLOCKED"), 1)
+        verified = json.loads((self.run_dir / "attempts/1/summary.json").read_text())["sections"]["Verified"]
+        self.assertIn("0/1 manifest check passed", verified)
+        self.assertIn("10 tests, 1 failure, 3 errors, 2 skipped", verified)
+        self.assertNotIn("4 passed", verified)
+
+    def test_unittest_counts_require_consistent_terminal_footer(self):
+        path = self.root / "output.log"
+        for status, exit_code in (("OK", 1), ("FAILED (errors=1)", 0), ("OK (skipped=15)", 0),
+                                  ("OK\nmore output", 0), ("OK (errors=1)", 0), ("OK (other=1)", 0)):
+            with self.subTest(status=status):
+                path.write_text(f"Ran 10 tests in 0.12s\n\n{status}\n")
+                self.assertIsNone(runner.unittest_footer(path, exit_code))
+        path.write_bytes(b"Ran 10 tests in 0.1s\r\n\r\nOK (skipped=2, expected failures=1)\r\n")
+        self.assertEqual(runner.unittest_footer(path, 0), {"total": 10, "skipped": 2, "expected failures": 1})
+
+    def test_legacy_verification_has_no_invented_source_attempt(self):
+        from buildctl.verification import verification_digest, verification_summary
+        (self.root / "verified-tree").write_text("a" * 40)
+        (self.root / "verify.json").write_text(json.dumps({"checkout_sha256": "b" * 64, "outcome": "PASS"}))
+        checks = self.root / "checks.json"
+        checks.write_text('[{"exit_code":0}]')
+        digest = verification_digest(self.root)
+        self.assertIn("source attempt and launcher unrecorded", verification_summary(self.root, digest))
+        self.assertIn("No Runner Verify result", verification_summary(self.root, None))
+        checks.write_text('[{"exit_code":0,"attempt":4}]')
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            verification_summary(self.root, digest)
+
+    def test_plan_conflicts_stop_before_builder_and_allow_replanning(self):
+        self.args.check_mode = "read-only"
+        self.write_manifest(passing=True)
+        cli.initialize(self.args, self.run_dir)
+        ready = 'READY\n["resource"]'
+        for i, mapping in enumerate((None, {}, {"resource": {"via": "validate", "method": "Contact lab"}},
+                                     {"resource": {"via": "verify:absent", "method": "Run check"}},
+                                     {"resource": {"via": "review", "method": "  "}})):
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(ValueError, "verification.*line 3"):
+                self.execute(*(["sources"] if i == 0 else []), ready if mapping is None else ready + "\n" + json.dumps(mapping))
+            self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("plan", 1))
+            self.assertFalse((self.run_dir / "attempts/1/plan.json").exists())
+            self.assertNotIn("build", self.roles)
+        mapping = {"resource": {"via": "verify:unit", "method": "Run the unit fixture and expect exit zero."}}
+        self.assertEqual(self.execute(ready + "\n" + json.dumps(mapping), "built", "PASS"), 0)
+        self.assertEqual(json.loads((self.run_dir / "attempts/1/plan.json").read_text())["verification"], mapping)
+        self.assertEqual(self.roles.count("research"), 1)
+
+    def test_source_interpreter_checked_before_build_and_on_resume(self):
+        self.args.check_mode = "read-only"
+        self.write_manifest(passing=True)
+        with self.args.project.open("a") as manifest:
+            manifest.write('env={RUNTIME="{source_python}"}\n')
+        cli.initialize(self.args, self.run_dir)
+        with self.assertRaisesRegex(ValueError, "unit.*source virtual environment"):
+            self.execute("sources", "READY")
+        self.assertEqual(self.roles, ["research", "plan"])
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("build", 1))
+        interpreter = self.source / (".venv/Scripts/python.exe" if sys.platform == "win32" else ".venv/bin/python")
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        self.assertEqual(self.execute("built", "PASS"), 0)
+        self.assertEqual(self.roles, ["research", "plan", "build", "review"])
+
+    def test_phase_two_guidance_respects_mode_and_keeps_environment_private(self):
+        with self.args.project.open("a") as manifest:
+            manifest.write('env={RUNTIME="{source_python}",DISPLAY_NAME="internal-value"}\n')
+        cli.initialize(self.args, self.run_dir)
+        meta = workflow.load_run(self.run_dir)
+        folder = self.run_dir / "attempts/1"
+        for role in ("research", "plan"):
+            prompt = prompts.prompt_for(role, self.run_dir, meta, 1, folder)
+            self.assertIn("verify:unit", prompt)
+            self.assertIn("source interpreter missing", prompt)
+            self.assertNotIn("internal-value", prompt)
+            self.assertIn("fixture isolation", prompt)
+        plan = prompts.prompt_for("plan", self.run_dir, meta, 1, folder)
+        self.assertIn("native platform", plan)
+        self.assertIn('"validate"', plan)
+        meta["solution_only"] = True
+        for role in ("research", "plan"):
+            prompt = prompts.prompt_for(role, self.run_dir, meta, 1, folder)
+            self.assertNotIn("verify:unit", prompt)
+            self.assertNotIn("source interpreter missing", prompt)
+
+    def test_live_plan_methods_are_bound_to_the_checkpoint(self):
+        self.live_run()
+        ready = 'READY\n["resource"]\n'
+        duplicate = '{"resource":{"via":"verify:missing","via":"review","method":"Inspect the patch"}}'
+        with self.assertRaisesRegex(ValueError, "verification.*line 3"):
+            self.execute("sources", ready + duplicate)
+        mapping = {"resource": {"via": "validate", "method": "Read back the resource and confirm its ID."}}
+        with self.assertRaises(StopIteration):
+            self.execute(ready + json.dumps(mapping))
+        plan = self.run_dir / "attempts/1/plan.json"
+        data = json.loads(plan.read_text())
+        self.assertEqual(data["verification"], mapping)
+        data["verification"]["resource"]["via"] = "review"
+        plan.write_text(json.dumps(data))
+        roles = self.roles.copy()
+        with self.assertRaisesRegex(ValueError, "Planner evidence"):
+            self.execute()
+        self.assertEqual(self.roles, roles)
+
+    def check_execution_reservation_interrupt(self, *, committed):
+        self.live_run()
+        state = self.run_dir / "state.sqlite"
+        folder = self.run_dir / "attempts/1"
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, *args, **kwargs):
+            if stage == "validate" and kwargs.get("execution"):
+                self.assertEqual(routing.record(folder, "execute")["outcome"], "UNKNOWN")
+                if committed:
+                    checkpoint(path, stage, *args, **kwargs)
+                raise KeyboardInterrupt
+            return checkpoint(path, stage, *args, **kwargs)
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built")
+        self.assertEqual(self.roles, ["research", "plan", "build"])
+        self.assertEqual(cli.read_state(state)[:2], ("validate" if committed else "execute", 1))
+        reservation = workflow.storage.latest_execution(state, 1)
+        if committed:
+            self.assertEqual(reservation.outcome, "UNKNOWN")
+            readback = 'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"No job or change"}'
+            self.assertEqual(self.execute(readback, "EXECUTION_REQUIRED", "SUCCEEDED", "PASS", "PASS"), 0)
+            self.assertEqual(self.roles[3:], ["validate", "review", "execute", "validate", "review"])
+            self.assertEqual(routing.execution(folder), "NO_EFFECT")
+            self.assertEqual(routing.record(folder, "execute")["outcome"], "UNKNOWN")
+        else:
+            self.assertIsNone(reservation)
+            self.assertEqual(self.execute("SUCCEEDED", "PASS", "PASS"), 0)
+            self.assertEqual(self.roles[3:], ["execute", "validate", "review"])
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_interrupt_before_execution_reservation_commit(self):
+        self.check_execution_reservation_interrupt(committed=False)
+
+    def test_interrupt_after_execution_reservation_before_dispatch(self):
+        self.check_execution_reservation_interrupt(committed=True)
+
+    def check_execution_result_interrupt(self, *, committed):
+        self.live_run()
+        state = self.run_dir / "state.sqlite"
+        folder = self.run_dir / "attempts/1"
+        record_result = workflow.record_execution_result
+
+        def interrupt(path, attempt, outcome):
+            self.assertEqual(routing.record(folder, "execute")["outcome"], "SUCCEEDED")
+            if committed:
+                record_result(path, attempt, outcome)
+            raise KeyboardInterrupt
+
+        with patch.object(workflow, "record_execution_result", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "built", "SUCCEEDED")
+        self.assertEqual(cli.read_state(state)[:2], ("validate", 1))
+        self.assertEqual(workflow.storage.latest_execution(state, 1).outcome, "SUCCEEDED" if committed else "UNKNOWN")
+        if committed:
+            self.assertEqual(self.execute("PASS", "PASS"), 0)
+            self.assertEqual(routing.execution(folder), "SUCCEEDED")
+            self.assertFalse((folder / "reconciliation.json").exists())
+        else:
+            with self.assertRaisesRegex(ValueError, "BLOCKED"):
+                self.execute("PASS", "PASS")
+            self.assertEqual(routing.execution(folder), "UNKNOWN")
+            archived, = (folder / "history").glob("*/execute.json")
+            self.assertEqual(json.loads(archived.read_text())["outcome"], "SUCCEEDED")
+            self.assertEqual(self.execute("BLOCKED"), 1)
+            readback = 'PASS\nReconciliation: {"status":"COMPLETED","pending":false,"evidence":"Job finished and state matches"}'
+            with patch.object(workflow, "prompt_multiline", side_effect=["retry execution", ""]):
+                self.assertEqual(self.execute(readback, "PASS", interactive=True), 0)
+            self.assertEqual(routing.execution(self.run_dir / "attempts/2"), "COMPLETED")
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles[3:5], ["execute", "validate"])
+        self.assertEqual(self.roles.count("execute"), 1)
+
+    def test_interrupt_after_executor_report_before_result_commit(self):
+        self.check_execution_result_interrupt(committed=False)
+
+    def test_interrupt_after_result_commit_before_validation(self):
+        self.check_execution_result_interrupt(committed=True)
+
+    def test_promoted_criterion_keeps_validator_check_through_interruption_and_refutation(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        first = self.run_dir / "attempts/1"
+        second = self.run_dir / "attempts/2"
+        original = self.fake_agent
+        check = "Parse the diagram and compare both endpoint IDs."
+
+        def promote(workspace, directory, stage, prompt, *args, **kwargs):
+            report = original(workspace, directory, stage, prompt, *args, **kwargs)
+            if stage == "validate":
+                report = report.replace('"status": "UNVERIFIED"', '"status": "UNVERIFIED", "retry_check": ' + json.dumps(check))
+                (directory / "validate.md").write_text(report)
+            if stage == "review":
+                report = report.replace('"status": "UNVERIFIED"', '"status": "PASS"')
+                (directory / "review.pending.md").write_text(report)
+            return report
+
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, attempt, *args, **kwargs):
+            checkpoint(path, stage, attempt, *args, **kwargs)
+            if stage == "validate" and attempt == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(self, "fake_agent", promote), patch.object(workflow, "checkpoint", interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_INCOMPLETE\nPremature advice")
+        route = routing.record(first, "routing")
+        self.assertEqual(route["outcome"], "VALIDATION_REQUIRED")
+        self.assertIn("Independently confirm", route["next_action"])
+        self.assertIn(check, route["next_action"])
+        self.assertEqual(routing.record(second, "retry")["build_attempt"], 1)
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+        with self.assertRaisesRegex(ValueError, "agent report must begin"):
+            self.execute("FAIL", "PASS\nPremature approval")
+        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "validate", "review", "review"])
+        self.assertEqual(routing.record(first, "review")["criteria"]["resource"]["status"], "PASS")
+        self.assertEqual(routing.record(second, "validate")["outcome"], "FAIL")
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+
+    def test_invalid_retry_checks_never_become_actionable_evidence(self):
+        from buildctl.handoffs import handoff
+        (self.root / "plan.json").write_text('{"criteria":["resource"]}')
+        for stage, outcome in (("validate", "UNVERIFIED"), ("review", "VALIDATION_REQUIRED")):
+            for status, check in (("PASS", "Inspect the record"), ("UNVERIFIED", "  "), ("UNVERIFIED", 1),
+                                  ("UNVERIFIED", "TBD"), ("UNVERIFIED", "N/A")):
+                with self.subTest(stage=stage, status=status, check=check):
+                    item = {"status": status, "evidence": "record absent", "retry_check": check}
+                    report = outcome + "\n" + json.dumps({"resource": item})
+                    with self.assertRaisesRegex(ValueError, "retry_check"):
+                        handoff(stage, report, self.root, self.root, outcome)
+                    self.assertFalse((self.root / f"{stage}.json").exists())
+
+    def test_placeholder_readback_cannot_enable_reexecution(self):
+        self.live_run()
+        with self.assertRaisesRegex(ValueError, "independent target evidence"):
+            self.execute("sources", "READY", "built", "UNKNOWN",
+                         'FAIL\nReconciliation: {"status":"NO_EFFECT","pending":false,"evidence":"TBD"}')
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("validate", 1))
+        self.assertEqual(routing.execution(self.run_dir / "attempts/1"), "UNKNOWN")
+        self.assertEqual(self.execute("UNVERIFIED", "BLOCKED"), 1)
+        self.assertEqual(self.roles.count("execute"), 1)

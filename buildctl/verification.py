@@ -142,7 +142,7 @@ def matches_verification(workspace, evidence, tree, *, expected=None):
     return (expected is None or actual == expected) and actual == verified_identity(evidence, require_pass=False)
 
 
-def verification_digest(evidence):
+def _verification_snapshot(evidence):
     """Bind the checked identity, result and structured check observations."""
     try:
         identity = verified_identity(evidence, require_pass=False)
@@ -150,11 +150,62 @@ def verification_digest(evidence):
         checks = json.loads((evidence / "checks.json").read_text(encoding="utf-8"))
         if outcome not in {"PASS", "FAIL"} or not isinstance(checks, list):
             raise ValueError
-        return hashlib.sha256(json.dumps((identity, outcome, checks), sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps((identity, outcome, checks), sort_keys=True).encode()).hexdigest()
+        return digest, checks
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ValueError(f"Restore valid verification evidence in {evidence}") from error
 
 
+def verification_digest(evidence):
+    return _verification_snapshot(evidence)[0]
+
+
 def require_verification(evidence, expected):
-    if expected is None or verification_digest(evidence) != expected:
+    digest, checks = _verification_snapshot(evidence)
+    if expected is None or digest != expected:
         raise ValueError(f"Restore original verification evidence in {evidence}. It conflicts with the checkpoint.")
+    return checks
+
+
+def verification_summary(evidence, expected):
+    """Describe only checkpoint-bound Runner results, including inherited checks."""
+    if expected is None:
+        return "No Runner Verify result was committed for this attempt."
+    checks = require_verification(evidence, expected)
+    if not checks:
+        return "No manifest check results were recorded."
+    origin = checks[0].get("attempt")
+    launcher = checks[0].get("launcher")
+    context = "source attempt and launcher unrecorded"
+    if origin and launcher:
+        environment = "direct" if launcher == "direct" else f"{launcher} offline sandbox"
+        context = f"attempt {origin}, {environment}"
+        if str(origin) != evidence.name:
+            context += f", reused in attempt {evidence.name}"
+    passed = sum(check.get("exit_code") == 0 for check in checks)
+    noun = "check" if len(checks) == 1 else "checks"
+    lines = [f"**Runner Verify ({context})** — {passed}/{len(checks)} manifest {noun} passed."]
+    for check in checks:
+        stats = check.get("unittest")
+        details = []
+        if check.get("exit_code") != 0:
+            if "exit_code" in check:
+                details.append(f"exit {check['exit_code']}")
+            else:
+                reason = {"timeout": "timed out", "launch_error": "command could not start"}
+                details.append(reason.get(check.get("status"), "command error"))
+        if stats:
+            details.append(f"{stats['total']} test" + ("" if stats["total"] == 1 else "s"))
+            if check["exit_code"] == 0:
+                count = stats["total"] - stats.get("skipped", 0) - stats.get("expected failures", 0)
+                details.append(f"{count} passed")
+            for name, number in stats.items():
+                if name == "total":
+                    continue
+                label = name
+                if number == 1:
+                    label = "unexpected success" if name == "unexpected successes" else name.removesuffix("s")
+                details.append(f"{number} {label}")
+        if details:
+            lines.append(f"- `{check.get('name', 'check')}` — " + ", ".join(details))
+    return "\n".join(lines)

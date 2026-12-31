@@ -352,9 +352,13 @@ Before resuming or committing a follow-up, buildctl checks the routing decisions
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
-Reviewer must give a failure class on line 3 and a specific next action with its expected result on line 4 for every revision or `BLOCKED` verdict. Missing, blank or placeholder actions stop Review before routing. See the [Reviewer report formats](docs/workflow.md#reviewer-report-formats).
+Researcher checks setup and fixture prerequisites before diagnosing failures. New implementation plans map every acceptance criterion to a permitted verification method. A missing or incompatible mapping keeps the run at Plan. If a check requires `{source_python}`, a missing source interpreter stops the run before Builder starts. See [Verification before implementation](docs/workflow.md#verification-before-implementation) for the report format and recovery steps.
 
-Recoverable validation gaps and Reviewer findings that resolve previously unverified criteria go back to Validator for independent confirmation. Retries share the revision budget and loop detection. Advisory work can finish with documented limitations when a capability is unavailable.
+For implementation runs, **Verified** in new summaries starts with Runner’s committed manifest results. It names the attempt and launcher, including when a later retry reuses the checks. Builder’s local checks are preliminary. Manifest checks and individual tests are counted separately. Runner extracts test counts only from a recognized final Python unittest summary consistent with the command exit status. See [Interpreting verification results](docs/workflow.md#interpreting-verification-results).
+
+For every new revision or `BLOCKED` verdict, Reviewer gives a failure class on line 3, `Next action:` on line 4 and `Expected outcome:` on line 5. Missing, repeated or placeholder instructions stop Review before routing. See the [Reviewer report formats](docs/workflow.md#reviewer-report-formats).
+
+Recoverable validation gaps and Reviewer findings that resolve previously unverified criteria go back to Validator for independent confirmation. Each retry retains distinct checks from Validator and Reviewer, including the original check for a promoted criterion. Placeholder checks and readback observations such as `TBD` are rejected. Retries share the revision budget and loop detection. Advisory work can finish with documented limitations when a capability is unavailable.
 
 Checks explicitly prohibited by the goal or project are excluded from validation. Required outcomes still need evidence from permitted checks. See the [workflow guide](docs/workflow.md).
 
@@ -500,7 +504,7 @@ under `history/`. Older logs keep their original format. Check and collector log
 | `plan.md`, `plan.log`, `plan.json` | Planner report, transcript and acceptance criteria for the producing attempt. |
 | `execute.md`, `execute.log` | Live operation and transcript. |
 | `<stage>.json` | Machine-readable outcomes. Research and plan outcomes stay in the attempt that produced them. Validation and review include per-criterion evidence. |
-| `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria and retry counts. |
+| `routing.json` | Requested verdict, effective outcome, next stage, reason, outstanding criteria, retry counts and effective instructions in `next_action` and `expected_outcome` when applicable. |
 | `execute-error.json` | Redacted Executor failure after the readback checkpoint. Resume continues with Validator. |
 | `reconciliation.json` | Validator’s independent readback for an uncertain operation. The original `execute.json` remains intact. |
 | `reuse.json` | Source attempt of an earlier successful execution reused after matching verification. |
@@ -517,7 +521,7 @@ under `history/`. Older logs keep their original format. Check and collector log
 | `review.md` | Reviewer findings published after eligibility, evidence, report structure and routing checks succeed. |
 | `review.log` | Reviewer's execution transcript. |
 | `patch.diff` | Proposed changes relative to the run's starting commit, captured during implementation verification. |
-| `checks.json` | Automated check arguments, exit codes or execution errors, and log paths. |
+| `checks.json` | Runner source attempt, launcher, arguments, status, exit code or error, log path and any recognized unittest counts. |
 | `checks/<name>.log` | Output from a manifest check. |
 | `verified-tree` | Git tree identifier used to detect changes to the patch after verification. |
 | `verify.json` | Check outcome and the physical checkout fingerprint in `checkout_sha256`. |

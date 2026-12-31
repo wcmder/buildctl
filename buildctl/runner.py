@@ -431,44 +431,98 @@ def check_environment():
     return env
 
 
+def source_interpreter(source):
+    return Path(source) / (".venv/Scripts/python.exe" if sys.platform == "win32" else ".venv/bin/python")
+
+
+def interpreter_checks(checks):
+    return [check["name"] for check in checks if any(
+        "{source_python}" in value for value in (*check["argv"], *check.get("env", {}).values()))]
+
+
+def require_check_inputs(source, checks):
+    names = interpreter_checks(checks)
+    interpreter = source_interpreter(source)
+    if names and not interpreter.is_file():
+        raise ValueError(f"Checks {', '.join(names)} require the source virtual environment. "
+                         f"Restore its interpreter at {interpreter} and resume.")
+    return interpreter
+
+
+def verification_sandbox(workspace, backend_gw):
+    """Probe the same offline launcher used for manifest checks."""
+    sandbox = gateway.sandbox_command(workspace, writable=True, network=False) if backend_gw else [
+        codex_executable(), "sandbox", "-P", "buildctl-offline",
+        "-c", 'permissions.buildctl-offline.extends=":workspace"',
+        "-c", "permissions.buildctl-offline.network.enabled=false", "--",
+    ]
+    if sys.platform == "win32":
+        windows_runtime.check_sandbox(sandbox, writable=True, network=False)
+    else:
+        run_command([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
+                    capture_output=True, check=True, timeout=30)
+    return sandbox
+
+
+def unittest_footer(path, exit_code):
+    """Recognize only a final, consistent unittest summary. Never infer a verdict."""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - 2048))
+        tail = stream.read().decode(errors="replace").replace("\r\n", "\n")
+    match = re.search(
+        r"(?:^|\n)Ran (\d{1,9}) tests? in [0-9.]+s\n\n(OK|FAILED)"
+        r"(?: \(([^()\n]+)\))?\s*\Z", tail)
+    if not match or (match[2] == "OK") != (exit_code == 0):
+        return None
+    stats = {"total": int(match[1])}
+    if match[3]:
+        for item in match[3].split(", "):
+            field = re.fullmatch(r"(skipped|errors|failures|expected failures|unexpected successes)=(\d{1,9})", item)
+            if not field or field[1] in stats:
+                return None
+            stats[field[1]] = int(field[2])
+    if exit_code == 0:
+        if any(key in stats for key in ("errors", "failures", "unexpected successes")):
+            return None
+        if stats.get("skipped", 0) + stats.get("expected failures", 0) > stats["total"]:
+            return None
+    return stats
+
+
 def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False, backend_gw=None):
     if backend_gw:
         gateway.require_supported_platform()
     logs = evidence / "checks"
     archive_existing(evidence, [logs, evidence / "checks.json"])
     logs.mkdir(exist_ok=True)
+    launcher = "direct"
     sandbox = []
     if offline:
-        sandbox = gateway.sandbox_command(workspace, writable=True, network=False) if backend_gw else [
-            codex_executable(), "sandbox", "-P", "buildctl-offline",
-            "-c", 'permissions.buildctl-offline.extends=":workspace"',
-            "-c", "permissions.buildctl-offline.network.enabled=false", "--",
-        ]
-        if sys.platform == "win32":
-            windows_runtime.check_sandbox(sandbox, writable=True, network=False)
-        else:
-            run_command([*sandbox, sys.executable, "-c", "pass"], cwd=workspace,
-                        capture_output=True, check=True, timeout=30)
+        launcher = "gateway" if backend_gw else "Codex"
+        try:
+            sandbox = verification_sandbox(workspace, backend_gw)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Runner Verify (attempt {attempt}) {launcher} sandbox preflight failed, "
+                             f"no manifest checks started. {diagnostic(error)}") from error
+    source_python = require_check_inputs(source, checks)
+    replacements = {"source": str(source), "workspace": str(workspace), "source_python": str(source_python)}
+
+    def expand(value):
+        for key, replacement in replacements.items():
+            value = value.replace("{" + key + "}", replacement)
+        return value
+
     results = []
     for check in checks:
-        source_python = Path(source) / (".venv/Scripts/python.exe" if sys.platform == "win32" else ".venv/bin/python")
-        replacements = {"source": str(source), "workspace": str(workspace), "source_python": str(source_python)}
-        inputs = [*check["argv"], *check.get("env", {}).values()]
-        if any("{source_python}" in value for value in inputs) and not source_python.is_file():
-            raise ValueError(f"Create the source virtual environment or restore its interpreter at {source_python}")
-
-        def expand(value):
-            for key, replacement in replacements.items():
-                value = value.replace("{" + key + "}", replacement)
-            return value
-
         argv = [expand(arg) for arg in check["argv"]]
         if redact(shlex.join(argv)) != shlex.join(argv):
             raise ValueError("remove credentials from command arguments")
         env = check_environment()
         env.update({key: expand(value) for key, value in check.get("env", {}).items()})
         log_path = logs / (check["name"] + ".log")
-        result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence))}
+        result = {"name": check["name"], "argv": argv, "log": str(log_path.relative_to(evidence)),
+                  "attempt": attempt, "launcher": launcher}
         with filtered_log(log_path) as log:
             try:
                 label = stage_label("verify", attempt, bracketed=True, run_id=run_id)
@@ -478,8 +532,27 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
                     timeout=check.get("timeout", 300),
                 )
                 result["exit_code"] = process.returncode
+                result["status"] = "passed" if process.returncode == 0 else "nonzero_exit"
             except (OSError, subprocess.TimeoutExpired) as error:
+                if isinstance(error, subprocess.TimeoutExpired):
+                    result["status"] = "timeout"
+                elif isinstance(error, (FileNotFoundError, PermissionError, NotADirectoryError)):
+                    result["status"] = "launch_error"
+                else:
+                    result["status"] = "runtime_error"
                 result["error"] = diagnostic(error)
+        if "exit_code" in result:
+            try:
+                stats = unittest_footer(log_path, result["exit_code"])
+            except OSError as error:
+                warn(f"Could not read test counts from {log_path}: {diagnostic(error)}")
+                stats = None
+            if stats is not None:
+                result["unittest"] = stats
+        if result["status"] != "passed":
+            cause = result.get("error") or f"exit {result['exit_code']}"
+            status = result["status"].replace("_", " ")
+            warn(f"Runner Verify (attempt {attempt}) {check['name']} {status} ({cause}). Log: {log_path}")
         results.append(result)
     (evidence / "checks.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return all(result.get("exit_code") == 0 for result in results)
