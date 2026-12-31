@@ -207,6 +207,10 @@ Use each label once. Missing lines, blank values, placeholders such as `TBD` and
 
 The default is eight automatic revisions. Each automatic retry or escalation starts another attempt and consumes one revision. Manual follow-ups start attempts without consuming or replenishing that budget. Use `--max-revisions 0` to disable automatic revisions or `--loop-till-cancel` to remove the numeric cap.
 
+Use `buildctl resume RUN_ID --max-revisions 12` to allow four further automatic revisions after eight have been spent. Alternatively, `buildctl resume RUN_ID --loop-till-cancel` removes the cap. Both settings persist for this run ID until another revision flag replaces them. A plain resume inherits the last saved setting, including after an interruption. Lowering the cap leaves the current attempt intact.
+
+When the saved review stopped solely for lack of budget, a resume with remaining capacity continues its proposed research, planning, build or validation stage as an automatic revision. The original blocked decision remains in the attempt history. Loop detection still applies. A direct execution retry requires the explicit interactive authorization described below.
+
 `routing.json` records the Reviewer’s `requested` verdict, the `proposed` route after loop detection, and the effective `outcome` and `next_stage`. Exhaustion records `BLOCKED` with `budget_exhausted` set. Counts cover attempts already started, including manual follow-ups, automatic revisions, targeted retries and research escalations.
 
 The runner compares unresolved criteria, failure class, prior routes, validation observations and checkout fingerprints since the last manual follow-up. A repeated targeted request or implementation correction without progress escalates to Researcher and Planner. A recurring gap after that investigation or a return to the same failed route through other stages blocks for input. Four matching requests with the same gaps and checkout also block even if evidence wording changes.

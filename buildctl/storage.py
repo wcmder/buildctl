@@ -80,6 +80,12 @@ def checkpoint(path, stage, attempt, detail="", *, execution=None, restricted=No
         ).fetchone()
         if attempt == number + 1:
             manual = prior in {"complete", "blocked"}
+            if prior == "blocked" and route_digest is not None:
+                saved = db.execute("SELECT route_digest FROM origins WHERE attempt = ? AND blocked_at = 'review'",
+                                   (number,)).fetchone()
+                if not saved or saved[0] != route_digest or stage not in {"build", "plan", "research", "validate"}:
+                    raise ValueError("Budget continuation requires the committed review decision")
+                manual = False
             if manual != (restricted is not None):
                 raise ValueError("Attempt origin disagrees with the committed stage")
             db.execute("""

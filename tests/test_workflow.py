@@ -2704,3 +2704,111 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(routing.execution(self.run_dir / "attempts/1"), "UNKNOWN")
         self.assertEqual(self.execute("UNVERIFIED", "BLOCKED"), 1)
         self.assertEqual(self.roles.count("execute"), 1)
+
+    def resume_with_limit(self, flags, *answers):
+        self.answers = iter(answers)
+        argv = ["buildctl", "--state-dir", str(self.root), "resume", self.run_dir.parent.name,
+                "--non-interactive", *flags]
+        with patch.object(sys, "argv", argv), patch.object(workflow, "agent", self.fake_agent):
+            return cli.main()
+
+    def test_resume_revision_cap_uses_total_and_keeps_automatic_history(self):
+        self.run_dir = self.root / "runs/0123456789ab/staging"
+        self.args.solution_only = True
+        self.args.max_revisions = 0
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "FAIL", "CHANGES_REQUESTED"), 1)
+        first = self.run_dir / "attempts/1"
+        route = (first / "routing.json").read_bytes()
+        goal = (self.run_dir / "goal.md").read_bytes()
+        self.assertEqual(self.resume_with_limit([]), 1)
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "0"]), 1)
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "1"], "fixed", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        second = self.run_dir / "attempts/2"
+        decision = routing.record(second, "routing")
+        self.assertEqual((decision["automatic_revisions"], decision["manual_followups"], decision["max_revisions"]), (1, 0, 1))
+        self.assertTrue(decision["budget_exhausted"])
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "1"]), 1)
+        self.assertEqual(self.resume_with_limit(["--loop-till-cancel"], "PASS", "PASS\nConfirmed"), 0)
+        self.assertEqual(self.roles[-5:], ["build", "validate", "review", "validate", "review"])
+        self.assertEqual(self.resume_with_limit([]), 0)
+        self.assertIsNone(workflow.load_run(self.run_dir)["max_revisions"])
+        self.assertEqual((first / "routing.json").read_bytes(), route)
+        self.assertEqual((self.run_dir / "goal.md").read_bytes(), goal)
+        final = routing.record(self.run_dir / "attempts/3", "routing")
+        self.assertIsNone(final["max_revisions"])
+        self.assertEqual((final["automatic_revisions"], final["manual_followups"]), (2, 0))
+
+    def test_resume_limit_cannot_authorize_execution_or_override_planner(self):
+        self.run_dir = self.root / "runs/0123456789ab/staging"
+        self.live_run(limit=0)
+        self.assertEqual(self.execute("sources", "READY", "built", "RETRYABLE", "EXECUTION_REQUIRED"), 1)
+        self.assertEqual(self.resume_with_limit(["--loop-till-cancel"]), 1)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+        self.run_dir = self.root / "runs/0123456789ac/staging"
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "10"]), 1)
+        self.assertFalse((self.run_dir / "attempts/2").exists())
+
+    def test_resume_limit_validation_and_persistent_active_override(self):
+        self.run_dir = self.root / "runs/0123456789ab/staging"
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        for flags in (["--max-revisions", "-1"], ["--max-revisions", "2", "--loop-till-cancel"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as error:
+                self.resume_with_limit(flags)
+            self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "0"], "sources", "READY", "draft",
+                                                "FAIL", "CHANGES_REQUESTED"), 1)
+        self.assertEqual(workflow.load_run(self.run_dir)["max_revisions"], 0)
+        self.assertEqual(self.resume_with_limit(["--max-revisions", "1"], "fixed", "PASS", "PASS\nDone"), 0)
+
+    def test_resume_budget_checkpoint_recovery(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 0
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        checkpoint = workflow.checkpoint
+
+        def interrupt(*args, **kwargs):
+            self.assertEqual(args[1:3], ("validate", 2))
+            if committed:
+                checkpoint(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        original = workflow.load_run(self.run_dir)
+        for committed in (False, True):
+            with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+                if committed:
+                    self.execute()
+                else:
+                    self.execute(resume_revisions=20, resume_timeout=123)
+            self.assertEqual(workflow.load_run(self.run_dir), dict(original, max_revisions=20))
+        self.assertEqual(self.execute("PASS", "PASS\nDone"), 0)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "validate", "review"])
+
+    def test_resume_budget_keeps_research_escalation(self):
+        self.args.solution_only = True
+        self.args.max_revisions = 1
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                      "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+        self.assertEqual(self.execute("new evidence", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
+                                      resume_revisions=None), 1)
+        final = json.loads((self.run_dir / "attempts/3/routing.json").read_text())
+        self.assertEqual(final["outcome"], "BLOCKED")
+        self.assertFalse(final["budget_exhausted"])
+        self.assertEqual(final["research_escalations"], 1)
+        self.assertEqual(self.execute(resume_revisions=None), 1)
+
+    def test_resume_limit_replace_failure_preserves_settings(self):
+        cli.initialize(self.args, self.run_dir)
+        original = (self.run_dir / "run.json").read_bytes()
+        with patch.object(Path, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                self.execute(resume_revisions=20)
+        self.assertEqual((self.run_dir / "run.json").read_bytes(), original)
+        self.assertEqual(self.roles, [])

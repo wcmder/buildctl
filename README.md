@@ -418,6 +418,17 @@ buildctl diff RUN_ID > proposed.patch
 
 With the default settings, run these commands from the same directory so they find `.buildctl/runs`. To store runs elsewhere, put `--state-dir PATH` before the subcommand and use the same path for follow-up commands. The CLI stores runs under `PATH/runs`.
 
+### Change the revision limit on resume
+
+```sh
+buildctl resume RUN_ID --max-revisions 12
+buildctl resume RUN_ID --loop-till-cancel
+```
+
+Choose one override per invocation. The limit counts automatic revisions across the run ID. If eight have been used, a cap of 12 allows four more. Use zero to prevent further automatic revisions or `--loop-till-cancel` to remove the numeric cap. Both flags save the new setting for this run ID. Later resumes inherit it until you change it again. To restore the default cap, use `buildctl resume RUN_ID --max-revisions 8`. Changing the cap never resets the count.
+
+A higher limit can continue a review stopped solely by the budget. Repeated failures and other blockers still stop the run. A direct live execution retry still requires `--interactive` and eligible `retry execution` feedback.
+
 ### Solution deliverable verification
 
 For solution-only runs, `validate.json` records a fingerprint of the Builder draft and deliverables. Changes during validation stop the stage. Resume to check the current files. If the fingerprint is missing or the files change before or during review, validation repeats in the same attempt. Restore a missing `build.md` or `artifacts/` directory before resuming. Publication verifies a private copy of the accepted files before copying them into the run folder. Use relative symlinks for internal links so they can be verified after copying.

@@ -89,12 +89,20 @@ def route_digest(route):
     return hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
 
 
+def budget_successor(route):
+    """A budget override alone never grants a direct execution retry."""
+    if route.get("budget_exhausted") and route.get("proposed") != "EXECUTION_REQUIRED":
+        return REVISIONS.get(route.get("proposed"))
+    return None
+
+
 def validate_history(layout, attempt, stage, manual_attempts):
     """Check committed decisions only. An active review may have provisional files."""
     terminal = stage in {"complete", "blocked"}
     last = attempt if terminal else attempt - 1
     outcomes = (*REVISIONS, "PASS", "VALIDATION_INCOMPLETE", "BLOCKED")
     committed = route_history(layout.state, attempt)
+    current = {}
     for number in range(attempt, 0, -1):
         folder = layout.attempt(number)
         validate_origin(folder, manual_attempts)
@@ -121,15 +129,19 @@ def validate_history(layout, attempt, stage, manual_attempts):
         exhausted = route.get("budget_exhausted")
         outcome = route["outcome"]
         expected = ("PASS", "VALIDATION_INCOMPLETE") if stage == "complete" else ("BLOCKED",)
+        if number == attempt:
+            current = route
+        destination = budget_successor(route) if exhausted else route.get("next_stage")
         if (digest != route_digest(route)
-                or (successor and not successor[0] and route.get("next_stage") != successor[1])
+                or (successor and not successor[0] and destination != successor[1])
                 or not consistent_request(route, review)
                 or not isinstance(exhausted, bool)
                 or (exhausted and route["proposed"] not in REVISIONS)
-                or outcome != ("BLOCKED" if exhausted else route["proposed"])
+                or outcome != ("BLOCKED" if exhausted else route.get("proposed"))
                 or route.get("next_stage") != review_destination(outcome)
                 or (number == attempt and outcome not in expected)):
             raise ValueError(f"Inconsistent routing decision in {path}")
+    return current
 
 
 def damaged_execution(layout, number):
@@ -201,6 +213,11 @@ def check_direct_retry(meta, evidence, manual_attempts, last, identity):
         raise ValueError(f"Execution retry no longer eligible. Check the original evidence in {previous}")
 
 
+def followed_outcome(route):
+    """Recover the effective route when an automatic retry followed a budget stop."""
+    return route.get("proposed") if route.get("budget_exhausted") else route.get("outcome")
+
+
 def after_plan(meta, evidence, workspace, snapshot_tree, *, previous_plan, manual=False):
     """Reuse only a successful live readback path with unchanged criteria."""
     if meta["solution_only"] or meta["check_mode"] != "live" or manual:
@@ -208,7 +225,7 @@ def after_plan(meta, evidence, workspace, snapshot_tree, *, previous_plan, manua
     layout = RunLayout.from_attempt(evidence)
     previous = layout.attempt(int(evidence.name) - 1)
     route = record(previous, "routing")
-    if (route.get("requested") != "VALIDATION_REQUIRED" or route.get("outcome") != "RESEARCH_REQUIRED"
+    if (route.get("requested") != "VALIDATION_REQUIRED" or followed_outcome(route) != "RESEARCH_REQUIRED"
             or execution(previous) not in {"SUCCEEDED", "COMPLETED"}):
         return "build"
     if not matches_verification(workspace, previous, snapshot_tree()):
@@ -280,7 +297,8 @@ def analyze_history(facts, data, key, gap):
     for number, prior, follow_up, retry in facts.history():
         manual += follow_up
         retries += retry
-        escalations += prior.get("outcome") == "RESEARCH_REQUIRED" and prior.get("requested") != "RESEARCH_REQUIRED"
+        followed = prior.get("outcome") if number + 1 in facts.manual_attempts else followed_outcome(prior)
+        escalations += followed == "RESEARCH_REQUIRED" and prior.get("requested") != "RESEARCH_REQUIRED"
         # Include the follow-up attempt itself, then count older attempts only.
         eligible = compare
         if follow_up:
@@ -295,7 +313,7 @@ def analyze_history(facts, data, key, gap):
             outcome, reason = "BLOCKED", "Repeated reviews left the same criteria unresolved. Supply new input."
         elif prior.get("progress_key") != key:
             continue
-        elif prior["outcome"] == "RESEARCH_REQUIRED" or number != attempt - 1:
+        elif followed == "RESEARCH_REQUIRED" or number != attempt - 1:
             outcome, reason = "BLOCKED", "The same unresolved criteria and evidence recurred. New input is required."
         elif targeted or (requested == "CHANGES_REQUESTED" and data["failure"] == "implementation"):
             # An older stop condition takes precedence over immediate escalation.

@@ -251,9 +251,13 @@ def review_decision(meta, plan, evidence, report, *, manual_attempts=()):
     return routing.decide(meta, facts, data)
 
 
-def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None):
+def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None, resume_budget=False):
     number = int(evidence.name) + 1
     attempts.prepare_next(meta, evidence, stage, feedback)
+    if resume_budget:
+        # Reuse the crash-safe summary retirement path without appending feedback.
+        layout = RunLayout.from_attempt(evidence)
+        (layout.attempt(number) / "goal.md.pending").write_bytes(layout.goal.read_bytes())
     targeted = stage in attempts.RETRY_BY_STAGE
     inherited = None
     if stage == "validate" and not meta["solution_only"]:
@@ -420,7 +424,10 @@ def commit_review(layout, meta, workspace, evidence, report, manual_attempts, pl
         advance_attempt(state_path, meta, evidence, decision["next_stage"], decision["reason"], route_digest=digest)
 
 
-def execute(run, *, interactive=False, resume_timeout=None):
+_SAVED_LIMIT = object()
+
+
+def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SAVED_LIMIT):
     layout = RunLayout(run)
     meta = load_run(run)
     solution_only = meta["solution_only"]
@@ -433,16 +440,25 @@ def execute(run, *, interactive=False, resume_timeout=None):
     index = layout.index
     state_path = layout.state
     with run_lock(lock_path, workspace):
-        if resume_timeout is not None:
-            meta["timeout"] = resume_timeout
+        # Another resume may have updated the saved limit before we acquired the lock.
+        meta = load_run(run)
         stage, attempt, detail = read_state(state_path)
         if stage not in {"complete", "blocked"} or interactive:
             check_state_writable(state_path)
+        if resume_revisions is not _SAVED_LIMIT and resume_revisions != meta["max_revisions"]:
+            meta["max_revisions"] = resume_revisions
+            with TemporaryDirectory(dir=run) as directory:
+                pending = Path(directory) / "run.json"
+                pending.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+                pending.replace(layout.metadata)
+        if resume_timeout is not None:
+            meta["timeout"] = resume_timeout
         loaded_attempt = None
         reported_before = None
         while True:
             state = read_checkpoint(state_path)
             stage, attempt, detail = state[:3]
+            continuation = None
             evidence = layout.attempt(attempt)
             attempts.require_reports(layout, state.research_owner, state.plan_owner)
             plan = layout.attempt(state.plan_owner) if state.plan_owner is not None else None
@@ -457,13 +473,30 @@ def execute(run, *, interactive=False, resume_timeout=None):
                     live and stage == "validate" and requires_readback(evidence)):
                 manual_attempts = read_origins(state_path, attempt)
                 if loaded_attempt is None:
-                    routing.validate_history(layout, attempt, stage, manual_attempts)
+                    route = routing.validate_history(layout, attempt, stage, manual_attempts)
+                    if stage == "blocked" and route.get("budget_exhausted"):
+                        spent = attempt - 1 - len(manual_attempts)
+                        limit = meta["max_revisions"]
+                        if limit is None or spent < limit:
+                            continuation = routing.budget_successor(route)
+                            if not continuation:
+                                recovery("A live execution retry requires --interactive and explicit 'retry execution' feedback.")
                 else:
                     routing.validate_origin(evidence, manual_attempts)
                 loaded_attempt = attempt
             attempts.publish_goal(run, evidence)
             if stage not in {"research", "plan", "validate"}:
                 require_plan(layout, state)
+            if continuation:
+                check_state_writable(state_path)
+                require_validation(evidence, state.validation_digest, state.verification_digest)
+                if not solution_only:
+                    require_verification(evidence, state.verification_digest)
+                if live and routing.damaged_execution(layout, attempt):
+                    raise ValueError("Execution evidence requires independent readback before continuing.")
+                advance_attempt(state_path, meta, evidence, continuation, "revision limit overridden",
+                                route_digest=routing.route_digest(route), resume_budget=True)
+                continue
             if stage in {"complete", "blocked"}:
                 feedback = finish_attempt(layout, meta, workspace, state, interactive)
                 if not feedback:

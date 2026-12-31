@@ -227,6 +227,17 @@ def infer_project(workspace, name):
     return None
 
 
+def revision_options(parser, *, resume=False):
+    group = parser.add_mutually_exclusive_group()
+    scope = "for this and future resumes" if resume else "after the initial attempt (default: 8)"
+    group.add_argument("--max-revisions", type=int, default=argparse.SUPPRESS, metavar="COUNT",
+                       help=f"set the total automatic revision cap {scope}")
+    group.add_argument("--loop-till-cancel", dest="max_revisions", action="store_const", const=None,
+                       default=argparse.SUPPRESS, help="remove the numeric cap" + (" for this and future resumes" if resume else ""))
+    if not resume:
+        parser.set_defaults(max_revisions=8)
+
+
 def timeout_minutes(value):
     """Convert CLI minutes to the seconds used in saved runs and by backends."""
     seconds = float(value) * 60
@@ -297,12 +308,7 @@ def dispatch():
     start.add_argument("--agent-model", action="append", default=[], metavar="ROLE=MODEL",
                        help="override one agent model, repeatable")
     start.add_argument("--timeout", type=timeout_minutes, metavar="MINUTES", default="30", help="minutes per agent (default %(default)s)")
-    revisions = start.add_mutually_exclusive_group()
-    revisions.add_argument("--max-revisions", type=int,
-                           help="automatic revisions after the initial build (default: %(default)s)")
-    revisions.add_argument("--loop-till-cancel", dest="max_revisions", action="store_const", const=None,
-                           help="allow unlimited automatic revisions")
-    start.set_defaults(max_revisions=8)
+    revision_options(start)
     for command in ("status", "resume", "diff"):
         subcommand = commands.add_parser(command)
         subcommand.add_argument("run_id")
@@ -323,10 +329,13 @@ def dispatch():
     for subparser in (start, commands.choices["resume"], models_parser, test_parser):
         subparser.add_argument("--debug", action="store_true", help="show gateway diagnostics and timings on stderr")
     resume = commands.choices["resume"]
+    revision_options(resume, resume=True)
     resume.add_argument("--timeout", type=timeout_minutes, metavar="MINUTES", help="override minutes per agent for this resume only")
     resume.add_argument("--no-debug", dest="debug", action="store_false", help="disable saved gateway diagnostics")
     resume.set_defaults(debug=None)
     args = parser.parse_args()
+    if getattr(args, "max_revisions", None) is not None and args.max_revisions < 0:
+        commands.choices[args.command].error("provide a nonnegative revision limit")
     gateway.configure_debug(getattr(args, "debug", False))
     if args.command == "gateway":
         try:
@@ -457,8 +466,6 @@ def dispatch():
     initializing = args.command == "run"
     try:
         if args.command == "run":
-            if args.max_revisions is not None and args.max_revisions < 0:
-                start.error("provide a nonnegative revision limit")
             if args.backend_gw:
                 gateway.check_sandbox()
             initialize(args, run)
@@ -475,7 +482,8 @@ def dispatch():
             if saved.get("backend_gw"):
                 gateway.logger.debug("Resuming %s interactive=%s", run_id, args.interactive)
                 gateway.check_sandbox()
-            return execute(run, interactive=args.interactive, resume_timeout=args.timeout)
+            overrides = {"resume_revisions": args.max_revisions} if hasattr(args, "max_revisions") else {}
+            return execute(run, interactive=args.interactive, resume_timeout=args.timeout, **overrides)
         stage, attempt, detail = read_state(layout.state)
         if args.command == "status":
             if stage in {"complete", "blocked"}:
