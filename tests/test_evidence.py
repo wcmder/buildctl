@@ -137,6 +137,9 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(route["outcome"], "BLOCKED")
         self.assertEqual(route["next_action"], "Await user input.")
         self.assertNotEqual(route["expected_outcome"], "The file opens.")
+        self.assertEqual(route["proposed_instructions"], {
+            "next_action": "Repair the path.", "expected_outcome": "The file opens.",
+        })
         self.assertEqual(evidence.record(self.folder, "review")["expected_outcome"], "The file opens.")
 
     def test_uncertain_execution_overrides_both_reviewer_fields(self):

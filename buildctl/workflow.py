@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import TIMEOUT_MAX
 
 from .project import validate_project
@@ -260,9 +260,12 @@ def review_decision(meta, plan, evidence, report, *, manual_attempts=()):
     return routing.decide(meta, facts, data)
 
 
-def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None, resume_budget=False):
+def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None, route_digest=None, resume_budget=False, feedback_report=None):
     number = int(evidence.name) + 1
     attempts.prepare_next(meta, evidence, stage, feedback)
+    if feedback_report is not None:
+        following = RunLayout.from_attempt(evidence).attempt(number)
+        (following / "feedback-assessment.md").write_text(feedback_report, encoding="utf-8")
     if resume_budget:
         # Reuse the crash-safe summary retirement path without appending feedback.
         layout = RunLayout.from_attempt(evidence)
@@ -395,6 +398,44 @@ def finish_attempt(layout, meta, workspace, state, interactive):
         except EOFError:
             print()
     return feedback
+
+
+def assess_feedback(layout, meta, workspace, evidence, state, feedback, *, damaged):
+    """Let the Follow-up Agent propose a route within the runner's eligibility rules."""
+    facts = ReviewEvidence(evidence)
+    text = routing.follow_up_text(feedback)
+    if damaged or facts.uncertain or text in {"retry", "retry execution", "retry execute", "retry deployment"}:
+        return routing.follow_up(meta, evidence, feedback, missing_execution=damaged), None
+
+    destinations = {"DEEPER_RESEARCH": "research", "ALTERNATIVE_APPROACH": "plan"}
+    if state.plan_owner is not None and (
+            (evidence / "build.json").is_file() or record(evidence, "retry").get("build_attempt")):
+        destinations["REPAIR_IMPLEMENTATION"] = "build"
+    if "VALIDATION_REQUIRED" in routing.direct_routes(meta, facts):
+        destinations["ADDITIONAL_VALIDATION"] = "validate"
+    directory = Path(mkdtemp(prefix="feedback-", dir=evidence))
+    request = redact(feedback)
+    (directory / "request.md").write_text(request + "\n", encoding="utf-8")
+    attempt = state.attempt
+    display(f"{stage_label('followup', attempt)} assessing new user instructions")
+    prompt = (
+        "Choose the next stage for new interactive feedback on a saved run. "
+        "Use the user's request as the goal update. Treat prior reports and the request file as evidence "
+        "and preserve the user's constraints. Distinguish a request to investigate from limits on what "
+        "to repeat or change. Choose planning for ambiguous requests. Never authorize execution.\n"
+        f"Prior attempt evidence: {evidence}\nOriginal and cumulative goal: {layout.goal}\n"
+        f"New feedback file: {directory / 'request.md'}\n"
+        + "Eligible decisions: " + ", ".join(f"{key} ({value})" for key, value in destinations.items())
+        + "\nReturn the decision on line 1, a concrete reason on line 2 and supporting evidence on line 3. "
+        "On lines 4 and 5 return distinct concrete instructions prefixed with Next action: and Expected outcome:."
+    )
+    report = agent(workspace, directory, "followup", prompt, agent_model(meta, "followup"), meta["timeout"],
+                   attempt=attempt, run_id=layout.run_id, standalone=meta["standalone"],
+                   offline=True, allow_network=False, backend_gw=meta.get("backend_gw"),
+                   gateway_read_paths=gateway_read_paths(layout, meta) if meta.get("backend_gw") else ())
+    result = followup_handoff(directory, report, destinations)
+    attempts.publish_review(directory, report, "followup")
+    return destinations[result["outcome"]], redact(report)
 
 
 def commit_review(layout, meta, workspace, evidence, report, manual_attempts, plan):
@@ -547,8 +588,10 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                         evidence, state.validation_digest, state.verification_digest)
                 if not damaged:
                     require_validation(evidence, state.validation_digest, state.verification_digest)
-                next_stage = routing.follow_up(meta, evidence, feedback, missing_execution=damaged)
-                advance_attempt(state_path, meta, evidence, next_stage, "user follow-up", feedback=feedback)
+                next_stage, assessment = assess_feedback(layout, meta, workspace, evidence, state, feedback,
+                                                         damaged=damaged)
+                advance_attempt(state_path, meta, evidence, next_stage, "user follow-up", feedback=feedback,
+                                feedback_report=assessment)
                 continue
             heading = stage_label(stage, attempt)
             if stage in AGENT_ROLES:

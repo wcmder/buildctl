@@ -193,10 +193,11 @@ def follow_up(meta, previous, feedback, *, missing_execution=False):
     if missing_execution or facts.uncertain:
         return "validate"
     text = follow_up_text(feedback)
-    # Avoid interpreting a negated instruction as an affirmative routing keyword.
-    if re.search(r"\b(do not|don['’]t|never|no|avoid|skip|without)\b", text):
-        return "plan"
-    if re.search(r"https?://|\b(new evidence|new sources?|new logs?|research|investigate|documentation)\b", text):
+    # Match research cues after excluding directly negated cues.
+    research = r"https?://|\b(new evidence|new sources?|new logs?|research|investigate|documentation)\b"
+    negated = r"\b(?:do not|don['’]t|never|no|avoid|skip|without)\s+(?:further\s+)?"
+    research_text = re.sub(negated + rf"(?:{research})[^,.;!?]*", "", text)
+    if re.search(research, research_text):
         return "research"
     if re.search(r"\b(plan|replan|requirements?|scope|architecture|design|criteria|instead)\b", text):
         return "plan"
@@ -305,17 +306,17 @@ def execution_decision(meta, evidence, state, manual_attempts):
     return ExecutionDecision("execute", identity=identity)
 
 
-def progress_key(data, facts):
+def progress_key(data, facts, identity):
     # A proposed next check is not a new observation.
     observations = {
         name: {key: value for key, value in item.items() if key != "retry_check"}
         for name, item in facts.validation.get("criteria", data["criteria"]).items()
     }
-    state = [observations, facts.checkout, facts.execution]
+    state = [observations, identity, facts.execution]
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
-def analyze_history(facts, data, key, gap):
+def analyze_history(facts, data, key, gap, identity, identity_field):
     """Count all attempts, comparing only reviews since the last manual follow-up."""
     requested = data["outcome"]
     targeted = requested in DIRECT_RETRIES
@@ -338,7 +339,7 @@ def analyze_history(facts, data, key, gap):
             continue
         if not targeted and data.get("failure") != prior.get("failure"):
             continue
-        if prior.get("checkout_sha256") == facts.checkout:
+        if prior.get(identity_field) == identity:
             repeats += 1
         if repeats >= 3:
             outcome, reason = "BLOCKED", "Repeated reviews left the same criteria unresolved. Supply new input."
@@ -377,7 +378,9 @@ def validation_actions(facts, data):
 
 def decide(meta, facts, data, *, followup=None):
     requested = data["outcome"]
-    key = progress_key(data, facts)
+    identity_field = "solution_sha256" if meta.get("solution_only") else "checkout_sha256"
+    identity = facts.validation.get(identity_field) if meta.get("solution_only") else facts.checkout
+    key = progress_key(data, facts, identity)
     gap = unresolved(data)
     actions = validation_actions(facts, data) if requested in {"VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"} else {}
     binding = {}
@@ -392,13 +395,10 @@ def decide(meta, facts, data, *, followup=None):
     if actions:
         route_request = "VALIDATION_REQUIRED"
         gap = sorted(set(gap).union(actions))
-    outcome, reason, counts = analyze_history(facts, dict(data, outcome=route_request), key, gap)
+    outcome, reason, counts = analyze_history(facts, dict(data, outcome=route_request), key, gap, identity, identity_field)
     limit = meta["max_revisions"]
     proposed = outcome
     exhausted = outcome in REVISIONS and limit is not None and counts["automatic_revisions"] >= limit
-    if exhausted:
-        reason = f"Revision budget exhausted before {outcome}."
-        outcome = "BLOCKED"
     action = data.get("next_action")
     expected = data.get("expected_outcome")
     if outcome == "BLOCKED" and facts.uncertain:
@@ -429,6 +429,18 @@ def decide(meta, facts, data, *, followup=None):
         action = data["prerequisite"]
     else:
         reason = "; ".join(f"{k}: {data['criteria'][k]['evidence']}" for k in gap) or reason
+    if exhausted:
+        binding["proposed_instructions"] = dict(next_action=action or reason, expected_outcome=expected)
+        reason = f"Revision budget exhausted before {outcome}."
+        outcome = "BLOCKED"
+        action = "Await user input."
+        expected = "New input resolves the blocker or clarifies how to proceed."
+        if facts.uncertain:
+            reason = "Execution outcome is partial or uncertain after readback."
+            action = "Resolve pending operations and provide new evidence for read-only validation."
+            expected = "Independent readback establishes the operation's effect and whether anything remains pending."
+    if meta.get("solution_only"):
+        binding["solution_sha256"] = identity
     return save(facts.directory, "routing", outcome, requested=requested, route_request=route_request,
                 proposed=proposed, failure=data.get("failure"),
                 unresolved=gap, reason=reason, next_action=action or reason, expected_outcome=expected,

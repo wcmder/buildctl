@@ -111,9 +111,28 @@ class Routing(unittest.TestCase):
 
     def test_negated_follow_up_does_not_request_research(self):
         for text in ("Do not research, change the plan", "Don’t investigate this",
-                     "Skip research", "No new evidence, revise the design"):
+                     "Skip research", "Do not investigate the documentation",
+                     "No new evidence, revise the design"):
             with self.subTest(text=text):
                 self.assertEqual(routing.follow_up(self.live, self.first, text), "plan")
+
+    def test_research_with_negative_constraints(self):
+        for text in ("Investigate why there are no logs",
+                     "Investigate provider PKI without changing authentication",
+                     "Do not repeat the previous work. Investigate staging."):
+            with self.subTest(text=text):
+                self.assertEqual(routing.follow_up(self.live, self.first, text), "research")
+
+    def test_solution_progress_uses_validated_draft_fingerprint(self):
+        meta = dict(self.live, solution_only=True)
+        item = {"status": "FAIL", "evidence": "The draft needs correction"}
+        data = dict(outcome="CHANGES_REQUESTED", failure="implementation", criteria={"x": item})
+        for number, fingerprint in enumerate(("a", "b", "c", "d", "d"), 1):
+            folder = self.run / "attempts" / str(number)
+            folder.mkdir(exist_ok=True)
+            save(folder, "validate", "FAIL", solution_sha256=fingerprint * 64, criteria={"x": item})
+            route = routing.decide(meta, ReviewEvidence(folder), data)
+            self.assertEqual(route["outcome"], "CHANGES_REQUESTED" if number < 5 else "RESEARCH_REQUIRED")
 
     def test_repair_after_validation_retry_recognizes_original_draft(self):
         save(self.second, "retry", "VALIDATION_REQUIRED", build_attempt=1)

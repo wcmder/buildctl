@@ -51,6 +51,17 @@ class Workflow(unittest.TestCase):
         if stage == "followup":
             self.assertTrue(kwargs["offline"])
             self.assertFalse(kwargs["allow_network"])
+            if directory.name.startswith("feedback-"):
+                feedback = (directory / "request.md").read_text()
+                stage = routing.follow_up(workflow.load_run(self.run_dir), directory.parent, feedback)
+                decisions = {"research": "DEEPER_RESEARCH", "plan": "ALTERNATIVE_APPROACH",
+                             "build": "REPAIR_IMPLEMENTATION", "validate": "ADDITIONAL_VALIDATION"}
+                choice = getattr(self, "feedback_decision", decisions[stage])
+                answer = (f"{choice}\nThe user supplied new instructions.\nSee the saved request."
+                          "\nNext action: Inspect the requested fixture."
+                          "\nExpected outcome: Identify the source of the discrepancy.")
+                (directory / "followup.pending.md").write_text(answer)
+                return answer
             self.followups.append(prompt)
             answer = next(self.followup_answers) if hasattr(self, "followup_answers") else (
                 "GOAL_SATISFIED\nThe goal is addressed.\nreview.md confirms the requested result.")
@@ -2077,7 +2088,7 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         cli.initialize(self.args, self.run_dir)
         self.assertEqual(self.execute("research", "READY", "draft", "UNVERIFIED", "VALIDATION_REQUIRED",
                                       "UNVERIFIED", "VALIDATION_REQUIRED", "new evidence", "READY",
-                                      "revised draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
+                                      "draft", "UNVERIFIED", "VALIDATION_REQUIRED"), 1)
         route = json.loads((self.run_dir / "attempts/2/routing.json").read_text())
         self.assertEqual(route["outcome"], "RESEARCH_REQUIRED")
         final = json.loads((self.run_dir / "attempts/3/routing.json").read_text())
@@ -2447,6 +2458,29 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         collect.assert_not_called()
         self.assertIn("exit 4", err.getvalue())
         self.assertIn(str(index), err.getvalue())
+
+    def test_manual_resume_uses_followup_agent_route(self):
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        self.feedback_decision = "DEEPER_RESEARCH"
+        with patch.object(workflow, "prompt_multiline", side_effect=[
+                "Extend the existing plan without changing authentication", ""]):
+            self.assertEqual(self.execute("new sources", "BLOCKED", interactive=True), 1)
+        following = self.run_dir / "attempts/2"
+        marker = routing.record(following, "follow-up")
+        self.assertEqual(marker["next_stage"], "research")
+        self.assertIn("DEEPER_RESEARCH", (following / "feedback-assessment.md").read_text())
+        self.assertEqual(self.roles, ["research", "plan", "research", "plan"])
+
+    def test_manual_resume_rejects_ineligible_agent_route(self):
+        cli.initialize(self.args, self.run_dir)
+        self.assertEqual(self.execute("sources", "BLOCKED"), 1)
+        self.feedback_decision = "EXECUTION_REQUIRED"
+        with patch.object(workflow, "prompt_multiline", return_value="Deploy the revision"):
+            with self.assertRaisesRegex(ValueError, "agent report must begin"):
+                self.execute(interactive=True)
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("blocked", 1))
+        self.assertFalse((self.run_dir / "attempts/2").exists())
 
     def test_interrupt_at_follow_up_keeps_terminal_checkpoint(self):
         cli.initialize(self.args, self.run_dir)
@@ -2839,7 +2873,19 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 else:
                     self.execute(resume_revisions=20, resume_timeout=123)
             self.assertEqual(workflow.load_run(self.run_dir), dict(original, max_revisions=20))
-        self.assertEqual(self.execute("PASS", "PASS\nDone"), 0)
+        prompts_seen = []
+        original_agent = self.fake_agent
+
+        def capture(workspace, evidence, stage, prompt, *args, **kwargs):
+            if stage == "validate":
+                prompts_seen.append(prompt)
+            return original_agent(workspace, evidence, stage, prompt, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", capture):
+            self.assertEqual(self.execute("PASS", "PASS\nDone"), 0)
+        self.assertEqual(len(prompts_seen), 1)
+        self.assertIn("Use proposed_instructions", prompts_seen[0])
+        self.assertNotIn("Read the effective outcome", prompts_seen[0])
         self.assertEqual(self.execute(), 0)
         self.assertEqual(self.roles, ["research", "plan", "build", "validate", "review", "validate", "review"])
 
