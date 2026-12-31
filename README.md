@@ -463,6 +463,13 @@ SQLite records which attempt produced the current research and plan. Later agent
 
 ### Files under `staging/attempts/<number>/`
 
+Open `<stage>.log` to read agent messages, commands, multiline output, exit codes and file changes.
+Use `<stage>.jsonl` for the corresponding redacted events, one JSON value per line.
+These pairs cover research, plan, build, execute, validate, review and summary.
+From the attempt directory, use `tail -f build.log` to follow a running Codex build.
+Private gateway logs are saved when the stage ends. Repeated stages move both files together
+under `history/`. Older logs keep their original format. Check and collector logs remain plain text.
+
 | File or folder | Purpose |
 | --- | --- |
 | `research.md`, `research.log`, `research.json` | Research findings, transcript and outcome for the producing attempt. |

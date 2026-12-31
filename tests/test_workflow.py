@@ -602,7 +602,14 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             for _ in range(2):
                 report = runner.agent(self.source, self.root, "review", "inspect", None, 10, attempt=1)
                 self.assertNotIn("hidden", report)
-                self.assertNotIn("hidden", (self.root / "review.log").read_text())
+                transcript = (self.root / "review.log").read_text()
+                records = (self.root / "review.jsonl").read_text()
+                self.assertIn("[COMMAND]\ntool --token [REDACTED]", transcript)
+                self.assertEqual(json.loads(records)["type"], "item.started")
+                self.assertNotIn("hidden", transcript + records)
+        archived, = self.root.glob("history/*/review.log")
+        self.assertEqual(archived.read_text(), transcript)
+        self.assertEqual(archived.with_suffix(".jsonl").read_text(), records)
         self.assertFalse((self.root / "review.md").exists())
         self.assertEqual(len(list(self.root.glob("history/*/review.pending.md"))), 1)
 

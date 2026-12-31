@@ -1,5 +1,6 @@
 """Subprocess boundaries for Git and the Codex agent runner."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from io import StringIO
 import json
@@ -13,12 +14,13 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirectory, TemporaryFile
-from threading import Event, Thread
+from threading import Event
 from uuid import uuid4
 
 from . import gateway, windows_runtime
 from .processes import run_command
 from .terminal import visible, warn
+from .transcript import render
 
 
 def sensitive_name(name):
@@ -45,7 +47,7 @@ def redact_event(line):
     try:
         event = json.loads(line)
     except ValueError:
-        return redact(line)
+        return json.dumps({"type": "diagnostic", "text": redact(line.rstrip("\r\n"))}) + "\n"
 
     def clean(value):
         if isinstance(value, dict):
@@ -148,17 +150,17 @@ def print_command(command, label):
     print(prefix + command_preview(command, budget), flush=True)
 
 
-def show_command_events(events, stage, attempt, run_id=None):
+def show_command_events(events, stage, attempt, run_id, transcript, records, started, *, final=False):
     while True:
         offset = events.tell()
         line = events.readline()
-        if not line.endswith(b"\n"):
+        if not line or (not final and not line.endswith(b"\n")):
             events.seek(offset)
             return
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
+        record = redact_event(line.decode("utf-8", errors="replace"))
+        records.write(record)
+        event = json.loads(record)
+        render(event, transcript, started)
         item = event.get("item") if isinstance(event, dict) else None
         if not isinstance(item, dict) or item.get("type") != "command_execution":
             continue
@@ -203,7 +205,8 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
     # Only the workflow can promote a validated Reviewer response to review.md.
     answer = evidence / ("review.pending.md" if stage == "review" else f"{stage}.md")
     log_path = evidence / f"{stage}.log"
-    previous = [answer, log_path]
+    records_path = evidence / f"{stage}.jsonl"
+    previous = [answer, log_path, records_path]
     # Executor already has a newly committed UNKNOWN marker for safe readback.
     if stage != "execute":
         previous.append(evidence / f"{stage}.json")
@@ -248,11 +251,16 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
                         save_gateway_artifact(answer, StringIO(report))
                         gateway.logger.debug("Saved %s report", stage)
                 finally:
-                    try:
-                        gateway.logger.debug("Saving %s stage log", stage)
-                        save_gateway_artifact(log_path, log)
-                    except OSError as error:
-                        warn(f"Could not save {log_path}: {error}")
+                    with SpooledTemporaryFile(mode="w+", encoding="utf-8", max_size=1024 * 1024) as transcript:
+                        log.seek(0)
+                        started = set()
+                        for line in log:
+                            render(json.loads(line), transcript, started)
+                        for path, stream in ((log_path, transcript), (records_path, log)):
+                            try:
+                                save_gateway_artifact(path, stream)
+                            except OSError as error:
+                                warn(f"Could not save {path}: {error}")
             return report.strip()
         command = [
             codex_executable(), "--ask-for-approval", "never", "exec", "--ignore-user-config",
@@ -287,29 +295,31 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
             archive_existing(evidence, previous)
         finished = Event()
 
-        def report_progress():
-            with raw_path.open("rb") as events:
-                while not finished.wait(0.25):
-                    show_command_events(events, stage, attempt, run_id)
-                show_command_events(events, stage, attempt, run_id)
-
-        progress = Thread(target=report_progress, daemon=True)
+        started = set()
         raw_path.touch()
-        progress.start()
-        try:
-            with raw_path.open("wb") as log:
-                run_command(
-                    command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
-                    cwd=workspace, check=True, timeout=timeout,
-                )
-        finally:
-            finished.set()
-            progress.join()
-            with raw_path.open(encoding="utf-8", errors="replace") as raw, log_path.open("w", encoding="utf-8") as output:
-                for line in raw:
-                    output.write(redact_event(line))
-            if stage != "summary" and raw_answer.exists():
-                answer.write_text(redact(raw_answer.read_text(encoding="utf-8")), encoding="utf-8")
+        with raw_path.open("rb") as events, log_path.open("x", encoding="utf-8", buffering=1) as transcript, \
+                records_path.open("x", encoding="utf-8", buffering=1) as records:
+            def drain(final=False):
+                show_command_events(events, stage, attempt, run_id, transcript, records, started, final=final)
+
+            def report_progress():
+                while not finished.wait(0.25):
+                    drain()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                progress = pool.submit(report_progress)
+                try:
+                    with raw_path.open("wb") as log:
+                        run_command(
+                            command, input=redact(prompt).encode(), stdout=log, stderr=subprocess.STDOUT,
+                            cwd=workspace, check=True, timeout=timeout,
+                        )
+                finally:
+                    finished.set()
+                    progress.result()
+                    drain(final=True)
+                    if stage != "summary" and raw_answer.exists():
+                        answer.write_text(redact(raw_answer.read_text(encoding="utf-8")), encoding="utf-8")
         # Raw summary JSON is private to the agent call until the workflow validates it.
         result = redact(raw_answer.read_text(encoding="utf-8")).strip() if stage == "summary" else answer.read_text(encoding="utf-8").strip()
     if not result:

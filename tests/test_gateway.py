@@ -320,7 +320,8 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(result, report)
             self.assertEqual((self.root / "research.md").read_text(), report)
             if failures == 1:
-                self.assertEqual(json.loads((self.root / "research.log").read_text())["text"], report)
+                self.assertEqual((self.root / "research.log").read_text(), f"[AGENT]\n{report}\n\n")
+                self.assertEqual(json.loads((self.root / "research.jsonl").read_text())["text"], report)
             else:
                 self.assertIn("Could not save", errors.getvalue())
                 self.assertFalse((self.root / "research.log").exists())

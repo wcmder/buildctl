@@ -133,7 +133,8 @@ def prepare_stage(meta, evidence, stage):
     pending = []
     if stage == "review":
         pending = [RunLayout.from_attempt(evidence).attempt(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
-                   evidence / "review.md", evidence / "review.pending.md", evidence / "review.log"]
+                   evidence / "review.md", evidence / "review.pending.md", evidence / "review.log",
+                   evidence / "review.jsonl"]
         if meta["solution_only"]:
             snapshot = RunLayout.recommendation(evidence)
             pending.extend((snapshot, snapshot.with_suffix(".md.tmp")))

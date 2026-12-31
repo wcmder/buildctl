@@ -504,8 +504,10 @@ def run(name, model, prompt, timeout, workspace, sandbox, path, log, redact, pre
                     result = {"error": "Remove credentials from the public request"}
                 else:
                     result = web.lookup(tool_name, value, remaining())
-                event = {"tool": tool_name, argument: redact(value), "error": result.get("error")}
-                print(redact(json.dumps(event)), file=log, flush=True)
+                error = result.get("error")
+                event = {"tool": tool_name, argument: redact(value),
+                         "error": redact(str(error)) if error is not None else None}
+                print(json.dumps(event), file=log, flush=True)
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": json.dumps({"untrusted_web_evidence": redact(json.dumps(result))})})
                 continue
