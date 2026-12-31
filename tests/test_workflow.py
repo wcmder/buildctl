@@ -301,6 +301,22 @@ class Workflow(unittest.TestCase):
         summary = prompts.summary_prompt(self.run_dir, meta, evidence, "complete", 1, "PASS", "")
         self.assertIn("Exclude prohibited checks from Outstanding", summary)
 
+    def test_investigation_and_solution_fingerprint_guidance(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        meta = workflow.load_run(self.run_dir)
+        evidence = self.run_dir / "attempts/1"
+        evidence.mkdir(parents=True, exist_ok=True)
+        research = prompts.prompt_for("research", self.run_dir, meta, 1, evidence)
+        self.assertIn("Lead the investigation", research)
+        self.assertIn("evidence and key findings in the research report", research)
+        for stage in ("validate", "review"):
+            with self.subTest(stage=stage):
+                prompt = prompts.prompt_for(stage, self.run_dir, meta, 1, evidence)
+                self.assertIn("build.md and the entire artifacts tree together", prompt)
+                self.assertIn("A SHA-256 for one deliverable may legitimately differ", prompt)
+                self.assertIn("buildctl.verification.solution_digest", prompt)
+
     def test_target_and_validator(self):
         self.args.solution_only = True
         for target in (None, "  ", "unknown"):

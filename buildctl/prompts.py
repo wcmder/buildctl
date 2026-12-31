@@ -14,7 +14,7 @@ from .handoffs import AGENT_OUTCOMES
 
 STAGES = {
     "execute": "Run the verified checkout code on the selected target. First inspect current state, pending tasks and prior execution reports, including interrupted attempts. Never repeat completed writes. If state or authorization is uncertain, stop and report UNKNOWN. Limit writes to the goal. Record sanitized requests, responses and task results. Use RETRYABLE only for a transient failure with evidence that no change was applied and no operation is pending. Use UNKNOWN for uncertain or partial effects. Before any retry, reconcile current state and prior attempts. Never repeat a successful operation.",
-    "research": "Identify relevant sources, implementation entry points, and open questions. Cite paths and API versions.",
+    "research": "Lead the investigation. Inspect relevant primary sources and implementation entry points. For diagnosis, collect permitted read-only evidence, trace the observed failure, compare working and failing cases when available, and document confirmed findings, competing explanations, and the next decisive check. Cite exact sources and versions. Put the evidence and key findings in the research report so later roles can use them.",
     "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Explain any blocker.",
     "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
     "validate": "Independently test the proposed solution using available evidence. Record commands, outcomes, and what remains unverified. Save any experiment files in your scratch directory.",
@@ -114,6 +114,7 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
         if stage in {"validate", "review"}:
             build = solution_build_dir(evidence)
             lines.append(f"Read the Builder draft at {build / 'build.md'} and inspect the original files in {build / 'artifacts'}. Mark criteria for missing or incorrect deliverables as FAIL.")
+            lines.append("Buildctl's top-level solution_sha256 in validate.json fingerprints build.md and the entire artifacts tree together. A SHA-256 for one deliverable may legitimately differ. Compare a file hash only with evidence for that same file. If checking the whole-solution fingerprint, use buildctl.verification.solution_digest on the Builder attempt directory identified above. Buildctl independently checks this fingerprint before accepting Review.")
         if stage == "build":
             lines.append(f"Write all deliverable files under {evidence / 'artifacts'}. Include a complete set even on revisions.")
     if stage in {"research", "validate"} and meta["check_mode"] == "live":
@@ -180,7 +181,13 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
     if stage == "validate" and (evidence / "execute.json").is_file():
         lines.append(f"Read {evidence / 'execute.json'} and any execute.md, retry.json, reuse.json or reconciliation.json. Check current target state independently.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
-    lines.append("When diagnosing a failure, trace the exact error to generated output and its source, compare working equivalents, and distinguish hypotheses from demonstrated causes. Reproduce a suspected correction in scratch space with relevant input cases, and retain commands, sanitized inputs, outputs, and results in the attempt report. Never install a vendor-file correction without explicit authorization in the goal.")
+    if stage == "research":
+        lines.append("For failure investigations, retain sanitized commands, observations, and source locations in the research report. Do not draft or edit the final deliverables.")
+    elif stage in {"plan", "build"}:
+        lines.append("Use the research findings as the basis for the plan or deliverable. Identify material evidence gaps for more research. Distinguish hypotheses from demonstrated causes.")
+    elif stage in {"validate", "review"}:
+        lines.append("Independently check the decisive claims and distinguish new observations from earlier findings. Send material gaps requiring further investigation to Researcher through the review workflow.")
+    lines.append("Never install a vendor-file correction without explicit authorization in the goal.")
     lines.extend(instructions(stage, plan))
     lines.append(f"Checkout: {checkout}. Source configuration root: {meta['source']}. Attempt: {evidence}. Read existing stage reports and JSON outcomes there. Inspect earlier attempts in {layout.attempts} for recurring failures.")
     if stage == "build" and not solution_only:

@@ -115,7 +115,7 @@ Workspace agent shells get a read-only `git` command. Inspection commands such a
 
 | Stage | Role | What it reads and does | What it hands off |
 | --- | --- | --- | --- |
-| **Research** | Researcher | Inspects available sources and references for relevant source files, API versions, and open questions. With `--live-check`, it can gather evidence through authorized read-only API calls, public web sources, SSH, and other available tools. It can save sanitized findings in a local scratch directory. With `--read-only-check`, it works offline. | `research.md` gives the later agents the source evidence and questions to resolve. |
+| **Research** | Researcher | Leads the investigation. Traces observed failures to primary evidence and records confirmed findings, competing explanations, and the next decisive check. With `--live-check`, it can gather evidence through authorized read-only API calls, public web sources, SSH, and other available tools. It can save sanitized findings in a local scratch directory. With `--read-only-check`, it works offline. | `research.md` gives the later agents the source evidence and questions to resolve. |
 | **Plan** | Planner | Reads `research.md`, staged evidence and any checkout in a read-only sandbox. Defines requirements, acceptance criteria, and verification steps. | `plan.md` starts with `READY` to proceed to Build. `BLOCKED` identifies a missing prerequisite. `plan.json` stores the acceptance criteria for a ready plan. |
 | **Build** | Builder | In solution mode, drafts the recommendation and creates deliverables offline in `artifacts/`. In implementation mode, edits and tests the checkout locally and leaves changes unstaged. On retries, reads prior check logs or review findings. | `build.md` contains the draft and artifact paths or the implementation report. |
 | **Collect** | Runner | The runner invokes configured evidence collectors when the workflow calls for a collection step. Collectors have read-only filesystem access, with network access disabled in offline mode. | Collector results and failures are available under the attempt's `evidence/` directory. |
@@ -131,6 +131,8 @@ For workspace runs, the runner gathers configured before-evidence when entering 
 Terminal stage headings are green. Blue command prefixes show the role, attempt and run ID. Command previews fit the terminal width. Stage logs retain commands and captured output with best-effort credential filtering. Check and collector JSON indexes record arguments and log paths. Use `buildctl diff RUN_ID` to export a captured patch.
 
 ## Review and retries
+
+For solution runs, the top-level `solution_sha256` in `validate.json` fingerprints the Builder draft and the entire artifact tree together. An individual deliverable SHA-256 verifies that file only. Buildctl checks the overall fingerprint before accepting Review.
 
 Both backends stage Reviewer output in `review.pending.md`. The workflow checks the current evidence, verdict and report structure, records the effective route, then atomically renames the staged file to `review.md`. Rejected responses remain unpublished. When Review restarts, the runner archives the previous response and supporting records under `history/`. If publication was interrupted, resume follows the last committed SQLite checkpoint. The runner writes the recommendation to `solution.md.tmp` and renames it to `solution.md` only after the write succeeds. A repeated Review archives any partial temporary file.
 
