@@ -82,6 +82,8 @@ Builder edits the checkout offline. Verify always runs offline. Only Executor ma
 
 Builder labels local checks as preliminary and identifies the attempt, command, checkout and launcher. Distinguish fixture and sandbox setup errors from assertion failures. Runner Verify owns the manifest result. A failed sandbox preflight stops before manifest dispatch. Record the source attempt, launcher, status, exit code or sanitized error and log path per check in `checks.json`. A recognized final unittest footer may supply additional counts. Keep check exit codes authoritative and never infer passing test counts from a failed suite.
 
+Parent Git commands use an allowlisted environment, ignore global and system Git configuration, and disable hooks and filesystem monitors. Only the runner selects the temporary snapshot index. Before checking worktree status or staging any snapshot, inspect effective local configuration including included files. Stop on a clean or process filter definition, even when no current file selects it. Use the same snapshot policy for verification, comparison, retry and resume. Disable external diff and text conversion for patch creation and final comparison. Never edit operator Git configuration to enforce this policy.
+
 ### Solution-only
 
 With a checkout, runs follow Researcher → Planner → Builder → Validator → Collect → Reviewer. Standalone runs skip Collect.

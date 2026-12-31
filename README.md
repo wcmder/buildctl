@@ -430,6 +430,8 @@ Broken links, links outside the checkout, links into Git metadata and special fi
 
 ## Work directly in the Versa checkout
 
+Parent Git operations ignore global and system Git settings and disable hooks and filesystem monitors. A local clean or process filter, including one in an included config file, stops in-place status checks and snapshots. Use `--isolated` with a checkout that works without those filters. Repositories that depend on conversions such as Git LFS may contain pointer files in the isolated checkout. Check the resulting patch before applying it. buildctl leaves your Git settings unchanged.
+
 Use `buildctl run --workspace ../sdn/versa --in-place` to edit and verify directly in the Versa checkout. You can watch the changes from your existing Versa editor as the builder works. Start with a clean working tree and index at the current Versa `HEAD`. Run from the `buildctl` directory, or set `--state-dir` to a path outside Versa.
 
 Builder edits remain in the Versa working tree after completion or interruption. Use `git -C ../sdn/versa status` to see the working tree and `buildctl diff RUN_ID` to export the captured patch after verification. Keep the checkout available to the run until it completes, including when resuming. The Versa manifest still runs the offline test suite in this mode.

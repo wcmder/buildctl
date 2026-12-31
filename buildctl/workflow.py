@@ -15,7 +15,7 @@ from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
 from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict, verification_routes
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, require_check_inputs, snapshot, stage_diagnostic, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, require_check_inputs, require_filter_free_checkout, snapshot, stage_diagnostic, stage_label, verify
 from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import CheckoutIdentity, checkout_digest, matches_verification, solution_digest, verified_identity
@@ -38,6 +38,7 @@ STAGE_PROGRESS = {
 
 
 def workspace_has_changes(workspace):
+    require_filter_free_checkout(workspace)
     return bool(git(workspace, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
 
 
@@ -291,7 +292,7 @@ def verify_checkout(layout, meta, workspace, evidence, state, manual_attempts):
     attempt = state.attempt
     runtime = checkout_digest(workspace)
     tree = snapshot(workspace, index)
-    patch = git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree)
+    patch = git(workspace, "diff", "--binary", "--no-ext-diff", "--no-textconv", meta["revision"], tree)
     (evidence / "patch.diff").write_bytes(patch)
     passed = verify(
         workspace, Path(meta["source"]), evidence, meta["project"]["checks"],
@@ -411,7 +412,7 @@ def commit_review(layout, meta, workspace, evidence, report, manual_attempts, pl
         accepted = recommendation_path.read_bytes()
         if not solution_only:
             tree = verified_identity(evidence).tree
-            if accepted != git(workspace, "diff", "--binary", "--no-ext-diff", meta["revision"], tree):
+            if accepted != git(workspace, "diff", "--binary", "--no-ext-diff", "--no-textconv", meta["revision"], tree):
                 raise ValueError("Staged patch differs from the verified checkout. Restore patch.diff before resuming.")
         checkpoint(state_path, "complete", attempt, str(layout.solution if solution_only else layout.patch),
                    route_digest=digest, artifact_digest=publication.artifact_digest(accepted, fingerprint))

@@ -126,19 +126,36 @@ def filtered_log(path):
         yield raw
 
 
-def git(cwd, *args, env=None):
-    return subprocess.check_output(
-        ["git", "-C", str(cwd), *args], env=env, stderr=subprocess.PIPE
-    )
+def git(cwd, *args, index=None):
+    """Run parent Git with a fixed helper policy, independent of agent settings."""
+    keys = ("PATH", "SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP", "TMPDIR",
+            "LANG", "LC_ALL", "LC_CTYPE", "GIT_CEILING_DIRECTORIES")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    command = ["git", "-C", str(cwd), "-c", "core.fsmonitor=false",
+               "-c", f"core.hooksPath={os.devnull}"]
+    return subprocess.check_output([*command, *args], env=env, stderr=subprocess.PIPE)
+
+
+def require_filter_free_checkout(workspace):
+    """Git has no blanket switch to disable all named clean/process drivers."""
+    names = git(workspace, "config", "--includes", "--null", "--name-only", "--list")
+    for name in names.lower().split(b"\0"):
+        if name.startswith(b"filter.") and name.endswith((b".clean", b".process")):
+            raise ValueError("Parent Git cannot inspect a checkout with local clean or process filters. "
+                             "Use --isolated with a filter-free checkout.")
 
 
 def snapshot(workspace, index):
     """Capture the proposed patch without changing the checkout's index."""
-    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    require_filter_free_checkout(workspace)
     index.unlink(missing_ok=True)
-    git(workspace, "read-tree", "HEAD", env=env)
-    git(workspace, "add", "-A", env=env)
-    return git(workspace, "write-tree", env=env).decode().strip()
+    git(workspace, "read-tree", "HEAD", index=index)
+    git(workspace, "add", "-A", index=index)
+    return git(workspace, "write-tree", index=index).decode().strip()
 
 
 def codex_executable():
