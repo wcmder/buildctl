@@ -83,7 +83,11 @@ def state_detail(run, stage, attempt, detail):
     if detail == "planner reported a blocker in plan.md":
         artifact = evidence / "plan.md"
         detail = "planner reported a blocker"
-    elif detail == routing.EXECUTION_HOLD:
+    elif detail in (
+        routing.EXECUTION_HOLD,
+        # Earlier format-11 checkpoints persisted this wording.
+        "Bare retry does not authorize live execution. Provide explicit instructions.",
+    ):
         artifact = evidence / "verify.json"
     else:
         artifact = evidence / ("followup.md" if record(evidence, "routing").get("followup") else "review.md")

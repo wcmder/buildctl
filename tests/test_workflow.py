@@ -2865,6 +2865,79 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
             for decision in decisions)
         return ("sources", "READY", "draft", "PASS", "PASS\nApproved recommendation")
 
+    def test_followup_dispatch_matrix(self):
+        self.write_manifest(passing=True)
+        routes = {
+            "GOAL_SATISFIED": ("PASS", "complete"),
+            "DEEPER_RESEARCH": ("RESEARCH_REQUIRED", "research"),
+            "ALTERNATIVE_APPROACH": ("PLAN_REQUIRED", "plan"),
+            "ADDITIONAL_VALIDATION": ("VALIDATION_REQUIRED", "validate"),
+            "EXTERNAL_DEPENDENCY": ("BLOCKED", "blocked"),
+        }
+        for mode, intermediate in (
+            ("offline", ()),
+            ("live", ("execute", "validate")),
+            ("workspace", ("validate",)),
+            ("standalone", ("validate",)),
+        ):
+            self.args.check_mode = "live" if mode == "live" else "read-only"
+            self.args.solution_only = mode in {"workspace", "standalone"}
+            self.args.workspace = None if mode == "standalone" else self.source
+            self.args.in_place = mode != "standalone"
+            self.args.target = "lab" if mode == "live" else None
+            for decision, (outcome, destination) in routes.items():
+                with self.subTest(mode=mode, decision=decision):
+                    self.run_dir = self.root / f"{mode}-{decision}" / "staging"
+                    cli.initialize(self.args, self.run_dir)
+                    self.roles.clear()
+                    self.followups.clear()
+                    brief = "" if destination == "complete" else (
+                        "\nNext action: Compare fixture inputs."
+                        "\nExpected outcome: The source of the discrepancy is identified."
+                    )
+                    self.followup_answers = iter([
+                        decision + "\nCompared the result with the goal.\nSee review.md." + brief
+                    ])
+                    roles = ["research", "plan", "build", *intermediate, "review"]
+                    answers = ["sources", "READY", "built"]
+                    answers += ["SUCCEEDED" if stage == "execute" else "PASS" for stage in intermediate]
+                    answers.append("PASS\nApproved recommendation")
+                    first = self.run_dir / "attempts/1"
+                    state_path = self.run_dir / "state.sqlite"
+                    eligible = mode != "offline" or destination != "validate"
+                    if not eligible:
+                        with self.assertRaisesRegex(ValueError, "GOAL_SATISFIED"):
+                            self.execute(*answers)
+                        self.assertEqual(workflow.read_state(state_path)[:2], ("followup", 1))
+                        for name in ("followup.md", "followup.json", "routing.json"):
+                            self.assertFalse((first / name).exists())
+                    elif destination in {"complete", "blocked"}:
+                        self.assertEqual(self.execute(*answers), int(destination == "blocked"))
+                        self.assertEqual(workflow.read_state(state_path)[:2], (destination, 1))
+                        self.assertEqual(routing.record(first, "summary")["status"], destination.upper())
+                        if destination == "complete" and self.args.solution_only:
+                            self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(),
+                                             "Approved recommendation")
+                    else:
+                        # Exhaust the scripted responses at the first successor dispatch.
+                        with self.assertRaises(StopIteration):
+                            self.execute(*answers)
+                        roles.append(destination)
+                        self.assertEqual(workflow.read_state(state_path)[:2], (destination, 2))
+                    self.assertEqual(self.roles, roles)
+                    self.assertEqual(len(self.followups), 1)
+                    self.assertEqual(routing.record(first, "review")["outcome"], "PASS")
+                    self.assertFalse((first / "follow-up.json").exists())
+                    if eligible:
+                        route = routing.record(first, "routing")
+                        self.assertEqual((route["requested"], route["route_request"], route["outcome"]),
+                                         ("PASS", outcome, outcome))
+                        self.assertEqual(route["followup"], decision)
+                        self.assertEqual(route["next_stage"], destination)
+                        self.assertEqual(routing.record(first, "followup")["outcome"], decision)
+                        if destination == "complete":
+                            self.assertIsNone(route["failure"])
+
     def test_followup_research_preserves_approval_and_budget(self):
         initial = self.followup_case("DEEPER_RESEARCH", "GOAL_SATISFIED", limit=0)
         self.assertEqual(self.execute(*initial), 1)
@@ -2996,3 +3069,25 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         self.assertEqual(self.roles.count("review"), 1)
         self.assertEqual(len(self.followups), 2)
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/followup.md")))
+
+    def test_followup_interrupted_after_route_commit_publishes_without_dispatch(self):
+        initial = self.followup_case("GOAL_SATISFIED")
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, *args, **kwargs):
+            checkpoint(path, stage, *args, **kwargs)
+            if stage == "complete":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute(*initial)
+        state_path = self.run_dir / "state.sqlite"
+        self.assertEqual(workflow.read_state(state_path)[:2], ("complete", 1))
+        recommendation = self.run_dir.parent / "solution.md"
+        self.assertFalse(recommendation.exists())
+        self.roles.clear()
+        self.followups.clear()
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles, [])
+        self.assertEqual(self.followups, [])
+        self.assertEqual(recommendation.read_text().strip(), "Approved recommendation")

@@ -1,6 +1,6 @@
 """Failure paths exercised without live services or user-owned run state."""
 
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from buildctl import cli, evidence, prompts, runner, storage, workflow
+from buildctl import cli, evidence, prompts, routing, runner, storage, workflow
 from buildctl.layout import RunLayout
 
 
@@ -86,6 +86,41 @@ class ErrorHandling(unittest.TestCase):
                         agent.assert_not_called()
             self.layout.state.unlink()
             storage.initialize_state(self.layout.state)
+
+    def test_status_resolves_legacy_and_current_execution_holds(self):
+        meta = dict(self.meta, standalone=False, solution_only=False, in_place=True,
+                    check_mode="live", target="fixture", revision="0" * 40,
+                    project={"checks": [{"name": "fixture", "argv": [sys.executable, "-V"]}]})
+        self.layout.metadata.write_text(json.dumps(meta))
+        verify = self.folder / "verify.json"
+        verify.write_text('{"stage":"verify","outcome":"PASS"}')
+        storage.checkpoint(self.layout.state, "verify", 1)
+        storage.checkpoint(self.layout.state, "blocked", 1, routing.EXECUTION_HOLD)
+        argv = ["buildctl", "--state-dir", str(self.root), "status", self.layout.run_id]
+        for detail in ("Bare retry does not authorize live execution. Provide explicit instructions.",
+                       routing.EXECUTION_HOLD):
+            with self.subTest(detail=detail):
+                with closing(sqlite3.connect(self.layout.state)) as db, db:
+                    db.execute("UPDATE state SET detail = ?", (detail,))
+                before = self.layout.state.read_bytes()
+                with patch.object(sys, "argv", argv), patch.object(workflow, "agent") as agent, \
+                        redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(cli.main(), 0)
+                agent.assert_not_called()
+                self.assertIn("attempts/1/verify.json", stdout.getvalue().replace("\\", "/"))
+                self.assertNotIn("review.md", stdout.getvalue())
+                self.assertEqual(self.layout.state.read_bytes(), before)
+
+    def test_blocker_details_point_to_the_producing_report(self):
+        for detail, followup, artifact in (
+            ("planner reported a blocker in plan.md", False, "plan.md"),
+            ("reviewer reported a blocker", False, "review.md"),
+            ("follow-up reported a blocker", True, "followup.md"),
+        ):
+            with self.subTest(artifact=artifact):
+                (self.folder / "routing.json").write_text(json.dumps({"followup": followup}))
+                result = workflow.state_detail(self.run, "blocked", 1, detail)
+                self.assertEqual(result.splitlines()[-1].strip(), str(self.folder / artifact))
 
     def test_invalid_evidence_identifies_file(self):
         for name, raw in (("publication", "[]"), ("publication", "{"), ("publication", '{"entries":[]}'),
