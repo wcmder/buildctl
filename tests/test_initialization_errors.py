@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,8 @@ class InitializationErrors(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.state = self.root / "custom state"
+        self.source = self.root / "source"
+        self.source.mkdir()
         self.manifest = self.root / "fixture.toml"
         self.manifest.write_text('name="fixture"\n')
         self.execute = self.enterContext(patch.object(cli, "execute", return_value=0))
@@ -45,20 +48,44 @@ class InitializationErrors(unittest.TestCase):
             self.assertIn("--workspace", err.getvalue())
 
     def test_git_ref_and_non_repository(self):
-        for directory, ref in ((self.root, "HEAD"), (Path.cwd(), "fixture-missing-ref")):
-            message = self.invoke("--workspace", str(directory), "--ref", ref)
-            self.assertIn(str(directory), message)
+        non_repository = self.root / "non-repository"
+        non_repository.mkdir()
+        with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.root)}):
+            message = self.invoke("--workspace", str(non_repository), "--ref", "HEAD")
+        self.assertIn("not a git repository", message.lower())
+        self.assertIn(str(non_repository), message)
+        self.assertIn("HEAD", message)
+        self.assertNotIn("for evidence", message)
+        self.assertFalse(self.state.exists())
+
+        ref = "fixture-missing-ref"
+        error = subprocess.CalledProcessError(128, ["git"], stderr=b"fatal: Needed a single revision")
+        with patch.object(cli, "git", side_effect=error) as git:
+            message = self.invoke("--workspace", str(self.source), "--ref", ref)
+            git.assert_called_once_with(self.source, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+            self.assertIn(str(self.source), message)
             self.assertIn(ref, message)
+            self.assertIn("Needed a single revision", message)
             self.assertNotIn("for evidence", message)
             self.assertFalse(self.state.exists())
 
     def test_missing_inputs_leave_no_run(self):
         for manifest, flags in (("", ["--skill", str(self.root / "absent")]),
                                 ('references=["absent"]', []),
-                                ('required_reading=["absent"]', ["--workspace", ".", "--in-place"])):
+                                ('required_reading=["absent"]', ["--workspace", str(self.source), "--in-place"])):
             self.manifest.write_text(manifest)
-            self.assertIn("absent", self.invoke(*flags))
+            with patch.object(cli, "git", side_effect=[b"abc", os.fsencode(self.source), b"abc"]):
+                self.assertIn("absent", self.invoke(*flags))
             self.assertFalse(self.state.exists())
+        self.execute.assert_not_called()
+
+    def test_state_inside_source_is_rejected_before_run_creation(self):
+        self.state = self.source / "custom state"
+        with patch.object(cli, "git", return_value=b"abc"):
+            message = self.invoke("--workspace", str(self.source))
+        self.assertIn("use a state directory outside the source checkout", message)
+        self.assertIn("No run directory was created", message)
+        self.assertFalse(self.state.exists())
         self.execute.assert_not_called()
 
     def test_late_failure_preserves_partial_run(self):
@@ -100,7 +127,7 @@ class InitializationErrors(unittest.TestCase):
     def test_clone_failure_does_not_advertise_resume(self):
         error = subprocess.CalledProcessError(128, ["git"], stderr=b"fatal: clone failed")
         with patch.object(cli, "git", side_effect=[b"abc", error]):
-            message = self.invoke("--workspace", ".")
+            message = self.invoke("--workspace", str(self.source))
         self.assertIn("clone failed", message)
         self.assertIn("cannot be resumed", message)
         self.assertNotIn("for evidence", message)
@@ -108,7 +135,7 @@ class InitializationErrors(unittest.TestCase):
 
     def test_toml_dates_identify_nested_field_before_creation(self):
         self.manifest.write_text('[[extra]]\nupdated = 2026-01-01\n')
-        message = self.invoke("--workspace", ".", "--in-place")
+        message = self.invoke("--workspace", str(self.source), "--in-place")
         self.assertIn("extra[0].updated", message)
         self.assertIn(str(self.manifest), message)
         self.assertFalse(self.state.exists())

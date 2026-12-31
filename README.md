@@ -352,6 +352,8 @@ Before resuming or committing a follow-up, buildctl checks the routing decisions
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
+Reviewer must give a failure class on line 3 and a specific next action with its expected result on line 4 for every revision or `BLOCKED` verdict. Missing, blank or placeholder actions stop Review before routing. See the [Reviewer report formats](docs/workflow.md#reviewer-report-formats).
+
 Recoverable validation gaps and Reviewer findings that resolve previously unverified criteria go back to Validator for independent confirmation. Retries share the revision budget and loop detection. Advisory work can finish with documented limitations when a capability is unavailable.
 
 Checks explicitly prohibited by the goal or project are excluded from validation. Required outcomes still need evidence from permitted checks. See the [workflow guide](docs/workflow.md).

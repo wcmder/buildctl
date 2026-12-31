@@ -149,9 +149,21 @@ Planner returns `READY` or `BLOCKED`. For a ready plan, Validator and Reviewer e
 | `PLAN_REQUIRED` | The design or acceptance criteria need revision | Planner |
 | `RESEARCH_REQUIRED` | A new source or investigation could resolve the issue | Researcher, then Planner |
 | `BLOCKED` | A mandatory prerequisite is unavailable or execution is uncertain | Await input |
-| `VALIDATION_INCOMPLETE` | A useful advisory result has an external validation gap | Complete with the gap flagged in `solution.md` |
+| `VALIDATION_INCOMPLETE` | A useful advisory result has an external gap and no further check or confirmation is due | Complete with the gap flagged in `solution.md` |
 
 For example, a missing diagram connector goes back to Builder for repair. A missing check of an existing connector goes back to Validator. An incorrect network design goes to Planner. A disputed technical assumption that needs new documentation goes to Researcher.
+
+### Reviewer report formats
+
+Put the verdict alone on line 1 and the criterion assessments as one JSON object on line 2. The remaining lines depend on the verdict.
+
+| Verdict | Line 3 | Line 4 | From line 5 |
+| --- | --- | --- | --- |
+| `PASS` | Begin the assessment and any required recommendation | Continue as needed | Continue as needed |
+| `BLOCKED` or any revision | One of `implementation`, `design`, `vendor`, `environment`, `evidence` | Specific next action and expected result | Supporting detail as needed |
+| `VALIDATION_INCOMPLETE` | `Prerequisite:` with the missing input | `Retry limitation:` with the reason another attempt cannot help | Recommendation and limitations |
+
+A missing or blank action on line 4, or a placeholder such as `N/A` or `TBD`, stops Review before a route is saved. Instructions on line 5 cannot substitute for line 4.
 
 ### Retry limits and evidence reuse
 
@@ -179,7 +191,7 @@ When no actionable check remains, document unavailable capabilities and their im
 
 For design work, separate future deployment prerequisites from acceptance criteria unless the goal explicitly requires deployment proof. Use `VALIDATION_INCOMPLETE` only for solution-only advice after achievable checks are exhausted. Confirmed failures rule it out. If missing proof prevents answering the goal, use `BLOCKED`.
 
-Reviewer supplies `Prerequisite:` and `Retry limitation:` on lines 3 and 4, then explains the recommendation, assumptions, evidence gaps and next checks. If Reviewer independently completes a pending check, `review.json` preserves the original `validator_unverified` evidence. The overall verdict stays incomplete. The CLI flags the limitation and exits successfully.
+Reviewer supplies `Prerequisite:` and `Retry limitation:` on lines 3 and 4, then explains the recommendation, assumptions, evidence gaps and next checks. If Reviewer independently completes a pending check, `review.json` preserves the original `validator_unverified` evidence. Changing a criterion from `UNVERIFIED` to `PASS` requests fresh independent validation. The requested verdict remains in `review.json`, while `routing.json` records the effective outcome after loop detection and budget checks. Only an effective `VALIDATION_INCOMPLETE` finishes with a limitation and a successful CLI exit.
 
 ## Follow-ups and resume
 

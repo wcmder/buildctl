@@ -92,6 +92,8 @@ def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution
         if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
             if len(lines) < 3 or lines[2] not in ("implementation", "design", "vendor", "environment", "evidence"):
                 raise ValueError("expected failure class on line 3")
+            if len(lines) < 4 or lines[3].strip().casefold() in {"", "none", "n/a", "unknown", "tbd"}:
+                raise ValueError("expected a specific next action and expected result on line 4")
             fields["failure"] = lines[2]
     return save(evidence, stage, outcome, **fields)
 

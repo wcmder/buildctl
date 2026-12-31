@@ -67,6 +67,7 @@ class Workflow(unittest.TestCase):
             answer = outcome + "\n" + json.dumps({"resource": {"status": status, "evidence": "test fixture"}})
             if stage == "review" and outcome not in {"PASS", "VALIDATION_INCOMPLETE"}:
                 answer += "\nimplementation"
+                body = body or "Restore the missing resource and verify it passes the planned check."
             if outcome == "VALIDATION_INCOMPLETE":
                 answer += "\nPrerequisite: authorized fabric\nRetry limitation: no live access"
             answer += "\n" + body

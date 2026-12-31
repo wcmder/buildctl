@@ -81,3 +81,22 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(lines[-1].endswith(", ".join(allowed) + "."))
                 for route, guidance in prompts.REVIEW_GUIDANCE.items():
                     self.assertEqual(guidance in lines, route in allowed)
+
+    def test_revision_and_blocker_require_action_before_routing(self):
+        for verdict in ("BLOCKED", *routing.REVISIONS):
+            save(self.folder, "execute", "RETRYABLE" if verdict == "EXECUTION_REQUIRED" else "SUCCEEDED")
+            report = verdict + '\r\n{"x":{"status":"FAIL","evidence":"missing"}}\r\nimplementation'
+            for suffix in ("", "\r\n", "\r\n \t\r\nLater explanation", "\r\nN/A"):
+                with self.subTest(verdict=verdict, suffix=suffix):
+                    with self.assertRaisesRegex(ValueError, "next action.*line 4"):
+                        workflow.review_decision(self.live, self.run, self.folder, report + suffix)
+                    for name in ("review.json", "routing.json"):
+                        self.assertFalse((self.folder / name).exists())
+
+    def test_review_format_depends_on_verdict(self):
+        self.assertNotIn("Continue with Markdown on line 3", " ".join(prompts.instructions("review", self.run)))
+        self.assertIn("Continue with Markdown on line 3", " ".join(prompts.instructions("validate", self.run)))
+        lines = prompts.review_instructions(dict(self.live, solution_only=True), self.folder)
+        self.assertTrue(any("For PASS" in line and "line 3" in line for line in lines))
+        self.assertTrue(any("line 4" in line and "next action" in line for line in lines))
+        self.assertTrue(any("Retry limitation:" in line and "line 5" in line for line in lines))

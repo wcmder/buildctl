@@ -31,7 +31,9 @@ def instructions(stage, plan):
     if stage == "plan":
         lines.append('On READY put a nonempty JSON list of acceptance criteria on line 2, e.g. ["Resource exists"]. Keep unchanged criteria stable across revisions. Include dependencies, verification, safe retries and recovery.')
     if stage in {"validate", "review"}:
-        lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass. Continue with Markdown on line 3.')
+        lines.append('Line 2 must be one raw JSON object keyed by every exact criterion in plan.json. Each value is {"status":"PASS","evidence":"specific observation and source"}. Use PASS, FAIL or UNVERIFIED per criterion. PASS requires all criteria to pass.')
+        if stage == "validate":
+            lines.append("Continue with Markdown on line 3.")
         if plan is not None:
             lines.append(f"Read {plan / 'plan.json'}.")
     return lines
@@ -47,7 +49,7 @@ REVIEW_GUIDANCE = {
     "VALIDATION_INCOMPLETE": (
         "Use VALIDATION_INCOMPLETE only for useful advice after achievable checks are exhausted. "
         "Write Prerequisite: <missing external input or authorization> on line 3 and "
-        "Retry limitation: <why another attempt cannot resolve it> on line 4, then the recommendation. "
+        "Retry limitation: <why another attempt cannot resolve it> on line 4, then start the recommendation on line 5. "
         "Keep unresolved criteria UNVERIFIED. Document unavailable capabilities and any explicit exclusions separately. If missing proof prevents "
         "answering the actual goal, use BLOCKED."
     ),
@@ -64,6 +66,8 @@ def review_instructions(meta, evidence):
         "(implementation, design, vendor, environment, evidence). On line 4 describe the specific next action and expected result.",
         "Require a reproduction supporting any claimed root cause and evidence that the correction resolves the failing cases.",
     ]
+    if "PASS" in allowed:
+        lines.append("For PASS, start the Markdown assessment on line 3.")
     if solution:
         lines.append(f"Read the independent validation report at {evidence / 'validate.md'}. Never claim deployment success.")
         if "PASS" in allowed or "VALIDATION_INCOMPLETE" in allowed:
