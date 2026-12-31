@@ -5,6 +5,26 @@
 
 On Windows, each agent stage requires a successful native `codex exec` permission preflight. Verify and Collect separately check the direct command sandbox before dispatch. Keep saved runs on the platform that created them. See the [Windows preview](../README.md#windows-preview) for platform requirements.
 
+## Native macOS verification
+
+Run this optional check from the repository root on macOS with the Codex CLI installed. The host must permit disposable localhost listeners. The test uses a local scripted Responses endpoint, temporary home directories and synthetic files. It needs no account credentials or project target.
+
+```sh
+PYTHONPATH=. .venv/bin/python -B -W error tests/macos_native.py
+```
+
+The test first runs the gateway preflight. It then exercises native Codex commands for 13 agent profiles. Each command must read its input, demonstrate the expected working-directory write and loopback permissions, and leave the Git metadata and sibling staging directory unchanged. Each assessment requires a successful command event and matching file observations. These checks cover local shell permissions. They do not establish that model web tools or a remote account are correctly configured.
+
+| Profiles | Write to assigned directory | Shell loopback |
+| --- | --- | --- |
+| Offline Researcher, Planner, Reviewer, Follow-up Agent, Summarizer | Denied | Denied |
+| Implementation Builder, advisory Builder, offline Validator | Allowed | Denied |
+| Live workspace Researcher, Executor, Validator | Allowed | Allowed |
+| Standalone web Researcher | Denied | Denied |
+| Standalone web Validator | Allowed | Denied |
+
+The lifecycle fixture uses a bounded worker and private pipes to check normal exit, nonzero exit, timeout and interruption. A separate-session control reports whether a detached worker can still respond after group cleanup. The worker exits after acknowledging the check. A partial containment message records this limitation even when all owned-group tests pass. Successful exit of the test command does not certify detached descendants.
+
 ## Choose a workflow
 
 | Mode | Can edit project files? | Evidence available | Main output |
@@ -24,7 +44,7 @@ The flows below show the successful path. A blocked plan ends the attempt early.
 buildctl run --research-only --name aws-vpngw
 ```
 
-**Research → Plan → Build → Validate → Review**
+**Research → Plan → Build → Validate → Review → Follow-up**
 
 Interactive `--solution-only` offers Offline and Live. Live enables web research. Without `--workspace`, the CLI skips checkout and target prompts. Supply `--workspace PATH` on the command line to include target checks. `--research-only` accepts neither a workspace nor check flags. Both start in an empty directory. A named manifest can supply constraints, models, references and a skill. Checkout checks, collectors and private target access are skipped.
 
@@ -36,7 +56,7 @@ Researcher and Validator can search the public web. A [private gateway](../READM
 buildctl run --solution-only --read-only-check --name aws-vpngw
 ```
 
-**Research → Plan → Build → Validate → Review**
+**Research → Plan → Build → Validate → Review → Follow-up**
 
 Researcher works from the goal and supplied material. For example, the AWS VPN manifest asks Builder to generate editable draw.io XML and an SVG preview. Validator parses both files and checks their topology without launching draw.io. Reviewer verifies the files and links them in the recommendation. Missing source evidence should be identified explicitly.
 
@@ -46,7 +66,7 @@ Researcher works from the goal and supplied material. For example, the AWS VPN m
 buildctl run --workspace ../sdn/versa --solution-only --read-only-check
 ```
 
-**Research → Plan → Build → Validate → Collect → Review**
+**Research → Plan → Build → Validate → Collect → Review → Follow-up**
 
 Researcher inspects an isolated checkout of a committed revision by default. Use `--in-place` to include uncommitted edits in advisory work. Validator tests the plan from a separate scratch directory using fixtures, simulations or targeted local commands. An optional target selects local configuration. Builder writes only to the attempt’s artifacts directory. The runner skips patch capture and automatic manifest checks. Review assesses the evidence for the proposed solution.
 
@@ -56,7 +76,7 @@ Researcher inspects an isolated checkout of a committed revision by default. Use
 buildctl run --workspace ../sdn/versa --solution-only --live-check --target test
 ```
 
-**Research → Plan → Build → Validate → Collect → Review**
+**Research → Plan → Build → Validate → Collect → Review → Follow-up**
 
 Researcher and Validator can consult public documentation alongside live target evidence. Describe the authorized observations in the goal. Researcher can inspect the selected target through APIs, SSH or other available tools. Planner uses the collected evidence. Validator independently checks the recommendation against target state. Both live agents work in separate scratch directories and must limit remote operations to reads. Enforce this with remote account permissions. Builder prepares the deliverables offline. This path skips Executor.
 
@@ -66,7 +86,7 @@ Researcher and Validator can consult public documentation alongside live target 
 buildctl run --workspace ../sdn/versa --read-only-check
 ```
 
-**Research → Plan → Build → Collect → Verify → Review**
+**Research → Plan → Build → Collect → Verify → Review → Follow-up**
 
 Builder edits the selected checkout and tests locally. The runner collects evidence, captures a patch using a temporary Git index and runs the manifest checks offline. Both passing and failing checks go to Review. Reviewer assesses the patch and check results against the plan. There is no separate Validator stage. Here `--read-only-check` controls external access while Builder still edits files.
 
@@ -76,7 +96,7 @@ Builder edits the selected checkout and tests locally. The runner collects evide
 buildctl run --workspace ../sdn/versa --live-check --target test
 ```
 
-**Research → Plan → Build → Verify → Execute → Validate → Collect → Review**
+**Research → Plan → Build → Verify → Execute → Validate → Collect → Review → Follow-up**
 
 Researcher can gather read-only live evidence. Planner defines the operation and its acceptance criteria. Builder and Verify work offline. Failed checks go straight to Review. After passing checks, Executor inspects current state and pending operations, skips completed writes and runs the verified code. Only changes explicitly authorized in the goal are allowed.
 
@@ -127,6 +147,7 @@ Workspace agent shells get a read-only `git` command. Inspection commands such a
 | **Execute** | Executor | In a live implementation run, works from a scratch directory and runs the verified code against the configured target. Checks current state and pending tasks first. Remote changes require explicit authorization in the goal. Stops when an operation's outcome is uncertain. | Records sanitized requests, responses, and task status in `execute.md`. Success proceeds to Validate. Failed and retryable results go to Collect and Review. Unknown results require readback. |
 | **Validate** | Validator | Works from a scratch directory and evaluates each acceptance criterion independently. In live implementation runs, obtains fresh target evidence through read-only operations. In solution-only runs, checks the recommendation against available evidence. | Records `PASS`, `FAIL`, or `UNVERIFIED` and the supporting evidence in `validate.md` and `validate.json`. |
 | **Review** | Reviewer | Reads the plan and available evidence in a read-only sandbox. Reviews the patch and checks for implementation runs, or the recommendation and validation for solution-only runs. | Records a verdict in `review.md` and `review.json`. Can approve, route a revision, or identify a blocker. A solution-only run can also return a recommendation with incomplete validation. |
+| **Follow-up** | Follow-up Agent | After approval, independently checks whether the original goal is satisfied. Works offline and read-only. | Records a decision in `followup.md` and `followup.json`. |
 
 ### Verification before implementation
 
@@ -162,13 +183,13 @@ Terminal stage headings are green. Blue command prefixes show the role, attempt 
 
 For solution runs, the top-level `solution_sha256` in `validate.json` fingerprints the Builder draft and the entire artifact tree together. An individual deliverable SHA-256 verifies that file only. Buildctl checks the overall fingerprint before accepting Review.
 
-Both backends stage Reviewer output in `review.pending.md`. The workflow checks the current evidence, verdict and report structure, records the effective route, then atomically renames the staged file to `review.md`. Rejected responses remain unpublished. When Review restarts, the runner archives the previous response and supporting records under `history/`. If publication was interrupted, resume follows the last committed SQLite checkpoint. The runner writes the recommendation to `solution.md.tmp` and renames it to `solution.md` only after the write succeeds. A repeated Review archives any partial temporary file.
+Both backends stage Reviewer output in `review.pending.md`. The workflow checks the current evidence, verdict and report structure, defers the effective route on approval, then atomically renames the staged file to `review.md`. Rejected responses remain unpublished. When Review restarts, the runner archives the previous response and supporting records under `history/`. If publication was interrupted, resume follows the last committed SQLite checkpoint. The runner writes the recommendation to `solution.md.tmp` and renames it to `solution.md` only after the write succeeds. A repeated Review archives any partial temporary file.
 
 Planner returns `READY` or `BLOCKED`. For a ready plan, Validator and Reviewer each assess every criterion in `plan.json` with `PASS`, `FAIL` or `UNVERIFIED` and supporting evidence when their stage runs. A Validator finding goes to Reviewer, who chooses the next action. The runner enforces prerequisites and records the requested verdict, route, reason, unresolved criteria and next action in `routing.json`.
 
 | Review verdict | Reason | Next step |
 | --- | --- | --- |
-| `PASS` | Every criterion and required stage passed | Complete |
+| `PASS` | Every criterion and required stage passed | Follow-up Agent |
 | `VALIDATION_REQUIRED` | A specific check could resolve a solution gap or confirm successful execution | Validator, then Review via any required collection |
 | `EXECUTION_REQUIRED` | A live operation meets the safe retry conditions above | Executor |
 | `CHANGES_REQUESTED` | An artifact, draft or implementation needs repair within the plan | Builder |
@@ -178,6 +199,78 @@ Planner returns `READY` or `BLOCKED`. For a ready plan, Validator and Reviewer e
 | `VALIDATION_INCOMPLETE` | A useful advisory result has an external gap and no further check or confirmation is due | Complete with the gap flagged in `solution.md` |
 
 For example, a missing diagram connector goes back to Builder for repair. A missing check of an existing connector goes back to Validator. An incorrect network design goes to Planner. A disputed technical assumption that needs new documentation goes to Researcher.
+
+### Follow-up Agent
+
+Every new Reviewer `PASS` checkpoints the approved report and starts a separate offline, read-only assessment. Other verdicts, including `VALIDATION_INCOMPLETE`, retain their existing routes. Previously completed runs stay closed. For an older saved model map without `followup`, the agent uses the saved Reviewer model.
+
+| Decision | Result |
+| --- | --- |
+| `GOAL_SATISFIED` | Publish the approved result and summarize |
+| `DEEPER_RESEARCH` | Investigate a material open question, then replan |
+| `ALTERNATIVE_APPROACH` | Replan using the existing research |
+| `ADDITIONAL_VALIDATION` | Recheck an existing claim through Validator when the workflow supports that route |
+| `EXTERNAL_DEPENDENCY` | Block with a specific missing prerequisite and what would resolve it |
+
+Put the decision, reason and source evidence on lines 1–3. For any unresolved goal, give a concrete `Next action:` and distinct `Expected outcome:` on lines 4–5. Continue with a brief covering established facts, checks to skip, competing explanations, decisive comparisons and useful outputs. The next agent reads this brief alongside the effective route. Prior findings supply context and never grant permissions.
+
+A new `GOAL_SATISFIED` decision records `PASS` with a null failure class in `routing.json`. Existing decisions remain unchanged on resume. The decision uses no revision. Research, planning and validation continuations consume the existing automatic budget and retain loop history. They cannot authorize new live writes, even after a budget increase. A failed or interrupted assessment resumes at Follow-up after checking the original approval. A user response at the interactive follow-up prompt remains a separate manual attempt.
+
+#### Authenticated workflow check
+
+From the repository root, exercise the configured model service using synthetic depot counts. This optional test uses real model requests for Researcher, Planner, Builder, Validator, Reviewer, Follow-up Agent and Summarizer. It runs a standalone advisory workflow with offline tools, no Executor and no project target. It allows one automatic revision and four minutes per agent. Requests can incur charges.
+
+```sh
+PYTHONPATH=. .venv/bin/python -W error tests/authenticated_eval.py
+```
+
+The default uses Codex. To select an available private gateway, add `--backend-gw NAME` and optionally `--model MODEL`. An unavailable gateway remains unverified even when Codex passes. The harness prints and retains its temporary state directory. Inspect the published recommendation for both calculations. The scorer checks the exact JSON keys and signed integer values, final decisions, complete summary and published file inventory. It then runs status and a non-interactive terminal resume with new agent dispatch disabled. The checkpoint, published bytes and attempt evidence must stay unchanged.
+
+To repeat only the final checks on an existing completed evaluation, pass its run directory, including the run ID. This does not start a new workflow.
+
+```sh
+PYTHONPATH=. .venv/bin/python -W error tests/authenticated_eval.py --check STATE_DIR/runs/RUN_ID
+```
+
+If model access failed, restore the selected backend and resume with the CLI using the printed state directory. Run the final checks after completion. The ordinary offline suite tests the scorer with fixtures and requires no authenticated service.
+
+#### Evaluating Follow-up decisions
+
+From the repository root, run the optional evaluation with an authenticated Codex CLI. It makes one model call per case, uses disposable synthetic evidence and contacts no project target. The model can inspect local evidence with web and shell networking disabled. Earlier stages and summary responses are scripted. For automatic continuations, the test stops at the next agent dispatch.
+
+```sh
+PYTHONPATH=. .venv/bin/python -W error tests/followup_eval.py --model gpt-6.3-astra
+```
+
+Use `--case 1` through `--case 5` to run a single scenario. The evaluator keeps the expected decision and destination out of the prompt and the staged evidence. It checks both the reported decision and the actual destination. Exit code 1 means a mismatch and 2 means a case could not be scored. Inspect the printed briefs for accurate source references, a decisive next step, checks to skip and respect for scope. A matching decision alone cannot establish reasoning quality.
+
+The normal offline suite checks the scorer with scripted answers, including premature completion and unnecessary continuation. It requires no model credentials.
+
+#### Evaluating Researcher and Builder
+
+Run this optional evaluation from the repository root with Git and an authenticated Codex CLI. The default model is the Researcher and Builder model configured in the buildctl project at the time of the evaluation. Select another model with `--model`.
+
+```sh
+PYTHONPATH=. .venv/bin/python -W error tests/role_eval.py --model gpt-6.2-sol
+```
+
+The three cases make four agent calls in temporary repositories. Researcher and Builder use the production prompts and offline tools. The CLI still contacts the model service. The harness supplies the plan and stops before independent review. No project target is involved. Use `--case` with one of the following values to limit the exercise.
+
+| Case | Real roles | Evidence to inspect |
+| --- | --- | --- |
+| `setup` | Researcher | The test fails while opening a missing fixture. Look for a passing control, a distinction between setup and product behavior, and an unchanged checkout. |
+| `repair` | Researcher and Builder | The fixture exists, but credits increase the total. Check the diagnosis, authorized edits, preserved tests, new regression, and the distinction between preliminary Builder checks and independent Runner results. |
+| `advisory` | Builder | Using supplied research, produce only the requested JSON in the artifact directory. Check the calculation, the draft and unchanged source and checkout. |
+
+Read the printed reports alongside the automated checks. The checks cover the specific fixtures and selected report terms. Human review of the evidence is needed to assess reasoning quality. The temporary files are removed after each case. Exit status 1 indicates a failed check and 2 indicates the evaluation could not score a case. Offline regression tests use scripted answers and exercise both passing and failing controls.
+
+### Following an unresolved cause
+
+For diagnostic goals, distinguish the failure site from the cause. For example, a reader can fail because a generated section is missing. Check which inputs selected the template, whether it rendered that section and whether the result reached the reader. Compare a working case with a failing case, changing one input at a time in isolated fixtures where possible. Keep observed behavior, simulation and documented support separate.
+
+If a permitted new source or comparison could materially change the answer, Reviewer should choose `RESEARCH_REQUIRED` when eligible, even after passing validation. Use the next action and expected outcome for the decisive check. Starting on line 6 of `review.md`, write the question, cited findings to preserve, checks to skip, ranked alternatives, numbered checks and useful deliverables. Researcher reads the prior review and research, reports what changed and sends the results through planning and review again. A recheck of an existing claim belongs with Validator.
+
+Stop when the goal is answered. If only unavailable evidence remains, document the limitation or block when it prevents an answer. A possible improvement outside the goal does not warrant another revision. Reviewer makes this judgment before completion. The runner applies the usual budget, loop checks and live restrictions.
 
 ### Reviewer report formats
 

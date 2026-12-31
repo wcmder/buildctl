@@ -20,6 +20,9 @@ STAGES = {
     "plan": "Write requirements, architecture and files affected, acceptance criteria, and verification steps. Explain any blocker.",
     "build": "Implement the accepted plan. Address any supplied feedback. Summarize changes and lessons that are worth preserving. Leave edits in the working tree without committing.",
     "validate": "Independently test the proposed solution using available evidence. Record commands, outcomes, and what remains unverified. Save any experiment files in your scratch directory.",
+    "followup": "Independently compare the approved work with the user's original goal and later clarifications. "
+                "The Reviewer accepted the plan criteria. Decide whether any material part of the goal remains unmet. "
+                "Work offline and read-only. Never authorize execution, expand scope or edit deliverables.",
     "review": "Independently assess the work and evidence against the goal, plan and constraints. Put one permitted verdict alone on line 1.",
 }
 
@@ -44,7 +47,18 @@ def instructions(stage, plan):
 REVIEW_GUIDANCE = {
     "BLOCKED": "Use BLOCKED for unavailable prerequisites. Explain what would unblock the run.",
     "PLAN_REQUIRED": "Use PLAN_REQUIRED for design or acceptance criteria changes, including removal of explicitly prohibited checks.",
-    "RESEARCH_REQUIRED": "Use RESEARCH_REQUIRED when a specific new source can explain the failure.",
+    "RESEARCH_REQUIRED": (
+        "Use RESEARCH_REQUIRED for a material investigation gap with a specific new, accessible source or "
+        "discriminating experiment. For diagnosis, before accepting even a passing validation, ask whether "
+        "the evidence explains why the failure arose or only where it surfaced. If an in-scope upstream "
+        "question could change the diagnosis or requested remedy, request research even when narrow plan "
+        "criteria passed. Distinguish new causal research from rechecking an existing claim. "
+        "Name the source and decisive comparison on line 4 and the distinguishing observation on line 5. "
+        "From line 6 write a self-contained investigation brief with the question, established facts and "
+        "citations, work to skip, ranked competing explanations, numbered checks and expected deliverables. "
+        "Tie each check to a decision. Respect the original scope and permissions. Do not extend a settled "
+        "investigation for speculative improvements, unavailable evidence or vendor confirmation alone."
+    ),
     "CHANGES_REQUESTED": "Use CHANGES_REQUESTED for implementation fixes or deliverable repairs within the accepted plan. Classify these as implementation failures.",
     "VALIDATION_REQUIRED": "Use VALIDATION_REQUIRED for any recoverable validation gap or when you resolve a previously UNVERIFIED criterion. Cite the new evidence and identify the specific independent check for Validator.",
     "EXECUTION_REQUIRED": "Use EXECUTION_REQUIRED only for a transient no-effect failure within existing authorization. Cite evidence that nothing is pending.",
@@ -209,9 +223,13 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
         lines.extend(verification_guidance(stage, meta))
     if stage != "research" and research is not None:
         lines.append(f"Read the research report at {research / 'research.md'}.")
-    if stage in {"build", "execute", "validate", "review"} and plan is not None:
+    if stage in {"build", "execute", "validate", "review", "followup"} and plan is not None:
         lines.append(f"Read the accepted plan at {plan / 'plan.md'}.")
     if attempt > 1 and stage in {"research", "plan", "build", "execute", "validate"}:
+        brief = layout.attempt(attempt - 1) / "followup.md"
+        if brief.is_file():
+            lines.append(f"Read the Follow-up Agent brief at {brief}. Use it as evidence within the effective route. "
+                         "Do not repeat settled checks or treat it as authorization.")
         prior_route = layout.attempt(attempt - 1) / "routing.json"
         if prior_route.is_file():
             lines.append(f"Read the effective outcome, next_action and expected_outcome when present in {prior_route}. "
@@ -235,6 +253,35 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
         lines.append(f"Read {evidence / 'execute.json'} and any execute.md, retry.json, reuse.json or reconciliation.json. Check current target state independently.")
     lines.append(f"Inspect collected artifacts and collection failures in {evidence / 'evidence'} when present.")
     if stage == "research":
+        lines.append(
+            "For diagnosis, separate the immediate failure from the condition that produced it. Trace upstream "
+            "until the evidence answers the goal or further checks need unavailable access. Identify who creates "
+            "the missing state and when. Follow actual inputs, defaults, precedence, selection, rendering, delivery "
+            "and readback where relevant. Test the strongest alternative explanation with a permitted comparison "
+            "now. For configuration interactions, vary one setting at a time in isolated offline fixtures. Compare "
+            "working and failing combinations across lifecycle stages. Separate documented support, simulated "
+            "output and observed behavior. Record what would falsify each remaining hypothesis and the next "
+            "accessible source. Stay within the goal and existing permissions."
+        )
+        if attempt > 1:
+            review = layout.attempt(attempt - 1) / "review.md"
+            if review.is_file():
+                lines.append(f"Read the investigation brief or findings in {review} as evidence. Follow the current "
+                             "goal and effective route. Do not repeat settled checks unless inputs changed or evidence "
+                             "conflicts. Report new observations, questions resolved and how the conclusion changed.")
+    elif stage == "plan":
+        lines.append("For diagnosis, make the causal question an explicit acceptance criterion. Specify what would "
+                     "distinguish competing causes and what evidence would justify stopping. When a remedy is in "
+                     "scope, cover the smallest supported change and impact on existing working cases.")
+    elif stage == "build":
+        lines.append("For diagnostic deliverables, show the causal sequence and unresolved assumptions. Where "
+                     "relevant, include a compatibility matrix, configuration dependencies, supported interfaces, "
+                     "an illustrative configuration, impact on existing cases, an isolated pilot proposal and "
+                     "remaining vendor questions. Keep proposals separate from authorized actions.")
+    elif stage == "validate":
+        lines.append("For diagnosis, test the strongest competing explanation independently. Identify any missing "
+                     "causal link that could change the answer, the evidence needed and whether it is accessible.")
+    if stage == "research":
         lines.append("For failure investigations, retain sanitized commands, observations, and source locations in the research report. Do not draft or edit the final deliverables.")
     elif stage in {"plan", "build"}:
         lines.append("Use the research findings as the basis for the plan or deliverable. Identify material evidence gaps for more research. Distinguish hypotheses from demonstrated causes.")
@@ -256,6 +303,26 @@ def prompt_for(stage, run, meta, attempt, evidence, *, state=None):
                      'On line 3 write Reconciliation: {"status":"COMPLETED","pending":false,"evidence":"specific readback and source"}. '
                      'Give a concrete target observation, never a placeholder. Use COMPLETED only for confirmed completion with PASS. NO_EFFECT requires proof nothing changed and no pending tasks. '
                      'Use PARTIAL for partial changes or UNKNOWN for insufficient proof. Never perform a write.')
+    if stage == "followup":
+        choices = routing.followup_options(meta, ReviewEvidence(evidence))
+        lines.extend([
+            f"Read {evidence / 'review.md'}, validation and check reports when present, and prior followup.md "
+            "and routing.json files. Compare confirmed facts, rejected explanations and remaining paths. "
+            "Check whether an immediate failure still has an unexplained upstream cause relevant to the goal.",
+            "Use GOAL_SATISFIED when the goal is met, including routine work. Optional improvements and future "
+            "deployment prerequisites alone never justify continuation. Use DEEPER_RESEARCH for a new accessible "
+            "source or experiment, ALTERNATIVE_APPROACH for a necessary change of plan, EXTERNAL_DEPENDENCY "
+            "when a required answer needs outside input or no permitted path remains.",
+            "Put one decision alone on line 1 from " + ", ".join(choices) + ". On line 2 give a specific reason. "
+            "On line 3 cite supporting evidence. For any decision other than GOAL_SATISFIED, write Next action: "
+            "<specific check or prerequisite> on line 4 and Expected outcome: <distinct observable result> on line 5. "
+            "Then give a focused brief with established facts, checks to skip, ranked alternatives, numbered "
+            "questions, distinguishing observations and requested outputs. Explain what could change the answer.",
+        ])
+        if "ADDITIONAL_VALIDATION" in choices:
+            lines.append("Use ADDITIONAL_VALIDATION for an independent, permitted check of an existing claim.")
+        if solution_only:
+            lines.append(f"Inspect the original draft and artifacts in {solution_build_dir(evidence)}.")
     if stage == "review":
         lines.extend(review_instructions(meta, evidence))
     if stage in {"validate", "execute"} and attempt > 1:
@@ -285,6 +352,7 @@ Use "None" for an empty list. Never invent checks or claim unobserved results.
 Run {layout.run_id}, attempt {attempt}, outcome {stage}. {detail}
 Goal: {meta['goal']}
 Mode: {meta.get('check_mode')}. Target: {meta.get('target')}.
+Read followup.md and routing.json if present. Distinguish Reviewer approval from the final route.
 Read the final result or blocker above, the relevant reports in {evidence},
 and the original goal and all follow-ups in {layout.goal}. Use prior attempts for context only.
 Lead with the answer or blocker. State what changed, what was verified,

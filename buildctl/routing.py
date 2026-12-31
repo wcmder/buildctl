@@ -67,13 +67,39 @@ def validate_origin(folder, manual_attempts):
         raise ValueError(f"Missing or inconsistent follow-up marker in {path}")
 
 
+FOLLOWUP_ROUTES = {
+    "GOAL_SATISFIED": "PASS",
+    "DEEPER_RESEARCH": "RESEARCH_REQUIRED",
+    "ALTERNATIVE_APPROACH": "PLAN_REQUIRED",
+    "ADDITIONAL_VALIDATION": "VALIDATION_REQUIRED",
+    "EXTERNAL_DEPENDENCY": "BLOCKED",
+}
+
+
+def followup_options(meta, facts):
+    allowed = allowed_verdicts(meta, facts)
+    if "PASS" not in allowed:
+        raise ValueError("Follow-up requires evidence eligible for Reviewer PASS")
+    return [name for name, route in FOLLOWUP_ROUTES.items() if route in allowed]
+
+
+def report_digest(folder, role):
+    markdown = folder / f"{role}.md"
+    if markdown.is_symlink() or not markdown.is_file():
+        raise ValueError(f"Restore original evidence at {markdown}")
+    return route_digest([record(folder, role), hashlib.sha256(markdown.read_bytes()).hexdigest()])
+
+
 def consistent_request(route, review):
     requested = route["requested"]
     action = route["route_request"]
     proposed = route["proposed"]
     if not isinstance(review, dict) or review.get("outcome") != requested:
         return False
-    if action != requested and (requested, action) != ("VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"):
+    if "followup" in route:
+        if requested != "PASS" or not isinstance(route["followup"], str) or FOLLOWUP_ROUTES.get(route["followup"]) != action:
+            return False
+    elif action != requested and (requested, action) != ("VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"):
         return False
     if proposed == action or (action in REVISIONS and proposed == "BLOCKED"):
         return True
@@ -126,6 +152,11 @@ def validate_history(layout, attempt, stage, manual_attempts):
         if not isinstance(route, dict) or any(
                 route.get(key) not in outcomes for key in ("requested", "route_request", "proposed", "outcome")):
             raise ValueError(f"Missing or invalid routing decision in {path}")
+        if "followup" in route:
+            if (route.get("followup_digest") != report_digest(folder, "followup")
+                    or route.get("review_digest") != report_digest(folder, "review")
+                    or route["followup"] != record(folder, "followup").get("outcome")):
+                raise ValueError(f"Restore original review and followup evidence in {folder}")
         exhausted = route.get("budget_exhausted")
         outcome = route["outcome"]
         expected = ("PASS", "VALIDATION_INCOMPLETE") if stage == "complete" else ("BLOCKED",)
@@ -149,7 +180,7 @@ def damaged_execution(layout, number):
     return bool(latest and latest[0] == number and not matches_execution(layout.attempt(number), latest[1]))
 
 
-EXECUTION_HOLD = "Bare retry does not authorize live execution. Provide explicit instructions."
+EXECUTION_HOLD = "This continuation cannot authorize live execution. Provide explicit instructions."
 
 
 def follow_up_text(feedback):
@@ -225,7 +256,7 @@ def after_plan(meta, evidence, workspace, snapshot_tree, *, previous_plan, manua
     layout = RunLayout.from_attempt(evidence)
     previous = layout.attempt(int(evidence.name) - 1)
     route = record(previous, "routing")
-    if (route.get("requested") != "VALIDATION_REQUIRED" or followed_outcome(route) != "RESEARCH_REQUIRED"
+    if (route.get("route_request", route.get("requested")) != "VALIDATION_REQUIRED" or followed_outcome(route) != "RESEARCH_REQUIRED"
             or execution(previous) not in {"SUCCEEDED", "COMPLETED"}):
         return "build"
     if not matches_verification(workspace, previous, snapshot_tree()):
@@ -298,7 +329,7 @@ def analyze_history(facts, data, key, gap):
         manual += follow_up
         retries += retry
         followed = prior.get("outcome") if number + 1 in facts.manual_attempts else followed_outcome(prior)
-        escalations += followed == "RESEARCH_REQUIRED" and prior.get("requested") != "RESEARCH_REQUIRED"
+        escalations += followed == "RESEARCH_REQUIRED" and prior.get("route_request", prior.get("requested")) != "RESEARCH_REQUIRED"
         # Include the follow-up attempt itself, then count older attempts only.
         eligible = compare
         if follow_up:
@@ -344,12 +375,20 @@ def validation_actions(facts, data):
     return actions
 
 
-def decide(meta, facts, data):
+def decide(meta, facts, data, *, followup=None):
     requested = data["outcome"]
     key = progress_key(data, facts)
     gap = unresolved(data)
     actions = validation_actions(facts, data) if requested in {"VALIDATION_INCOMPLETE", "VALIDATION_REQUIRED"} else {}
+    binding = {}
     route_request = requested
+    if followup:
+        route_request = FOLLOWUP_ROUTES[followup["outcome"]]
+        binding = dict(followup=followup["outcome"], review_digest=report_digest(facts.directory, "review"),
+                       followup_digest=report_digest(facts.directory, "followup"))
+        data = dict(data, failure=None if route_request == "PASS" else "evidence",
+                    next_action=followup.get("next_action"),
+                    expected_outcome=followup.get("expected_outcome"))
     if actions:
         route_request = "VALIDATION_REQUIRED"
         gap = sorted(set(gap).union(actions))
@@ -373,6 +412,10 @@ def decide(meta, facts, data):
             action += "\n" + data["next_action"]
         if requested == "VALIDATION_INCOMPLETE":
             expected = "Validator independently confirms or refutes the cited findings for each flagged criterion."
+    elif followup and outcome == route_request:
+        reason = followup["reason"]
+        if outcome == "PASS":
+            action = "Complete the run."
     elif outcome != requested:
         if outcome == "BLOCKED":
             action = "Await user input."
@@ -391,7 +434,7 @@ def decide(meta, facts, data):
                 unresolved=gap, reason=reason, next_action=action or reason, expected_outcome=expected,
                 next_stage=review_destination(outcome),
                 budget_exhausted=exhausted, max_revisions=limit, progress_key=key,
-                checkout_sha256=facts.checkout, **counts)
+                checkout_sha256=facts.checkout, **binding, **counts)
 
 
 def after_execution(outcome):

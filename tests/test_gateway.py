@@ -65,7 +65,7 @@ class GatewayTest(unittest.TestCase):
             {"id": "tool1", "type": "function", "function": {"name": "shell",
              "arguments": json.dumps({"command": "pwd"})}}]}}]
         responses.extend({"finish_reason": "stop", "message": {"content": text}}
-                         for text in ["sources", 'READY\n["design"]', "draft", result, result, summary])
+                         for text in ["sources", 'READY\n["design"]', "draft", result, result, "GOAL_SATISFIED\nComplete advice\nreview.md", summary])
         argv = ["buildctl", "--state-dir", str(self.root), "run", "--solution-only",
                 "--backend-gw", "office", "--project", str(manifest), "--goal", "design", "--non-interactive"]
         with patch.object(sys, "argv", argv), patch.object(subprocess, "run", keychain), \
@@ -80,8 +80,8 @@ class GatewayTest(unittest.TestCase):
             response.read.side_effect = [json.dumps({"choices": [choice]}).encode() for choice in responses]
             self.assertEqual(cli.main(), 0)
             preflight.assert_called_once_with()
-            self.assertEqual(connection.request.call_count, 7)
-            expected = ["private", "private", "reasoning", "private", "private", "private", "fast"]
+            self.assertEqual(connection.request.call_count, 8)
+            expected = ["private", "private", "reasoning", "private", "private", "private", "private", "fast"]
             for request, model in zip(connection.request.call_args_list, expected, strict=True):
                 self.assertEqual(request.args, ("POST", "/v1/chat/completions"))
                 self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer " + token)

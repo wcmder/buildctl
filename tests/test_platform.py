@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import windows_native
+from agent_profiles import PROFILES
 from buildctl import codex_sandbox_fixture, gateway, git_read_only, runner, windows_runtime
 from buildctl.locking import run_lock
 from buildctl.processes import owned_process, run_command
@@ -34,6 +36,9 @@ class Platform(unittest.TestCase):
             blocked = run_command(command, timeout=10, capture_output=True)
             self.assertEqual(blocked.returncode, 1, blocked.stderr)
             self.assertIn(b"another process is already running", blocked.stdout)
+        run_command(command, timeout=10, capture_output=True, check=True)
+        with self.assertRaises(KeyboardInterrupt), run_lock(path, self.root):
+            raise KeyboardInterrupt
         run_command(command, timeout=10, capture_output=True, check=True)
 
     def test_native_command_preserves_arguments_and_bytes(self):
@@ -67,24 +72,38 @@ class Platform(unittest.TestCase):
         def respond(command, **_):
             Path(command[command.index("--output-last-message") + 1]).write_text("result", encoding="utf-8")
 
-        profiles = (("plan", False, False), ("build", True, False),
-                    ("validate", True, True), ("research", False, False))
-        for stage, writable, network in profiles:
-            with self.subTest(stage=stage), patch.object(sys, "platform", "win32"), \
+        for stage, writable, network, *variants in PROFILES:
+            mode = variants[0] if variants else "workspace"
+            with self.subTest(stage=stage, mode=mode, network=network), patch.object(sys, "platform", "win32"), \
                     patch.object(windows_runtime, "executable", return_value="git.exe"), \
                     patch.object(windows_runtime, "git_launcher"), \
                     patch.object(runner, "codex_executable", return_value="codex.exe"), \
                     patch.object(windows_runtime, "check_agent_sandbox") as preflight, \
                     patch.object(runner, "run_command", side_effect=respond) as workload:
                 self.assertEqual(runner.agent(
-                    self.root, self.root, stage, "", None, 1, attempt=1, allow_network=network, offline=not network,
+                    self.root, self.root, stage, "", None, 1, attempt=1, allow_network=network,
+                    standalone=mode == "standalone", artifact_build=mode == "artifact",
+                    offline=not network and mode != "standalone",
                 ), "result")
                 command = workload.call_args.args[0]
                 preflight.assert_called_once_with(command, writable=writable, network=network)
                 self.assertIn("workspace-write" if writable else "read-only", command)
                 self.assertIn(f"sandbox_workspace_write.network_access={str(network).lower()}", command)
-                if not network:
+                if not network and mode != "standalone":
                     self.assertIn('web_search="disabled"', command)
+
+    def test_native_harness_stops_after_probe_and_propagates_failure(self):
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(windows_runtime, "executable", return_value="git.exe"), \
+                patch.object(windows_runtime, "git_launcher"), \
+                patch.object(runner, "codex_executable", return_value="codex.exe"), \
+                patch.object(windows_runtime, "check_agent_sandbox") as probe:
+            for profile in PROFILES:
+                windows_native.check_profile(self.root, self.root, *profile)
+            self.assertEqual(probe.call_count, len(PROFILES))
+            probe.side_effect = ValueError("probe failed")
+            with self.assertRaisesRegex(ValueError, "probe failed"):
+                windows_native.check_profile(self.root, self.root, *PROFILES[0])
 
     def test_agent_probe_requires_a_successful_command_event(self):
         command = "& 'python.exe' 'sandbox_probe.py'"

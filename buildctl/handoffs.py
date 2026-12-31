@@ -103,6 +103,15 @@ def parse_review_instructions(lines):
     return {"next_action": values[0], "expected_outcome": values[1]}
 
 
+def followup_handoff(evidence, report, allowed):
+    lines = report_lines(report)
+    decision = verdict(report, allowed)
+    if len(lines) < 3 or not all(concrete_text(line) for line in lines[1:3]):
+        raise ValueError("Follow-up requires a reason and supporting evidence on lines 2 and 3")
+    fields = {} if decision == "GOAL_SATISFIED" else parse_review_instructions(lines)
+    return save(evidence, "followup", decision, reason=lines[1], evidence=lines[2], **fields)
+
+
 def handoff(stage, report, plan, evidence, outcome, *, validation=None, solution_sha256=None, routes=None):
     lines = report_lines(report)
     fields = {}

@@ -7,7 +7,7 @@ from typing import NamedTuple
 from .verification import CheckoutIdentity
 
 
-ACTIVE_STAGES = {"research", "plan", "build", "collect", "verify", "execute", "validate", "review"}
+ACTIVE_STAGES = {"research", "plan", "build", "collect", "verify", "execute", "validate", "review", "followup"}
 CHECKPOINT_STAGES = ACTIVE_STAGES | {"complete", "blocked"}
 
 
@@ -79,15 +79,20 @@ def checkpoint(path, stage, attempt, detail="", *, execution=None, restricted=No
             "FROM state JOIN origins USING (attempt)"
         ).fetchone()
         if attempt == number + 1:
+            origin = prior
             manual = prior in {"complete", "blocked"}
             if prior == "blocked" and route_digest is not None:
-                saved = db.execute("SELECT route_digest FROM origins WHERE attempt = ? AND blocked_at = 'review'",
+                saved = db.execute("SELECT route_digest, blocked_at FROM origins WHERE attempt = ? AND blocked_at IN ('review','followup')",
                                    (number,)).fetchone()
                 if not saved or saved[0] != route_digest or stage not in {"build", "plan", "research", "validate"}:
                     raise ValueError("Budget continuation requires the committed review decision")
+                origin = saved[1]
                 manual = False
             if manual != (restricted is not None):
                 raise ValueError("Attempt origin disagrees with the committed stage")
+            # Goal reassessment can request more work but cannot grant a new live write.
+            if origin == "followup":
+                restricted = True
             db.execute("""
                 INSERT INTO origins (attempt, manual, first_stage, restricted)
                 SELECT ?, ?, ?, COALESCE(?, restricted) FROM origins WHERE attempt = ?
@@ -96,8 +101,8 @@ def checkpoint(path, stage, attempt, detail="", *, execution=None, restricted=No
             raise ValueError("Attempt must continue or advance by one")
         if (stage == "complete") != (artifact_digest is not None):
             raise ValueError("Completion requires an accepted artifact digest")
-        if prior == "review":
-            if (stage in {"complete", "blocked"} or attempt != number) and route_digest is None:
+        if prior in {"review", "followup"}:
+            if (stage in {"complete", "blocked", "followup"} or attempt != number) and route_digest is None:
                 raise ValueError("Review transition requires a committed route digest")
             if route_digest is not None:
                 db.execute("UPDATE origins SET route_digest = ?, artifact_digest = ? WHERE attempt = ?",

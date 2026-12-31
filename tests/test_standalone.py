@@ -79,7 +79,7 @@ if "offline case" in prompt and stage != "summarizer":
     assert "sample guidance" in prompt
 result = 'PASS\n{"options":{"status":"PASS","evidence":"fixture"}}\nRecommendation'
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
-    {"summarizer":__import__("json").dumps(dict.fromkeys("Completed Verified Outstanding Reason Impact Recommendation Deliverables".split(), "Research summary")),"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
+    {"followup":"GOAL_SATISFIED\nGoal covered\nreview.md","summarizer":__import__("json").dumps(dict.fromkeys("Completed Verified Outstanding Reason Impact Recommendation Deliverables".split(), "Research summary")),"research":"sources","plan":'READY\n["options"]'}.get(stage,result))
 ''', encoding="utf-8")
             (root / "skill.md").write_text("sample guidance")
             (root / "context.toml").write_text('name="advisory"\nrequired_reading=["missing"]\n[[evidence_sources]]\nname="never"\nargv=["false"]')

@@ -2,6 +2,29 @@
 
 Windows 11 x64 is the initial preview target. All native Windows checks below are **unverified**. The macOS review exercised Windows command construction, sandbox preflight decisions and workflow recovery with local fixtures. Record those simulations separately from native evidence.
 
+## Running the native checks
+
+From the root of a disposable local NTFS checkout, use a standard PowerShell session with an editable installation in the project virtual environment. Keep TEMP and TMP on local NTFS too. Run this block once per Python version. Stop at the first failure and retain the output with the Windows build and package versions.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+& $python -m pip list --format=freeze
+if ($LASTEXITCODE) { throw "Package inventory failed" }
+& $python -W error -m unittest discover -s tests
+if ($LASTEXITCODE) { throw "Regression suite failed" }
+& $python -m compileall -q buildctl tests
+if ($LASTEXITCODE) { throw "Compilation failed" }
+git diff --check
+if ($LASTEXITCODE) { throw "Whitespace check failed" }
+& $python -B -W error tests\windows_native.py
+if ($LASTEXITCODE) { throw "Native sandbox check failed" }
+```
+
+The opt-in script prints Python, Git and Codex versions. It exercises the production Windows preflight for all 13 agent configurations in `tests/agent_profiles.py` using a scripted loopback endpoint. It stops before authenticated dispatch. It then checks workspace writes through Verify and reads both collector logs and their completion records. The network-enabled profile uses a local listener and synthetic data. No private gateway or lab is required.
+
+Review the suite's skips and confirm that the native launcher, file identity and Job Object tests actually ran. A passing sandbox check alone leaves the rest of the checklist open. Record each platform's results in a new [dated matrix](../structure.md#compliance-records).
+
 ## Windows CI checklist
 
 Use a standard-user Windows 11 x64 runner, a local NTFS workspace and local fixtures. Record the Windows build and exact Python, Git, Codex and dependency versions. Exercise Python 3.11 and at least one newer supported version.

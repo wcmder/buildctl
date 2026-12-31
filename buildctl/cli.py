@@ -496,7 +496,7 @@ def dispatch():
                 display(terminal_paths(run, state_detail(run, stage, attempt, detail)))
         else:
             if saved.get("solution_only"):
-                raise ValueError(f"solution-only runs produce a recommendation at {layout.solution} after review passes")
+                raise ValueError(f"solution-only runs produce a recommendation at {layout.solution} after the workflow completes")
             patch = layout.attempt(attempt) / "patch.diff"
             if not patch.is_file():
                 raise ValueError("current attempt has no captured patch")

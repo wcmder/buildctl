@@ -13,7 +13,7 @@ from .layout import RunLayout
 from .locking import run_lock
 from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
-from .handoffs import agent_outcome, handoff, reconcile_readback, report_lines, save, verdict, verification_routes
+from .handoffs import followup_handoff, agent_outcome, handoff, reconcile_readback, report_lines, save, verdict, verification_routes
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
 from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, require_check_inputs, require_filter_free_checkout, snapshot, stage_diagnostic, stage_label, verify
 from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
@@ -33,6 +33,7 @@ STAGE_PROGRESS = {
     "validate": "Checking the proposed solution against available evidence.",
     "collect": "Collecting evidence after the agent finished.",
     "verify": "Capturing the patch and running project checks.",
+    "followup": "Checking the approved work against the original goal.",
     "review": "Reviewing the patch and verification evidence.",
 }
 
@@ -85,7 +86,7 @@ def state_detail(run, stage, attempt, detail):
     elif detail == routing.EXECUTION_HOLD:
         artifact = evidence / "verify.json"
     else:
-        artifact = evidence / "review.md"
+        artifact = evidence / ("followup.md" if record(evidence, "routing").get("followup") else "review.md")
     return f"{detail}\n  {artifact.resolve()}"
 
 
@@ -214,6 +215,8 @@ def load_run(run):
     require("timeout", type(timeout) in (float, int) and 0 < timeout <= TIMEOUT_MAX)
     models = meta.get("models")
     require("models", isinstance(models, dict))
+    # Older format-11 runs predate independent follow-up model selection.
+    models.setdefault("followup", models.get("reviewer"))
     for role in AGENT_ROLES.values():
         require(f"models.{role}", isinstance(models.get(role), str) and models[role].strip())
     require("project", isinstance(meta.get("project"), dict))
@@ -248,6 +251,8 @@ def review_decision(meta, plan, evidence, report, *, manual_attempts=()):
             line.strip() for line in report_lines(report)[2:]):
         raise ValueError("passing solution review must include the final recommendation")
     data = handoff("review", report, plan, evidence, requested, validation=facts.validation)
+    if requested == "PASS":
+        return data
     return routing.decide(meta, facts, data)
 
 
@@ -395,8 +400,37 @@ def commit_review(layout, meta, workspace, evidence, report, manual_attempts, pl
     if decision is None:
         revalidate_solution(state_path, attempt)
         return
-    solution_only = meta["solution_only"]
     attempts.publish_review(evidence, report)
+    if decision["outcome"] == "PASS":
+        checkpoint(state_path, "followup", attempt, route_digest=routing.report_digest(evidence, "review"))
+        return
+    commit_route(layout, meta, workspace, evidence, report, decision)
+
+
+def require_approval(layout, evidence):
+    number = int(evidence.name)
+    saved = storage.route_history(layout.state, number)[number][2]
+    if (record(evidence, "review").get("outcome") != "PASS"
+            or saved != routing.report_digest(evidence, "review")):
+        raise ValueError(f"Restore the approved Reviewer evidence in {evidence}")
+
+
+def commit_followup(layout, meta, workspace, evidence, report, manual_attempts):
+    require_approval(layout, evidence)
+    facts = ReviewEvidence(evidence, manual_attempts=manual_attempts)
+    if meta["solution_only"] and not solution_is_current(evidence, facts.validation):
+        revalidate_solution(layout.state, int(evidence.name))
+        return
+    result = followup_handoff(evidence, report, routing.followup_options(meta, facts))
+    attempts.publish_review(evidence, report, "followup")
+    decision = routing.decide(meta, facts, record(evidence, "review"), followup=result)
+    commit_route(layout, meta, workspace, evidence, (evidence / "review.md").read_text(encoding="utf-8"), decision)
+
+
+def commit_route(layout, meta, workspace, evidence, report, decision):
+    state_path = layout.state
+    solution_only = meta["solution_only"]
+    attempt = int(evidence.name)
     result = decision["outcome"]
     digest = routing.route_digest(decision)
     if result == "BLOCKED":
@@ -462,7 +496,7 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
             evidence = layout.attempt(attempt)
             attempts.require_reports(layout, state.research_owner, state.plan_owner)
             plan = layout.attempt(state.plan_owner) if state.plan_owner is not None else None
-            if live and stage in {"validate", "collect", "review"} and routing.damaged_execution(layout, attempt):
+            if live and stage in {"validate", "collect", "review", "followup"} and routing.damaged_execution(layout, attempt):
                 if stage != "validate":
                     checkpoint(state_path, "validate", attempt, "execution evidence requires fresh readback")
                     continue
@@ -570,10 +604,10 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                     if decision.stage != "execute":
                         raise ValueError("Execution eligibility changed since verification")
                 executed_identity = None
-                if live and stage in {"review", "validate"}:
+                if live and stage in {"review", "validate", "followup"}:
                     executed_identity = attempt_execution_identity(layout, attempt)
                     require_execution_checkout(layout, workspace, evidence, executed_identity)
-                if (executed_identity is None and stage in {"review", "execute", "validate"} and not solution_only
+                if (executed_identity is None and stage in {"review", "execute", "validate", "followup"} and not solution_only
                         and not matches_verification(workspace, evidence, snapshot(workspace, index),
                                                      expected=decision.identity if stage == "execute" else None)):
                     if live and ((evidence / "execute.json").exists() or (evidence / "execute.md").exists() or (evidence / "retry.json").exists()):
@@ -581,17 +615,19 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                     checkpoint(state_path, "verify", attempt, "patch changed since validation")
                     recovery("Patch changed since validation. Repeating verification.")
                     continue
-                verification_required = not solution_only and stage in {"execute", "validate", "review"}
+                verification_required = not solution_only and stage in {"execute", "validate", "review", "followup"}
                 if verification_required:
                     require_verification(evidence, state.verification_digest)
                 solution_hash = None
                 if solution_only and stage == "validate":
                     solution_hash = solution_digest(attempts.solution_build_dir(evidence))
-                if stage in {"validate", "review"}:
+                if stage in {"validate", "review", "followup"}:
                     require_plan(layout, state)
-                if stage == "review":
+                if stage in {"review", "followup"}:
                     require_validation(evidence, state.validation_digest, state.verification_digest)
-                if solution_only and stage == "review" and not solution_is_current(evidence, record(evidence, "validate")):
+                if stage == "followup":
+                    require_approval(layout, evidence)
+                if solution_only and stage in {"review", "followup"} and not solution_is_current(evidence, record(evidence, "validate")):
                     revalidate_solution(state_path, attempt)
                     continue
                 if stage == "validate" and requires_readback(evidence):
@@ -614,11 +650,11 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                 require_execution_checkout(layout, workspace, evidence, executed_identity)
                 if verification_required:
                     require_verification(evidence, state.verification_digest)
-                if stage in {"validate", "review"}:
+                if stage in {"validate", "review", "followup"}:
                     require_plan(layout, state)
-                if stage == "review":
+                if stage in {"review", "followup"}:
                     require_validation(evidence, state.validation_digest, state.verification_digest)
-                if stage != "review":
+                if stage not in {"review", "followup"}:
                     outcome = agent_outcome(stage, report)
                     if solution_hash is not None and solution_hash != solution_digest(attempts.solution_build_dir(evidence)):
                         raise ValueError("Solution files changed during validation. Resume to validate the current files.")
@@ -649,7 +685,7 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                 elif stage == "validate":
                     checkpoint(state_path, routing.next_stage(meta, stage, outcome), attempt,
                                validation_digest=validation_digest(evidence, state.verification_digest))
-                elif stage != "review":
+                elif stage not in {"review", "followup"}:
                     checkpoint(state_path, routing.next_stage(meta, stage, outcome), attempt)
                 elif (executed_identity is None and not solution_only
                       and not matches_verification(workspace, evidence, snapshot(workspace, index))):
@@ -657,6 +693,8 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                         raise ValueError("checkout changed during review. Restore verified files before resuming")
                     checkpoint(state_path, "verify", attempt, "patch changed during review")
                     recovery("Patch changed during review. Repeating verification.")
+                elif stage == "followup":
+                    commit_followup(layout, meta, workspace, evidence, report, manual_attempts)
                 else:
                     commit_review(layout, meta, workspace, evidence, report, manual_attempts, plan)
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, KeyboardInterrupt) as error:

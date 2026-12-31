@@ -23,6 +23,8 @@ Use the default Codex backend or connect to a [private LLM gateway](#private-llm
 
 See [Workflow and agent handoffs](docs/workflow.md) for the stage sequence in each mode, what each agent produces, and how validation findings trigger retries. The [architecture review](docs/architecture.md) describes the state machine and safety rules.
 
+To test the configured backend without a project or lab, use the [authenticated workflow check](docs/workflow.md#authenticated-workflow-check). It makes real model requests with synthetic inputs and verifies publication and terminal resume.
+
 ## Install the local CLI
 
 Install **Python 3.11 or newer** with `venv` and `pip` on macOS. The editable install below installs `prompt-toolkit>=3.0.43,<4` automatically.
@@ -118,6 +120,7 @@ Save the gateway URL in `.buildctl/gateways/office.json` in the buildctl checkou
     "executor": "coding-model",
     "validator": "reasoning-model",
     "reviewer": "reasoning-model",
+    "followup": "reasoning-model",
     "summarizer": "fast-model"
   },
   "keychain_service": "company.llm",
@@ -234,7 +237,7 @@ buildctl run --solution-only --name ciscosdwan --backend-gw office --debug
 buildctl resume RUN_ID --debug 2>gateway-debug.log
 ```
 
-On macOS, gateway shell commands run in separate process groups. Cleanup stops the group after success, timeout, or interruption. It does not guarantee cleanup of descendants that leave the group. Check remote state independently if a command might have changed a target.
+On macOS, buildctl starts agent commands, gateway shell commands, checks and collectors in their own process groups. Cleanup stops the group after success, failure, timeout or interruption. A worker that starts a separate session can outlive that cleanup. Keep background work in the owned group or use a supervisor that owns its lifecycle. Check remote state independently if a command might have changed a target. See [native macOS verification](docs/workflow.md#native-macos-verification).
 
 To retry an interrupted Builder with an hour per agent, use `buildctl resume RUN_ID --timeout 60 --debug`. The override applies only to this invocation. Each agent gets a fresh budget covering all model requests, rate-limit waits and tools. The gateway recalculates the remaining time before sending the request, waiting for headers and reading the response body. A deadline also interrupts a slow response even when the server keeps sending chunks. Builder restarts from its saved stage with existing files and a fresh conversation.
 
@@ -305,6 +308,7 @@ builder = "gpt-6.2-sol"
 executor = "gpt-6.2-sol"
 validator = "gpt-6.3-astra"
 reviewer = "gpt-6.3-astra"
+followup = "gpt-6.3-astra"
 summarizer = "gpt-6.3-astra"
 ```
 
@@ -352,7 +356,13 @@ Before resuming or committing a follow-up, buildctl checks the routing decisions
 
 Terminal summaries, command previews, diagnostics and interactive diffs show control characters as escaped text. Redirecting `buildctl diff RUN_ID > proposed.patch` preserves the exact patch bytes.
 
-Researcher checks setup and fixture prerequisites before diagnosing failures. New implementation plans map every acceptance criterion to a permitted verification method. A missing or incompatible mapping keeps the run at Plan. If a check requires `{source_python}`, a missing source interpreter stops the run before Builder starts. See [Verification before implementation](docs/workflow.md#verification-before-implementation) for the report format and recovery steps.
+After every Reviewer `PASS`, a separate **Follow-up Agent** compares the approved work with the original goal and later user instructions. It runs offline with read-only access. A satisfied goal proceeds to publication and summary. A material gap can trigger research, replanning or eligible independent validation. A required external dependency blocks completion. Follow-up cannot authorize a live operation. Other Reviewer verdicts bypass this stage.
+
+Each approval adds one agent call. Use `--agent-model followup=MODEL` on `run` to select its model. The decision itself costs no revision. Each automatic continuation uses one revision. See [Follow-up decisions](docs/workflow.md#follow-up-agent) and the [optional five-case model evaluation](docs/workflow.md#evaluating-follow-up-decisions).
+
+For diagnostic goals, Researcher traces the failure upstream and tests competing explanations. If a new source or comparison could change the answer, Reviewer can send a focused investigation brief back to Researcher even after validation passes. This uses the existing revision budget and permissions. A completed run stays complete until you supply follow-up feedback.
+
+Researcher checks setup and fixture prerequisites before diagnosing failures. The optional [Researcher and Builder evaluation](docs/workflow.md#evaluating-researcher-and-builder) exercises diagnosis, implementation and advisory work in disposable repositories. New implementation plans map every acceptance criterion to a permitted verification method. A missing or incompatible mapping keeps the run at Plan. If a check requires `{source_python}`, a missing source interpreter stops the run before Builder starts. See [Verification before implementation](docs/workflow.md#verification-before-implementation) for the report format and recovery steps.
 
 For implementation runs, **Verified** in new summaries starts with Runner’s committed manifest results. It names the attempt and launcher, including when a later retry reuses the checks. Builder’s local checks are preliminary. Manifest checks and individual tests are counted separately. Runner extracts test counts only from a recognized final Python unittest summary consistent with the command exit status. See [Interpreting verification results](docs/workflow.md#interpreting-verification-results).
 
@@ -408,7 +418,7 @@ buildctl run --read-only-check \
 
 By default, `buildctl` looks for `projects/<workspace-name>.toml` relative to the directory where you run it. For `../sdn/versa`, that is `projects/versa.toml`. Use `--project PATH` to select a different manifest.
 
-The CLI prints a run ID during initialization. The project’s `[models]` table maps researcher, planner, builder, executor, validator, reviewer and summarizer to model IDs. Unspecified roles use `gpt-6.2-sol`. Resuming uses the saved assignments. See `projects/ciscosdwan.toml` for an example. Use `--model` to override it and `--timeout` to set the per-agent limit in minutes (the default is 30). Add draft documents to the manifest's `references` if the agents need to read them.
+The CLI prints a run ID during initialization. The project’s `[models]` table maps researcher, planner, builder, executor, validator, reviewer, followup and summarizer to model IDs. Unspecified roles use `gpt-6.2-sol`. Resuming uses the saved assignments. See `projects/ciscosdwan.toml` for an example. Use `--model` to override it and `--timeout` to set the per-agent limit in minutes (the default is 30). Add draft documents to the manifest's `references` if the agents need to read them.
 
 ```sh
 buildctl status RUN_ID
@@ -532,6 +542,8 @@ under `history/`. Older logs keep their original format. Check and collector log
 | `validate.log` | Validator's execution transcript and command output. |
 | `review.pending.md` | Unpublished Reviewer response. A rejected or interrupted response stays here until the next review archives it under `history/`. |
 | `review.md` | Reviewer findings published after eligibility, evidence, report structure and routing checks succeed. |
+| `followup.md`, `followup.json` | Goal assessment and structured decision after approval. The separate `follow-up.json` marker identifies manual user input. |
+| `followup.pending.md`, `followup.log` | Unaccepted response and stage transcript. |
 | `review.log` | Reviewer's execution transcript. |
 | `patch.diff` | Proposed changes relative to the run's starting commit, captured during implementation verification. |
 | `checks.json` | Runner source attempt, launcher, arguments, status, exit code or error, log path and any recognized unittest counts. |

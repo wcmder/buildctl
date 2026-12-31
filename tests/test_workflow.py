@@ -32,6 +32,7 @@ class Workflow(unittest.TestCase):
             in_place=True, solution_only=False, max_revisions=1)
         self.write_manifest()
         self.roles = []
+        self.followups = []
         self.enterContext(patch.object(runner, "codex_executable", return_value="fixture-sandbox"))
         self.enterContext(patch.object(runner, "run_command", side_effect=run_codex_fixture))
         self.enterContext(patch.object(runner.windows_runtime, "check_sandbox"))
@@ -47,6 +48,14 @@ class Workflow(unittest.TestCase):
         )
 
     def fake_agent(self, workspace, directory, stage, prompt, *args, **kwargs):
+        if stage == "followup":
+            self.assertTrue(kwargs["offline"])
+            self.assertFalse(kwargs["allow_network"])
+            self.followups.append(prompt)
+            answer = next(self.followup_answers) if hasattr(self, "followup_answers") else (
+                "GOAL_SATISFIED\nThe goal is addressed.\nreview.md confirms the requested result.")
+            (directory / "followup.pending.md").write_text(answer)
+            return answer
         if stage == "summary":
             self.assertTrue(kwargs["offline"])
             self.assertFalse(kwargs["allow_network"])
@@ -594,7 +603,8 @@ Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(Path({str
         self.assertEqual((folder / "review.md").read_text().splitlines()[0], "BLOCKED")
         archived, = folder.glob("history/*/review.pending.md")
         self.assertIn("First answer", archived.read_text())
-        self.assertEqual(json.loads((archived.parent / "routing.json").read_text())["outcome"], "PASS")
+        self.assertEqual(json.loads((archived.parent / "review.json").read_text())["outcome"], "PASS")
+        self.assertFalse((archived.parent / "routing.json").exists())
 
     def test_agent_log_and_report(self):
         codex = self.root / "fake-codex"
@@ -1422,12 +1432,13 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
         with patch.object(Path, "write_text", interrupt), self.assertRaisesRegex(OSError, "short write"):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nAnswer")
         self.assertFalse((self.run_dir.parent / "solution.md").exists())
-        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("review", 1))
-        self.assertEqual(self.execute("PASS\nRecovered"), 0)
-        self.assertEqual((self.run_dir.parent / "solution.md").read_text(), "Recovered\n")
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("followup", 1))
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text(), "Answer\n")
         partial, = (self.run_dir / "attempts/1/history").glob("*/solution.md.tmp")
         self.assertEqual(partial.read_text(), "Ans")
-        self.assertEqual(self.roles[-2:], ["review", "review"])
+        self.assertEqual(self.roles.count("review"), 1)
+        self.assertEqual(len(self.followups), 2)
 
     def test_interrupted_publication_does_not_leave_a_blocked_solution(self):
         self.args.solution_only = True
@@ -1441,7 +1452,9 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
 
         with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
             self.execute("sources", "READY", "draft", "PASS", "PASS\nOld result")
-        self.assertEqual(self.execute("BLOCKED"), 1)
+        self.followup_answers = iter(["EXTERNAL_DEPENDENCY\nMissing source\nSee research.md"
+                                      "\nNext action: Supply the input.\nExpected outcome: Confirm the source."])
+        self.assertEqual(self.execute(), 1)
         self.assertFalse((self.run_dir.parent / "solution.md").exists())
         self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/solution.md")))
 
@@ -2812,3 +2825,174 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
                 self.execute(resume_revisions=20)
         self.assertEqual((self.run_dir / "run.json").read_bytes(), original)
         self.assertEqual(self.roles, [])
+
+    def test_diagnosis_follow_up_uses_prior_review_and_research(self):
+        self.args.solution_only = True
+        cli.initialize(self.args, self.run_dir)
+        seen = {}
+
+        def agent(workspace, directory, stage, prompt, *args, **kwargs):
+            seen[directory.name, stage] = prompt
+            return self.fake_agent(workspace, directory, stage, prompt, *args, **kwargs)
+
+        self.answers = iter(["Missing generated section", "READY", "draft", "PASS",
+                             "RESEARCH_REQUIRED\nTrace the selected template and compare rendered defaults.",
+                             "Template selection confirmed", "READY", "revised", "PASS", "PASS\nDone"])
+        with patch.object(workflow, "agent", agent):
+            self.assertEqual(workflow.execute(self.run_dir), 0)
+        first = self.run_dir / "attempts/1"
+        self.assertIn("Trace upstream", seen["1", "research"])
+        self.assertIn("causal question", seen["1", "plan"])
+        self.assertIn("competing explanation", seen["1", "validate"])
+        self.assertIn("investigation brief", seen["1", "review"])
+        self.assertIn("Trace the selected template", (first / "review.md").read_text())
+        follow = seen["2", "research"]
+        self.assertIn(str(first / "review.md"), follow)
+        self.assertIn(str(first / "research.md"), follow)
+        self.assertIn("Do not repeat", follow)
+        self.assertEqual(self.roles.count("research"), 2)
+
+    def followup_case(self, *decisions, limit=2):
+        self.args.solution_only = True
+        self.args.max_revisions = limit
+        self.args.agent_model = ["followup=independent"]
+        cli.initialize(self.args, self.run_dir)
+        self.followup_answers = iter(
+            decision + "\nMissing source comparison\nSee plan.md and research.md" +
+            ("" if decision == "GOAL_SATISFIED" else
+             "\nNext action: Compare selected templates.\nExpected outcome: The selected input explains the difference."
+             "\nSkip the confirmed output comparison.")
+            for decision in decisions)
+        return ("sources", "READY", "draft", "PASS", "PASS\nApproved recommendation")
+
+    def test_followup_research_preserves_approval_and_budget(self):
+        initial = self.followup_case("DEEPER_RESEARCH", "GOAL_SATISFIED", limit=0)
+        self.assertEqual(self.execute(*initial), 1)
+        first = self.run_dir / "attempts/1"
+        self.assertEqual(routing.record(first, "review")["outcome"], "PASS")
+        route = routing.record(first, "routing")
+        self.assertTrue(route["budget_exhausted"])
+        self.assertEqual(route["proposed"], "RESEARCH_REQUIRED")
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+        self.assertEqual(self.execute(*initial, resume_revisions=1), 0)
+        self.assertEqual(self.roles.count("research"), 2)
+        self.assertEqual(len(self.followups), 2)
+        self.assertEqual(workflow.agent_model(workflow.load_run(self.run_dir), "followup"), "independent")
+        self.assertEqual(routing.record(self.run_dir / "attempts/2", "routing")["automatic_revisions"], 1)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(len(self.followups), 2)
+        (first / "followup.md").write_text("edited")
+        with self.assertRaisesRegex(ValueError, "followup"):
+            self.execute()
+
+    def test_followup_recovery_rejects_execution_and_changed_approval(self):
+        initial = self.followup_case("EXECUTION_REQUIRED", "GOAL_SATISFIED")
+        with self.assertRaisesRegex(ValueError, "GOAL_SATISFIED"):
+            self.execute(*initial)
+        self.assertEqual(cli.read_state(self.run_dir / "state.sqlite")[:2], ("followup", 1))
+        first = self.run_dir / "attempts/1"
+        self.assertFalse((first / "followup.md").exists())
+        review = first / "review.md"
+        saved = review.read_bytes()
+        review.write_text("PASS\nchanged")
+        with self.assertRaisesRegex(ValueError, "approved Reviewer"):
+            self.execute()
+        review.write_bytes(saved)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles.count("review"), 1)
+        self.assertEqual((self.run_dir.parent / "solution.md").read_text().strip(), "Approved recommendation")
+
+    def test_followup_replan_validation_and_block(self):
+        initial = self.followup_case("ALTERNATIVE_APPROACH", "ADDITIONAL_VALIDATION", "EXTERNAL_DEPENDENCY")
+        self.assertEqual(self.execute(*initial, *initial[1:], *initial[-2:]), 1)
+        self.assertEqual(self.roles.count("research"), 1)
+        self.assertEqual(self.roles.count("plan"), 2)
+        self.assertEqual(self.roles.count("build"), 2)
+        self.assertEqual(self.roles.count("validate"), 3)
+        route = routing.record(self.run_dir / "attempts/3", "routing")
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertEqual(route["followup"], "EXTERNAL_DEPENDENCY")
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(len(self.followups), 3)
+
+    def test_followup_no_progress_stops_even_unlimited(self):
+        initial = self.followup_case("DEEPER_RESEARCH", "DEEPER_RESEARCH", limit=None)
+        self.assertEqual(self.execute(*initial, *initial), 1)
+        route = routing.record(self.run_dir / "attempts/2", "routing")
+        self.assertEqual(route["outcome"], "BLOCKED")
+        self.assertFalse(route["budget_exhausted"])
+
+    def test_followup_interrupt_after_approval_resumes_only_followup(self):
+        initial = self.followup_case("GOAL_SATISFIED")
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, *args, **kwargs):
+            checkpoint(path, stage, *args, **kwargs)
+            if stage == "followup":
+                raise KeyboardInterrupt
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute(*initial)
+        self.assertFalse(self.followups)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(len(self.followups), 1)
+        self.assertEqual(self.roles.count("review"), 1)
+
+    def test_followup_budget_resume_never_authorizes_new_live_write(self):
+        self.live_run(limit=0)
+        self.followup_answers = iter(["ALTERNATIVE_APPROACH\nMissing fallback\nSee plan.md"
+                                      "\nNext action: Compare fallback inputs.\nExpected outcome: Identify the selected input."])
+        self.assertEqual(self.execute("sources", "READY", "built", "SUCCEEDED", "PASS", "PASS"), 1)
+        original = self.fake_agent
+
+        def edit(workspace, directory, stage, *args, **kwargs):
+            if stage == "build":
+                (workspace / "changed").write_text("different implementation")
+            return original(workspace, directory, stage, *args, **kwargs)
+
+        with patch.object(self, "fake_agent", edit):
+            self.assertEqual(self.execute("READY", "revised", resume_revisions=2), 1)
+        self.assertEqual(self.roles.count("execute"), 1)
+        self.assertEqual(workflow.read_state(self.run_dir / "state.sqlite"), ("blocked", 2, routing.EXECUTION_HOLD))
+
+    def test_followup_offline_legacy_model_and_ineligible_validation(self):
+        self.args.check_mode = "read-only"
+        self.write_manifest(passing=True)
+        cli.initialize(self.args, self.run_dir)
+        metadata = self.run_dir / "run.json"
+        saved = json.loads(metadata.read_text())
+        del saved["models"]["followup"]
+        saved["models"]["reviewer"] = "older-model"
+        metadata.write_text(json.dumps(saved))
+        self.assertEqual(workflow.agent_model(workflow.load_run(self.run_dir), "followup"), "older-model")
+        self.followup_answers = iter(["ADDITIONAL_VALIDATION\nReview missing\nSee plan.md",
+                                      "GOAL_SATISFIED\nWork complete\nSee checks.json"])
+        with self.assertRaisesRegex(ValueError, "GOAL_SATISFIED"):
+            self.execute("sources", "READY", "built", "PASS")
+        self.assertNotIn("ADDITIONAL_VALIDATION", self.followups[0])
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles.count("review"), 1)
+
+    def test_followup_skips_incomplete_validation_and_blocked_reviews(self):
+        initial = self.followup_case()
+        self.assertEqual(self.execute(*initial[:3], "UNVERIFIED", "VALIDATION_INCOMPLETE\nAdvice"), 0)
+        with patch.object(workflow, "prompt_multiline", side_effect=["revalidate", ""]):
+            self.assertEqual(self.execute("FAIL", "BLOCKED", interactive=True), 1)
+        self.assertFalse(self.followups)
+
+    def test_followup_interrupted_before_route_commit_revalidates_brief(self):
+        initial = self.followup_case("GOAL_SATISFIED", "GOAL_SATISFIED")
+        checkpoint = workflow.checkpoint
+
+        def interrupt(path, stage, *args, **kwargs):
+            if stage == "complete":
+                raise KeyboardInterrupt
+            checkpoint(path, stage, *args, **kwargs)
+
+        with patch.object(workflow, "checkpoint", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.execute(*initial)
+        self.assertFalse((self.run_dir.parent / "solution.md").exists())
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.roles.count("review"), 1)
+        self.assertEqual(len(self.followups), 2)
+        self.assertTrue(list((self.run_dir / "attempts/1/history").glob("*/followup.md")))

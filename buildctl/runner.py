@@ -184,6 +184,7 @@ AGENT_ROLES = {
     "execute": "executor",
     "validate": "validator",
     "review": "reviewer",
+    "followup": "followup",
     "summary": "summarizer",
 }
 
@@ -287,7 +288,7 @@ def agent(workspace, evidence, stage, prompt, model, timeout, *, attempt, run_id
         gateway.require_supported_platform()
     offline = offline or stage not in {"research", "execute", "validate"}
     # Only the workflow can promote a validated Reviewer response to review.md.
-    answer = evidence / ("review.pending.md" if stage == "review" else f"{stage}.md")
+    answer = evidence / (f"{stage}.pending.md" if stage in {"review", "followup"} else f"{stage}.md")
     log_path = evidence / f"{stage}.log"
     records_path = evidence / f"{stage}.jsonl"
     previous = [answer, log_path, records_path]

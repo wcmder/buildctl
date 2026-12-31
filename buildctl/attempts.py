@@ -119,22 +119,22 @@ def publish_goal(run, evidence):
     sync_public_goal(layout, evidence)
 
 
-def publish_review(evidence, report):
+def publish_review(evidence, report, stage="review"):
     """Promote only the response accepted by the workflow under the run lock."""
-    pending = evidence / "review.pending.md"
+    pending = evidence / f"{stage}.pending.md"
     # Text-mode reads translate CRLF, but the gateway returns the original text.
     if pending.is_symlink() or pending.read_bytes().decode("utf-8").strip() != report.strip():
-        raise ValueError("Staged review changed before publication. Resume to repeat Review.")
-    pending.replace(evidence / "review.md")
+        raise ValueError(f"Staged {stage} changed before publication. Resume to repeat {stage}.")
+    pending.replace(evidence / f"{stage}.md")
 
 
 def prepare_stage(meta, evidence, stage):
     """Archive artifacts that could have been staged before a failed checkpoint."""
     pending = []
-    if stage == "review":
-        pending = [RunLayout.from_attempt(evidence).attempt(int(evidence.name) + 1), evidence / "routing.json", evidence / "review.json",
-                   evidence / "review.md", evidence / "review.pending.md", evidence / "review.log",
-                   evidence / "review.jsonl"]
+    if stage in {"review", "followup"}:
+        pending = [RunLayout.from_attempt(evidence).attempt(int(evidence.name) + 1), evidence / "routing.json"]
+        for role in (("review", "followup") if stage == "review" else ("followup",)):
+            pending.extend(evidence / f"{role}.{ext}" for ext in ("json", "md", "pending.md", "log", "jsonl"))
         if meta["solution_only"]:
             snapshot = RunLayout.recommendation(evidence)
             pending.extend((snapshot, snapshot.with_suffix(".md.tmp")))

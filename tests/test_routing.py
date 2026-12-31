@@ -17,6 +17,16 @@ class Routing(unittest.TestCase):
         self.second.mkdir()
         self.live = dict(solution_only=False, check_mode="live", max_revisions=None)
 
+    def test_followup_success_has_no_failure_class(self):
+        review = save(self.first, "review", "PASS", criteria={"result": {"status": "PASS", "evidence": "checked"}})
+        (self.first / "review.md").write_text("PASS")
+        for decision, failure in (("GOAL_SATISFIED", None), ("DEEPER_RESEARCH", "evidence")):
+            with self.subTest(decision=decision):
+                result = save(self.first, "followup", decision, reason="Checked goal against the result")
+                (self.first / "followup.md").write_text(decision)
+                route = routing.decide(self.live, ReviewEvidence(self.first), review, followup=result)
+                self.assertEqual(route["failure"], failure)
+
     def test_replanning_requires_unchanged_checkout_and_criteria(self):
         save(self.first, "execute", "SUCCEEDED")
         save(self.first, "routing", "RESEARCH_REQUIRED", requested="VALIDATION_REQUIRED")

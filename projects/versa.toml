@@ -34,10 +34,11 @@ config = "{source}/env/{target}/versa.json"
 section = "director"
 
 [models]
-researcher = "gpt-6.1-sol"
+researcher = "gpt-6.2-sol"
 planner = "gpt-6.3-astra"
 builder = "gpt-6.2-sol"
 executor = "gpt-6.2-sol"
 validator = "gpt-6.3-astra"
 reviewer = "gpt-6.3-astra"
+followup = "gpt-6.3-astra"
 summarizer = "gpt-6.3-astra"
