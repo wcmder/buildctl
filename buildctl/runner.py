@@ -508,6 +508,27 @@ def unittest_footer(path, exit_code):
     return stats
 
 
+def local_result(stage, attempt, run_id, result):
+    label = stage_label(stage, attempt, bracketed=True, run_id=run_id)
+    message = " ".join(visible(redact(result)).splitlines())
+    prefix, separator, outcome = message.rpartition(" — ")
+    if (outcome == "FAIL" or outcome.startswith("FAIL (")) and sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        message = f"{prefix}{separator}\033[31mFAIL\033[0m{outcome[4:]}"
+    print(f"  {label} {message}", flush=True)
+
+
+def command_result(item):
+    status = item["status"]
+    if status in ("passed", "complete"):
+        outcome = "PASS"
+    elif status == "skipped":
+        outcome = "SKIPPED"
+    else:
+        cause = f"exit {item['exit_code']}" if "exit_code" in item else status.replace("_", " ")
+        outcome = f"FAIL ({cause})" if cause != "failed" else "FAIL"
+    return f"{item['name']} — {outcome}"
+
+
 def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline=False, backend_gw=None):
     if backend_gw:
         gateway.require_supported_platform()
@@ -567,6 +588,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
                 stats = None
             if stats is not None:
                 result["unittest"] = stats
+        local_result("verify", attempt, run_id, command_result(result))
         if result["status"] != "passed":
             cause = result.get("error") or f"exit {result['exit_code']}"
             status = result["status"].replace("_", " ")
@@ -579,7 +601,7 @@ def verify(workspace, source, evidence, checks, *, attempt, run_id=None, offline
 def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=None, offline, target=None, phase="before", backend_gw=None):
     """Run declared collectors with read-only local access and retain their outcomes."""
     if not sources:
-        return
+        return "SKIPPED (no evidence sources configured)"
     if backend_gw:
         gateway.require_supported_platform()
     destination = evidence / "evidence" / phase
@@ -587,6 +609,10 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
     destination.mkdir(parents=True, exist_ok=True)
     results = []
     sandboxes = {}
+
+    def finish(item):
+        results.append(item)
+        local_result("evidence", attempt, run_id, command_result(item))
 
     def collector_sandbox(network):
         if network not in sandboxes:
@@ -609,24 +635,24 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
         if offline and live:
             result["status"] = "skipped"
             result["reason"] = "live evidence unavailable in offline mode"
-            results.append(result)
+            finish(result)
             continue
         if live and not collector.get("source_only"):
             result.update(status="skipped", reason="live evidence requires a trusted source-only collector")
-            results.append(result)
+            finish(result)
             continue
         collector_cwd = workspace
         if collector.get("source_only"):
             original, writable = source.resolve(), workspace.resolve()
             if original.is_relative_to(writable) or writable.is_relative_to(original):
                 result.update(status="skipped", reason="trusted collector requires a separate checkout")
-                results.append(result)
+                finish(result)
                 continue
             collector_cwd = source
         inputs = [*collector["argv"], *collector.get("env", {}).values()]
         if not target and any("{target}" in value for value in inputs):
             result.update(status="skipped", reason="collector requires an explicit target")
-            results.append(result)
+            finish(result)
             continue
         replacements = {"{workspace}": str(workspace), "{source}": str(source),
                         "{buildctl}": str(Path(__file__).resolve().parent)}
@@ -658,13 +684,13 @@ def collect_evidence(workspace, source, evidence, sources, *, attempt, run_id=No
                 result.update(exit_code=process.returncode, status="complete" if process.returncode == 0 else "failed")
             except (OSError, subprocess.TimeoutExpired) as error:
                 result.update(status="failed", error=diagnostic(error))
-        results.append(result)
+        finish(result)
     # Resume uses the published index as the completion marker for collection.
     temporary = destination / "index.json.tmp"
     temporary.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     index = destination / "index.json"
     temporary.replace(index)
-    report_collection(index, results, phase, attempt)
+    return report_collection(index, results, phase, attempt)
 
 
 def report_saved_collection(index, attempt):
@@ -677,17 +703,24 @@ def report_saved_collection(index, attempt):
             raise ValueError
     except (OSError, ValueError, RecursionError) as error:
         warn(f"Cannot verify saved collection ({type(error).__name__}). Inspect {index}")
-        return
-    report_collection(index, results, "before", attempt)
+        return "FAIL (invalid saved index)"
+    return report_collection(index, results, "before", attempt)
 
 
 def report_collection(index, results, phase, attempt):
     problems = [item for item in results if item["status"] in ("failed", "skipped")]
+    failed = sum(item["status"] == "failed" for item in problems)
     if problems:
-        failed = sum(item["status"] == "failed" for item in problems)
         lines = [f"Evidence collection ({phase}, attempt {attempt}): {failed} failed, {len(problems) - failed} skipped."]
         for item in problems:
             reason = item.get("reason") or item.get("error") or f"exit {item.get('exit_code')}"
             lines.append(f"  {item['name']} {item['status']}: {reason}")
         lines.append(f"  Index: {index}")
         warn(redact("\n".join(lines)))
+    complete = len(results) - len(problems)
+    if not results:
+        return "SKIPPED (empty collection)"
+    if not problems:
+        return f"PASS ({complete}/{len(results)} collected)"
+    status = "FAIL" if failed else "PARTIAL" if complete else "SKIPPED"
+    return f"{status} ({complete} collected, {failed} failed, {len(problems) - failed} skipped)"

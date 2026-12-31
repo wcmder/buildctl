@@ -15,7 +15,7 @@ from . import storage, attempts, gateway, markdown_links, publication, routing
 from .evidence import ReviewEvidence, execution, handoff_digest, record, require_validation, requires_readback, validation_digest, validation_matches
 from .handoffs import followup_handoff, agent_outcome, handoff, reconcile_readback, report_lines, save, verdict, verification_routes
 from .prompts import SUMMARY_FIELDS, prompt_for, summary_prompt
-from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, redact, report_saved_collection, require_check_inputs, require_filter_free_checkout, snapshot, stage_diagnostic, stage_label, verify
+from .runner import AGENT_ROLES, agent, archive_existing, collect_evidence, diagnostic, git, local_result, redact, report_saved_collection, require_check_inputs, require_filter_free_checkout, snapshot, stage_diagnostic, stage_label, verify
 from .storage import check_state_writable, checkpoint, read_checkpoint, read_origins, read_state, record_execution_result
 from .terminal import display, prompt_multiline, recovery, visible, warn
 from .verification import CheckoutIdentity, checkout_digest, matches_verification, solution_digest, verified_identity
@@ -293,7 +293,7 @@ def advance_attempt(state_path, meta, evidence, stage, reason, *, feedback=None,
 
 
 def collect_attempt_evidence(layout, meta, workspace, evidence, *, phase):
-    collect_evidence(
+    return collect_evidence(
         workspace, Path(meta["source"]), evidence, meta["project"].get("evidence_sources", []),
         attempt=int(evidence.name), run_id=layout.run_id, offline=meta["check_mode"] == "read-only",
         backend_gw=meta.get("backend_gw"), target=meta.get("target"), phase=phase,
@@ -318,7 +318,7 @@ def verify_checkout(layout, meta, workspace, evidence, state, manual_attempts):
     verification = verification_digest(evidence)
     if not passed or meta["check_mode"] != "live":
         checkpoint(layout.state, "review", attempt, verification_digest=verification)
-        return
+        return passed
     decision = routing.execution_decision(meta, evidence, state, manual_attempts)
     inherited = None
     if decision.source:
@@ -333,6 +333,7 @@ def verify_checkout(layout, meta, workspace, evidence, state, manual_attempts):
         checkpoint(layout.state, "execute", attempt, detail, authorization=checked, verification_digest=verification)
     else:
         checkpoint(layout.state, decision.stage, attempt, detail, execution=inherited, verification_digest=verification)
+    return passed
 
 
 def attempt_execution_identity(layout, attempt):
@@ -558,8 +559,9 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
             if solution_only and stage == "review":
                 progress = "Reviewing the recommendation and validation evidence."
             print(f"{heading}\n  {progress}", flush=True)
-            evidence.mkdir(parents=True, exist_ok=True)
+            local_stage = stage if stage in {"collect", "verify"} else None
             try:
+                evidence.mkdir(parents=True, exist_ok=True)
                 if not meta["standalone"] and git(workspace, "rev-parse", "HEAD").decode().strip() != meta["revision"]:
                     raise ValueError("workspace HEAD changed from the recorded base revision")
                 if not solution_only and meta.get("in_place") and attempt == 1 and stage in {"research", "plan"}:
@@ -574,18 +576,24 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                     checkpoint(state_path, "collect", attempt)
                     continue
                 if stage == "collect":
-                    collect_attempt_evidence(layout, meta, workspace, evidence, phase="after")
+                    result = collect_attempt_evidence(layout, meta, workspace, evidence, phase="after")
                     checkpoint(state_path, routing.next_stage(meta, stage), attempt)
+                    local_result(stage, attempt, layout.run_id, result)
                     continue
                 if stage == "verify":
-                    verify_checkout(layout, meta, workspace, evidence, state, manual_attempts)
+                    passed = verify_checkout(layout, meta, workspace, evidence, state, manual_attempts)
+                    local_result(stage, attempt, layout.run_id, "PASS" if passed else "FAIL")
                     continue
                 if not meta["standalone"] and stage in {"research", "build", "validate"}:
                     before_index = evidence / "evidence/before/index.json"
-                    if not before_index.is_file():
-                        collect_attempt_evidence(layout, meta, workspace, evidence, phase="before")
-                    elif reported_before != attempt:
-                        report_saved_collection(before_index, attempt)
+                    if not before_index.is_file() and meta["project"].get("evidence_sources"):
+                        local_stage = "collect"
+                        result = collect_attempt_evidence(layout, meta, workspace, evidence, phase="before")
+                        local_result(local_stage, attempt, layout.run_id, f"Before — {result}")
+                    elif reported_before != attempt and before_index.is_file():
+                        result = report_saved_collection(before_index, attempt)
+                        local_result("collect", attempt, layout.run_id, f"Saved before — {result}")
+                    local_stage = None
                     reported_before = attempt
                 agent_workspace = workspace
                 network = not offline and stage in {"execute", "research", "validate"}
@@ -702,6 +710,9 @@ def execute(run, *, interactive=False, resume_timeout=None, resume_revisions=_SA
                 else:
                     commit_review(layout, meta, workspace, evidence, report, manual_attempts, plan)
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, KeyboardInterrupt) as error:
+                if local_stage:
+                    result = "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAIL"
+                    local_result(local_stage, attempt, layout.run_id, result)
                 if meta.get("backend_gw") and isinstance(error, OSError):
                     frame = error.__traceback__
                     while frame:

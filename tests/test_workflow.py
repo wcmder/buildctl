@@ -151,9 +151,10 @@ class Workflow(unittest.TestCase):
             if kwargs.get("phase") == "after":
                 raise KeyboardInterrupt
 
-        with patch.object(workflow, "collect_evidence", side_effect=interrupt_after):
+        with patch.object(workflow, "collect_evidence", side_effect=interrupt_after), redirect_stdout(io.StringIO()) as out:
             with self.assertRaises(KeyboardInterrupt):
                 self.execute("research", "READY", "built")
+        self.assertIn("] INTERRUPTED", out.getvalue())
         with closing(sqlite3.connect(self.run_dir / "state.sqlite")) as db:
             self.assertEqual(db.execute("SELECT stage FROM state").fetchone(), ("collect",))
         self.assertEqual(self.execute("BLOCKED"), 1)
@@ -161,8 +162,44 @@ class Workflow(unittest.TestCase):
 
     def test_failed_checks_cannot_pass(self):
         cli.initialize(self.args, self.run_dir)
-        with self.assertRaisesRegex(ValueError, "BLOCKED"):
+        with redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(ValueError, "BLOCKED"):
             self.execute("research", "READY", "built", "PASS")
+        output = out.getvalue()
+        self.assertIn("unit — FAIL (exit 1)", output)
+        self.assertLess(output.index("] FAIL"), output.index("reviewer (attempt 1)"))
+
+    def test_local_failure_color(self):
+        for tty, no_color in ((True, ""), (True, "1"), (False, "")):
+            with self.subTest(tty=tty, no_color=no_color), redirect_stdout(io.StringIO()) as out, \
+                    patch.object(out, "isatty", return_value=tty), patch.dict(os.environ, NO_COLOR=no_color):
+                runner.local_result("verify", 1, "run", "FAIL")
+                runner.local_result("evidence", 1, "run", "probe — FAIL (exit 3)")
+                runner.local_result("collect", 1, "run", "Before — FAIL (1 failed)")
+                runner.local_result("verify", 1, "run", "FAIL — PASS")
+                failure = "\033[31mFAIL\033[0m" if tty and not no_color else "FAIL"
+                lines = out.getvalue().splitlines()
+                self.assertTrue(lines[0].endswith(" " + failure))
+                self.assertIn(f"probe — {failure} (exit 3)", lines[1])
+                self.assertIn(f"Before — {failure} (1 failed)", lines[2])
+                self.assertTrue(lines[3].endswith("FAIL — PASS"))
+                if not tty or no_color:
+                    self.assertNotIn("\033", out.getvalue())
+
+    def test_local_results_precede_next_stage(self):
+        self.args.check_mode = "read-only"
+        self.write_manifest(passing=True)
+        with self.args.project.open("a") as manifest:
+            probe = json.dumps([sys.executable, "-c", "pass"])
+            manifest.write(f'\n[[evidence_sources]]\nname="probe"\nargv={probe}\n')
+        cli.initialize(self.args, self.run_dir)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.execute("sources", "READY", "built", "PASS"), 0)
+        output = out.getvalue()
+        self.assertEqual(output.count("probe — PASS"), 2)
+        markers = ("Before — PASS", "collect (attempt 1)\n", "] PASS (1/1 collected)",
+                   "verify (attempt 1)\n", "unit — PASS", "] PASS\n", "reviewer (attempt 1)")
+        positions = [output.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
 
     def test_failure_routes(self):
         cli.initialize(self.args, self.run_dir)
@@ -2386,8 +2423,11 @@ print(json.dumps(dict(type='item.started', item=dict(type='command_execution', c
     def test_collectors_report_skips_and_failures_without_stopping(self):
         sources = [{"name": "probe", "argv": [sys.executable, "-c", "raise SystemExit(3)"]},
                    {"name": "context", "argv": ["fixture", "{target}"]}]
-        with patch.object(sys, "stderr", io.StringIO()) as stderr:
-            runner.collect_evidence(self.source, self.source, self.root, sources, attempt=1, offline=True)
+        with patch.object(sys, "stderr", io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as out:
+            result = runner.collect_evidence(self.source, self.source, self.root, sources, attempt=1, offline=True)
+        self.assertIn("probe — FAIL (exit 3)", out.getvalue())
+        self.assertIn("context — SKIPPED", out.getvalue())
+        self.assertEqual(result, "FAIL (0 collected, 1 failed, 1 skipped)")
         index = self.root / "evidence/before/index.json"
         self.assertEqual([r["status"] for r in json.loads(index.read_text())], ["failed", "skipped"])
         for part in ("1 failed", "1 skipped", "probe", "exit 3", "context", "explicit target", str(index)):
